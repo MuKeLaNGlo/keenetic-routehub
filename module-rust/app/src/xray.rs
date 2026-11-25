@@ -3,16 +3,18 @@ use anyhow::{Context, Result, bail, ensure};
 use routehub_policy::Plan as Policy;
 use routehub_subscriptions::{Profile, XrayProfileGroup, profile_uri_outbound};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
-    fs::File,
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::{File, Permissions},
     io::{BufWriter, Write},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tempfile::{Builder, NamedTempFile};
+use tempfile::{Builder, NamedTempFile, TempDir};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -318,6 +320,7 @@ struct AssetFiles {
 pub struct ConfigFile {
     file: NamedTempFile,
     assets: Option<Arc<AssetFiles>>,
+    non_rule_digest: Option<[u8; 32]>,
 }
 
 impl RuntimeConfig {
@@ -343,8 +346,23 @@ impl RuntimeConfig {
         Ok(ConfigFile {
             file: write_private(&self.json, root)?,
             assets,
+            non_rule_digest: non_rule_digest(&self.json)?,
         })
     }
+}
+
+fn non_rule_digest(config: &Value) -> Result<Option<[u8; 32]>> {
+    let Some(root) = config.as_object() else {
+        return Ok(None);
+    };
+    let Some(routing) = root.get("routing").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let other: BTreeMap<_, _> = root.iter().filter(|(key, _)| *key != "routing").collect();
+    let router: BTreeMap<_, _> = routing.iter().filter(|(key, _)| *key != "rules").collect();
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &(other, router))?;
+    Ok(Some(hash.finalize().into()))
 }
 
 impl ConfigFile {
@@ -359,7 +377,6 @@ impl ConfigFile {
     }
 
     pub fn fingerprint(&self) -> Result<[u8; 32]> {
-        use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         std::io::copy(&mut self.file.reopen()?, &mut hash)?;
         if let Some(assets) = &self.assets {
@@ -367,12 +384,20 @@ impl ConfigFile {
         }
         Ok(hash.finalize().into())
     }
+
+    fn changes_only_rules(&self, next: &Self) -> bool {
+        self.non_rule_digest.is_some()
+            && self.non_rule_digest == next.non_rule_digest
+            && self.assets.as_ref().map(|asset| &asset.versions)
+                == next.assets.as_ref().map(|asset| &asset.versions)
+    }
 }
 
 pub fn private_config(value: &Value) -> Result<ConfigFile> {
     Ok(ConfigFile {
         file: write_private(value, &std::env::temp_dir())?,
         assets: None,
+        non_rule_digest: None,
     })
 }
 
@@ -403,6 +428,7 @@ pub fn private_copy(previous: &ConfigFile) -> Result<ConfigFile> {
     Ok(ConfigFile {
         file,
         assets: previous.assets.clone(),
+        non_rule_digest: previous.non_rule_digest,
     })
 }
 
@@ -449,6 +475,20 @@ pub async fn check(path: &Path, config: &ConfigFile) -> Result<()> {
 pub struct Engine {
     child: Child,
     config: ConfigFile,
+    routing_api: Option<TempDir>,
+}
+
+// These builds use atomic rule replacement and can bind RoutingService on a
+// private Unix socket. Older builds retain the existing restart path.
+pub fn supports_hot_routing(version: &str) -> bool {
+    crate::core_store::version_parts(version).is_some_and(|parts| parts >= [26, 10, 29])
+}
+
+const ROUTING_SOCKET: &str = "s";
+
+pub enum RulesReload {
+    Applied,
+    MessageTooLarge,
 }
 
 impl Engine {
@@ -456,6 +496,7 @@ impl Engine {
         path: PathBuf,
         config: ConfigFile,
         socks: std::net::SocketAddr,
+        version: &str,
     ) -> Result<Self> {
         if std::net::TcpListener::bind(socks).is_err() {
             bail!("SOCKS-порт занят: {socks}");
@@ -468,6 +509,26 @@ impl Engine {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        let api = if supports_hot_routing(version) {
+            let parent = config.path().parent().context("нет каталога Xray")?;
+            let dir = Builder::new()
+                .prefix("api-")
+                .permissions(Permissions::from_mode(0o700))
+                .tempdir_in(parent)?;
+            let socket = dir.path().join(ROUTING_SOCKET);
+            if socket.is_absolute() && socket.as_os_str().as_encoded_bytes().len() < 104 {
+                let extra = write_private(
+                    &json!({"api":{"tag":"@rh/routing-api","listen":socket,"services":["RoutingService"]}}),
+                    dir.path(),
+                )?;
+                command.arg("-c").arg(extra.path());
+                Some((dir, extra))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         #[cfg(target_os = "linux")]
         {
             let parent = std::process::id() as libc::pid_t;
@@ -499,8 +560,17 @@ impl Engine {
                 Ok::<bool, std::io::Error>(reply == [5, 0])
             })
             .await;
-            if matches!(ready, Ok(Ok(true))) {
-                return Ok(Self { child, config });
+            if matches!(ready, Ok(Ok(true)))
+                && api
+                    .as_ref()
+                    .is_none_or(|(dir, _)| dir.path().join(ROUTING_SOCKET).exists())
+            {
+                let routing_api = api.map(|(dir, _config)| dir);
+                return Ok(Self {
+                    child,
+                    config,
+                    routing_api,
+                });
             }
             time::sleep(Duration::from_millis(60)).await;
         }
@@ -509,6 +579,48 @@ impl Engine {
 
     pub fn config_file(&self) -> &ConfigFile {
         &self.config
+    }
+
+    pub fn can_reload_rules(&self, next: &ConfigFile) -> bool {
+        self.routing_api.is_some() && self.config.changes_only_rules(next)
+    }
+
+    pub async fn reload_rules(&self, path: &Path, config: &ConfigFile) -> Result<RulesReload> {
+        let api = self
+            .routing_api
+            .as_ref()
+            .context("API маршрутизации Xray недоступен")?;
+        let mut command = Command::new(path);
+        command
+            .kill_on_drop(true)
+            .args(["api", "adrules", "-s"])
+            .arg(format!(
+                "unix://{}",
+                api.path().join(ROUTING_SOCKET).display()
+            ))
+            .args(["-t", "8"])
+            .arg(config.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        config.set_environment(&mut command);
+        let output = time::timeout(Duration::from_secs(10), command.output()).await??;
+        if output.status.success() {
+            return Ok(RulesReload::Applied);
+        }
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        if diagnostic.starts_with(
+            "failed to perform AddRule: rpc error: code = ResourceExhausted desc = grpc:",
+        ) && (diagnostic.contains("received message larger than max")
+            || diagnostic.contains("trying to send message larger than max"))
+        {
+            return Ok(RulesReload::MessageTooLarge);
+        }
+        bail!("Xray не подтвердил замену правил ({})", output.status)
+    }
+
+    pub fn remember_config(&mut self, config: ConfigFile) {
+        self.config = config;
     }
 
     pub fn pid(&self) -> Option<u32> {

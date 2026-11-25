@@ -218,7 +218,7 @@ fn free_disk(dir: &Path) -> Result<u64> {
     Ok(available.try_into().unwrap_or(u64::MAX))
 }
 
-fn version_parts(value: &str) -> Option<[u32; 3]> {
+pub(crate) fn version_parts(value: &str) -> Option<[u32; 3]> {
     let version = value.strip_prefix('v').unwrap_or(value);
     let mut fields = version.split('.');
     let mut parts = [0; 3];

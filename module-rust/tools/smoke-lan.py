@@ -128,8 +128,14 @@ with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
         else:
             raise RuntimeError(f"Isolated origin did not start: {baseline.stderr}")
         trace = Path(fixture) / "xray-debug.log"
+        starts = Path(fixture) / "xray-starts"
         wrapper = Path(fixture) / "xray"
-        wrapper.write_text(f'#!/bin/sh\nexec /lab/xray "$@" >> "{trace}" 2>&1\n')
+        wrapper.write_text(
+            f'#!/bin/sh\nif [ "$1" = run ] && [ "$2" = -c ]; then\n'
+            f'    echo "$$" >> "{starts}"\n'
+            f'    exec /lab/xray "$@" >> "{trace}" 2>&1\nfi\n'
+            'exec /lab/xray "$@"\n'
+        )
         wrapper.chmod(0o700)
         process = subprocess.Popen([
             "/lab/" + os.environ.get("ROUTEHUB_LAN_BIN", "routehub-rust-final"), "serve", "-config", str(path),
@@ -155,6 +161,9 @@ with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
             if TYPE == "tproxy":
                 assert udp_probe().stdout.strip() == "origin: udp fixture"
 
+            initial_start = starts.read_text()
+            table = "mangle" if TYPE == "tproxy" else "nat"
+            initial_rules = run("iptables", "-t", table, "-S")
             revision = api("/api/plan")["revision"]
             blocked = api("/api/plan", "PUT", {
                 "revision": revision, "profiles": [],
@@ -170,6 +179,8 @@ with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
             assert "offline netfilter origin" in probe().stdout
             if TYPE == "tproxy":
                 assert udp_probe().stdout.strip() == "origin: udp fixture"
+            assert starts.read_text() == initial_start, "Rule edits restarted the live Xray"
+            assert run("iptables", "-t", table, "-S") == initial_rules
         finally:
             origin.terminate()
             udp_origin.terminate()

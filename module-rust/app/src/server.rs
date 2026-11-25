@@ -396,13 +396,19 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     drop(reservation);
     let xray = async {
         xray::check(&core_link, &xray_config).await?;
-        if managed.is_some() {
+        if let Some(candidate) = &managed {
             let candidate_config = xray::private_copy(&xray_config)?;
-            match initial_engine(&core_link, candidate_config, socks, capture.as_ref()).await {
+            match initial_engine(
+                &core_link,
+                candidate_config,
+                socks,
+                capture.as_ref(),
+                candidate.version(),
+            )
+            .await
+            {
                 Ok(instance) => {
-                    if let Some(candidate) = &managed {
-                        version = candidate.version().to_owned();
-                    }
+                    version = candidate.version().to_owned();
                     return Ok(instance);
                 }
                 Err(err) => {
@@ -414,7 +420,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                 }
             }
         }
-        initial_engine(&core_link, xray_config, socks, capture.as_ref()).await
+        initial_engine(&core_link, xray_config, socks, capture.as_ref(), &version).await
     }
     .await;
     let xray = match xray {
@@ -682,12 +688,13 @@ async fn initial_engine(
     config: xray::ConfigFile,
     socks: SocketAddr,
     capture: Option<&crate::lan::Capture>,
+    version: &str,
 ) -> Result<xray::Engine> {
     let Some(capture) = capture else {
-        return xray::Engine::start(path.to_owned(), config, socks).await;
+        return xray::Engine::start(path.to_owned(), config, socks, version).await;
     };
     capture.prepare().await?;
-    let engine = xray::Engine::start(path.to_owned(), config, socks).await;
+    let engine = xray::Engine::start(path.to_owned(), config, socks, version).await;
     match engine {
         Ok(engine) => {
             if let Err(error) = capture
@@ -915,7 +922,10 @@ impl Worker {
         }
         let previous = self.engine.take().context("Ядро не запущено")?;
         let old_config = previous.stop_for_restart().await?;
-        let attempt = match self.restart(candidate.path(), candidate_config).await {
+        let attempt = match self
+            .restart(candidate.path(), candidate_config, candidate.version())
+            .await
+        {
             Ok(current) if self.selected.vpn => {
                 let active = self.app.snapshot();
                 let group = active
@@ -977,7 +987,9 @@ impl Worker {
             },
             Err(error) => error,
         };
-        let restored = self.restart(&previous_path, old_config).await?;
+        let restored = self
+            .restart(&previous_path, old_config, &self.version)
+            .await?;
         self.app.telemetry.set_xray_pid(restored.pid());
         self.engine = Some(restored);
         Err(failure.context("Обновление не применилось, прежнее ядро Xray восстановлено"))
@@ -1305,7 +1317,12 @@ impl Worker {
         .map_err(ServerError::apply)?;
         let digest = config.fingerprint().map_err(ServerError::apply)?;
         let changed = digest != self.digest;
-        if changed {
+        let hot_reload = changed
+            && self
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.can_reload_rules(&config));
+        if changed && !hot_reload {
             xray::check(self.app.xray_path(), &config)
                 .await
                 .map_err(ServerError::apply)?;
@@ -1315,17 +1332,22 @@ impl Worker {
         let history = self.app.data_dir.join("revisions");
         let snapshot = transaction::archive(&history, &active.revision, &active.plan)
             .map_err(ServerError::apply)?;
-        let result = self
-            .activate(changed, config, pending, &self.config.clone())
-            .await;
-        if let Err(err) = result {
+        let destination = self.config.clone();
+        let result = if hot_reload {
+            self.reload_rules(config, pending, &destination).await
+        } else {
+            self.activate(changed, config, pending, &destination)
+                .await
+                .map(|()| changed)
+        };
+        let restarted = result.map_err(|err| {
             let _ = std::fs::remove_file(snapshot);
-            return Err(ServerError::apply(err));
-        }
+            ServerError::apply(err)
+        })?;
         self.digest = digest;
         self.app.update_awg_ports(&awg);
         self.awg = awg;
-        if changed && let Some(health) = &self.app.health {
+        if restarted && let Some(health) = &self.app.health {
             health.select(Some((&self.selected, &published.plan)));
         }
         *self
@@ -1351,6 +1373,45 @@ impl Worker {
         .await
     }
 
+    async fn reload_rules(
+        &mut self,
+        config: xray::ConfigFile,
+        pending: tempfile::NamedTempFile,
+        destination: &Path,
+    ) -> Result<bool> {
+        let path = self.app.xray_path().to_path_buf();
+        let engine = self.engine.as_mut().context("Ядро не запущено")?;
+        let failure = match engine.reload_rules(&path, &config).await {
+            Ok(xray::RulesReload::Applied) => match pending.persist(destination) {
+                Ok(_) => {
+                    engine.remember_config(config);
+                    return Ok(false);
+                }
+                Err(error) => error.error.into(),
+            },
+            Ok(xray::RulesReload::MessageTooLarge) => {
+                // gRPC rejected the message before invoking the router. Preserve
+                // support for large plans by using the checked start path.
+                xray::check(&path, &config).await?;
+                self.activate(true, config, pending, destination).await?;
+                return Ok(true);
+            }
+            Err(error) => error,
+        };
+        // Even a failed client request may have reached Xray. Reapply the
+        // last committed rules before reporting the failure to the caller.
+        if !matches!(
+            engine.reload_rules(&path, engine.config_file()).await,
+            Ok(xray::RulesReload::Applied)
+        ) {
+            let last_good = xray::private_copy(engine.config_file())?;
+            self.replace_config(true, last_good, || Ok(()))
+                .await
+                .context("не удалось восстановить прежнюю конфигурацию Xray")?;
+        }
+        Err(failure.context("изменения не применились, прежняя конфигурация восстановлена"))
+    }
+
     async fn replace_config(
         &mut self,
         changed: bool,
@@ -1368,7 +1429,7 @@ impl Worker {
             return Err(anyhow::anyhow!("Ядро не запущено"));
         };
         let old_config = previous.stop_for_restart().await?;
-        let new = self.restart(&path, config).await;
+        let new = self.restart(&path, config, &self.version).await;
         let failure = match new {
             Ok(engine) => match persist() {
                 Ok(_) => {
@@ -1386,14 +1447,19 @@ impl Worker {
             },
             Err(err) => err,
         };
-        let engine = self.restart(&path, old_config).await?;
+        let engine = self.restart(&path, old_config, &self.version).await?;
         self.app.telemetry.set_xray_pid(engine.pid());
         self.engine = Some(engine);
         Err(failure.context("изменения не применились, прежняя конфигурация восстановлена"))
     }
 
-    async fn restart(&self, path: &Path, config: xray::ConfigFile) -> Result<xray::Engine> {
-        let engine = xray::Engine::start(path.to_owned(), config, self.socks).await?;
+    async fn restart(
+        &self,
+        path: &Path,
+        config: xray::ConfigFile,
+        version: &str,
+    ) -> Result<xray::Engine> {
+        let engine = xray::Engine::start(path.to_owned(), config, self.socks, version).await?;
         if let Some(capture) = &self.capture {
             let pid = engine.pid().context("ядро Xray завершилось")?;
             if let Err(error) = capture.activate(pid).await {
@@ -2036,8 +2102,24 @@ async fn preview_plan(State(app): State<Arc<App>>, request: Request) -> Response
                 Err(error) => result["errors"] = json!([error.to_string()]),
             }
             if !checks_only {
-                result["warnings"] = json!([{"level":"warn","text":"Применение перезапустит ядро. Текущие соединения через RouteHub могут прерваться."}]);
-                result["restarts"] = json!(["Ядро Xray"]);
+                let version = current.runtime["xrayVersion"].as_str().unwrap_or_default();
+                if !xray::supports_hot_routing(version)
+                    || current.plan.profiles != plan.profiles
+                    || current.plan.geo_sources != plan.geo_sources
+                {
+                    result["warnings"] = json!([{"level":"warn","text":"Если параметры ядра изменятся, Xray перезапустится и текущие соединения могут прерваться."}]);
+                    result["restarts"] = json!(["Ядро Xray (при изменении параметров)"]);
+                } else if !plan.geo_sources.is_empty()
+                    || plan.profiles.iter().any(|profile| {
+                        profile.catalog_profile
+                            || profile.xray_group.is_some()
+                            || !profile.awg_config.is_empty()
+                    })
+                {
+                    result["restarts"] = json!([
+                        "Ядро Xray, если изменится набор выходов или файлов геоданных либо таблица превысит лимит Xray API"
+                    ]);
+                }
             }
         }
         Err(err) => result["errors"] = json!([err.to_string()]),

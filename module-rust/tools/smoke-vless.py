@@ -2,6 +2,7 @@
 
 import http.client
 import http.server
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,8 @@ VLESS_ID = "00000000-0000-4000-8000-000000000888"
 
 
 class Origin(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def do_GET(self):
         body = b"vless local origin"
         self.send_response(200)
@@ -36,29 +39,39 @@ def call(path, body=None):
     data = json.dumps(body).encode() if body is not None else None
     headers = {"Content-Type":"application/json","Origin":PANEL,"X-RouteHub-Key":KEY}
     with urllib.request.urlopen(urllib.request.Request(
-        PANEL + path, data=data, method="PUT" if path.endswith("/vpn") else "GET", headers=headers,
+        PANEL + path, data=data, method="PUT" if body is not None else "GET", headers=headers,
     ), timeout=10) as response:
         return json.load(response)
 
 
-def through_socks(port):
+@contextmanager
+def socks_connection(port):
     addr = socket.inet_aton(ORIGIN_HOST)
     with socket.create_connection(("127.0.0.1", PORT + 1), timeout=4) as client:
-        stream = client.makefile("rb")
-        client.sendall(b"\x05\x01\x00")
-        assert stream.read(2) == b"\x05\x00"
-        client.sendall(b"\x05\x01\x00\x01" + addr + struct.pack("!H", port))
-        assert stream.read(4) == b"\x05\x00\x00\x01"
-        assert len(stream.read(6)) == 6
-        client.sendall(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
-        with http.client.HTTPResponse(client) as response:
-            response.begin()
-            assert response.status == 200 and response.read() == b"vless local origin"
+        with client.makefile("rb") as stream:
+            client.sendall(b"\x05\x01\x00")
+            assert stream.read(2) == b"\x05\x00"
+            client.sendall(b"\x05\x01\x00\x01" + addr + struct.pack("!H", port))
+            assert stream.read(4) == b"\x05\x00\x00\x01"
+            assert len(stream.read(6)) == 6
+        yield client
+
+
+def query(client):
+    client.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    with http.client.HTTPResponse(client) as response:
+        response.begin()
+        assert response.status == 200 and response.read() == b"vless local origin"
+
+
+def through_socks(port):
+    with socks_connection(port) as client:
+        query(client)
 
 
 def run():
     subprocess.run(["ip","addr","add",ORIGIN_HOST+"/32","dev","lo"],check=True)
-    with tempfile.TemporaryDirectory(prefix="routehub-vless-") as fixture, http.server.HTTPServer((ORIGIN_HOST,0),Origin) as origin:
+    with tempfile.TemporaryDirectory(prefix="routehub-vless-") as fixture, http.server.ThreadingHTTPServer((ORIGIN_HOST,0),Origin) as origin:
         fixture = Path(fixture)
         thread = threading.Thread(target=origin.serve_forever,daemon=True)
         thread.start()
@@ -110,6 +123,22 @@ def run():
                         through_socks(port)
                         expected=f"tcp:{ORIGIN_HOST}:{port}"
                         assert expected in peer_log.read_text(), peer_log.read_text()
+                        with socks_connection(port) as existing:
+                            query(existing)
+                            before = call("/api/plan")
+                            count = peer_log.read_text().count(expected)
+                            after = call("/api/plan", {
+                                "revision": before["revision"], "profiles": before["profiles"],
+                                "rules": [{"name": "Direct fixture", "cidr": ORIGIN_HOST + "/32", "target": "direct"}],
+                            })
+                            assert after["revision"] != before["revision"]
+                            query(existing)
+                            through_socks(port)
+                            assert peer_log.read_text().count(expected) == count
+                            call("/api/plan", {"revision": after["revision"], "profiles": after["profiles"], "rules": []})
+                            query(existing)
+                            through_socks(port)
+                            assert peer_log.read_text().count(expected) == count + 1
                         count=peer_log.read_text().count(expected)
                         assert not call("/api/runtime/vpn",{"enabled":False})["vpn"]["enabled"]
                         through_socks(port)
@@ -132,7 +161,7 @@ def run():
                     peer.terminate()
                 peer.communicate(timeout=10)
                 origin.shutdown()
-    print("PASS: live Xray VLESS path, runtime VPN off and on, and direct egress")
+    print("PASS: established VLESS connection survived rule changes; new connections used the new route")
 
 
 if __name__ == "__main__":

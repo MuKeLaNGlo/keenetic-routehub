@@ -86,9 +86,13 @@ def run(binary, xray):
         key.touch(mode=0o600)
         key.write_text(KEY)
         wrapper = tmp / "fixture-xray"
+        xray_command = shlex.quote(str(xray))
         wrapper.write_text("#!/bin/sh\n"
                            "if [ \"$1\" = run ] && [ \"$2\" = -c ] && grep -q force-start-failure.example \"$3\"; then exit 74; fi\n"
-                           f"exec {shlex.quote(str(xray))} \"$@\"\n")
+                           "if [ \"$1\" = api ] && [ \"$2\" = adrules ] && grep -q force-hot-failure.example \"$7\"; then\n"
+                           f"    {xray_command} \"$@\" || exit $?\n"
+                           "    exit 74\nfi\n"
+                           f"exec {xray_command} \"$@\"\n")
         wrapper.chmod(0o700)
         command = [str(binary), "serve", "-config", str(config), "-xray", str(wrapper),
                    "-panel-key-file", str(key), "-helper-dir", str(tmp), "-dns-listen", ""]
@@ -121,7 +125,7 @@ def run(binary, xray):
                 rule = {"name": "Lab route", "domain": "example.net", "target": "@block"}
                 draft = {"revision": before["revision"], "profiles": [], "rules": [rule]}
                 preview = request("/api/panel/apply/preview", "POST", draft)
-                assert preview["errors"] == [] and preview["restarts"] == ["Ядро Xray"]
+                assert preview["errors"] == [] and preview["restarts"] == [], preview
                 assert request("/api/plan")["revision"] == before["revision"]
                 after = request("/api/plan", "PUT", draft)
                 assert after["revision"] != before["revision"] and after["rules"] == [rule]
@@ -138,7 +142,17 @@ def run(binary, xray):
                 assert restored["rules"] == []
                 socks(origin_port)
 
-                failure = {"revision": restored["revision"], "profiles": [], "rules": [
+                hot_failure = {"revision": restored["revision"], "profiles": [], "rules": [
+                    {"name": "Reject the update after Xray receives it", "domain": "force-hot-failure.example", "target": "@block"},
+                    {"name": "Block the fixture origin", "cidr": "127.0.0.1/32", "port": origin_port, "target": "@block"},
+                ]}
+                rejected = request("/api/plan", "PUT", hot_failure, expected=422)
+                assert "прежняя конфигурация восстановлена" in rejected["error"], rejected
+                assert request("/api/plan")["revision"] == restored["revision"]
+                assert json.loads(config.read_text())["rules"] == []
+                socks(origin_port)
+
+                failure = {"revision": restored["revision"], "profiles": [profiles["profiles"][0]], "rules": [
                     {"name": "Force Xray startup failure", "domain": "force-start-failure.example", "target": "@block"},
                 ]}
                 rejected = request("/api/plan", "PUT", failure, expected=422)
