@@ -143,6 +143,8 @@ pub struct XrayProfileGroup {
 #[serde(default, rename_all = "camelCase")]
 pub struct XrayGroupMember {
     pub protocol: String,
+    #[serde(skip_serializing)]
+    pub label: Option<String>,
     pub outbound: Value,
     #[serde(skip_serializing_if = "is_false")]
     pub fallback_only: bool,

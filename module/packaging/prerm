@@ -1,6 +1,7 @@
 #!/bin/sh
 
 [ -z "${IPKG_INSTROOT:-}" ] || exit 0
+[ "${1:-}" != "upgrade" ] || exit 0
 
 # The daemon detaches its redirect before shutting down the engine.
 if [ -x /opt/etc/init.d/S98routehub ]; then

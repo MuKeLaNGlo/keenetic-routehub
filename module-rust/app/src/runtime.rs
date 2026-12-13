@@ -26,7 +26,8 @@ pub struct Settings {
     pub discord_strategy: String,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Selected {
     pub vpn: bool,
     pub profile: String,

@@ -111,7 +111,8 @@ profile_command() {
         "$binary" --dry-run "$@"
         return $?
     fi
-    "$binary" "$@" </dev/null >> "$state_dir/nfqws2.log" 2>&1 9>&- &
+    rm -f "$state_dir/nfqws2.log"
+    "$binary" "$@" </dev/null >/dev/null 2>&1 9>&- &
     child_pid=$!
 }
 
@@ -244,7 +245,7 @@ stop_child() {
             kill -KILL "$child_pid" 2>/dev/null || :
         fi
     fi
-    rm -f "$state_file"
+    rm -f "$state_file" "$state_dir/nfqws2.log"
 }
 
 stop_service() {
@@ -286,6 +287,12 @@ capability() {
     if [ ! -r "$queue_file" ]; then printf '%s\n' missing-queue; return 0; fi
     detect_mode
     printf '%s\n' "$queue_mode"
+}
+
+engine_version() {
+    load_config || return 1
+    [ -x "$binary" ] || return 1
+    exec "$binary" --version
 }
 
 start_service() {
@@ -396,5 +403,6 @@ case "${1:-}" in
         ;;
     diagnostic) diagnostic_status ;;
     capability) capability ;;
-    *) fail 'Usage: routehub-zapret {check|start|stop|status|refresh|diagnostic|capability}' ;;
+    engine-version) engine_version ;;
+    *) fail 'Usage: routehub-zapret {check|start|stop|status|refresh|diagnostic|capability|engine-version}' ;;
 esac

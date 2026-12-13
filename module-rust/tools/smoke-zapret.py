@@ -97,9 +97,13 @@ def main():
                 raise RuntimeError("Panel did not start")
             before = request("/api/zapret/check", "POST", {"service":"youtube"})
             assert before["status"] == "disabled", before
+            engine = request("/api/runtime")["zapret"]
+            assert engine["engineStatus"] == "inactive", engine
+            assert engine["engineVersion"].startswith("v"), engine
             selected = request("/api/runtime/zapret","PUT",{"service":"youtube","enabled":True,"strategy":"variant-1"})
             assert selected["zapret"]["youtube"]["enabled"], selected
             assert selected["zapret"]["youtube"]["strategy"] == "variant-1"
+            assert selected["zapret"]["engineStatus"] == "running", selected
             daemon, baseline = read_queue()
             marked_tcp(None)
             assert read_queue() == (daemon, baseline), "unmarked flow used NFQUEUE"
@@ -110,6 +114,7 @@ def main():
             assert read_queue()[0] != daemon, "nfqws2 did not restart on strategy change"
             disabled = request("/api/runtime/zapret","PUT",{"service":"youtube","enabled":False})
             assert not disabled["zapret"]["youtube"]["enabled"]
+            assert disabled["zapret"]["engineStatus"] == "inactive", disabled
             assert not Path("/proc/net/netfilter/nfnetlink_queue").read_text().strip()
             assert request("/api/zapret/check","POST",{"service":"youtube"})["status"] == "disabled"
         finally:

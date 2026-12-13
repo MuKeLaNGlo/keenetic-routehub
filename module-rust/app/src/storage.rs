@@ -205,6 +205,8 @@ impl Log {
     }
 }
 
+pub const EXTRA_PROBE_MEMORY_BYTES: u64 = 72 * 1024 * 1024;
+
 pub fn read_proc_kib(data: &str, key: &str) -> Option<u64> {
     let value = data.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
@@ -213,4 +215,42 @@ pub fn read_proc_kib(data: &str, key: &str) -> Option<u64> {
     let mut words = value.split_whitespace();
     let number = words.next()?.parse::<u64>().ok()?;
     (words.next()? == "kB").then_some(number.checked_mul(1024)?)
+}
+
+pub fn probe_concurrency_from_meminfo(data: &str) -> usize {
+    read_proc_kib(data, "MemAvailable")
+        .filter(|bytes| *bytes >= EXTRA_PROBE_MEMORY_BYTES)
+        .map_or(2, |_| 4)
+}
+
+pub fn available_probe_concurrency() -> usize {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .map_or(2, |info| probe_concurrency_from_meminfo(&info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn available_probe_concurrency_uses_72_mib_threshold() {
+        assert_eq!(
+            probe_concurrency_from_meminfo("MemAvailable:   73727 kB\n"),
+            2
+        );
+        assert_eq!(
+            probe_concurrency_from_meminfo("MemAvailable:   73728 kB\n"),
+            4
+        );
+        assert_eq!(
+            probe_concurrency_from_meminfo("MemAvailable:  131072 kB\n"),
+            4
+        );
+        assert_eq!(
+            probe_concurrency_from_meminfo("MemTotal:      262144 kB\n"),
+            2
+        );
+        assert_eq!(probe_concurrency_from_meminfo(""), 2);
+    }
 }

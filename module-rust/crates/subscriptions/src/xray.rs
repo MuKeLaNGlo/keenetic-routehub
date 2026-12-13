@@ -592,6 +592,20 @@ struct BalanceCost {
     value: f64,
 }
 
+fn sanitize_member_label(tag: &str, outbound: &Value) -> Option<String> {
+    let name = label(tag);
+    if name.is_empty() {
+        return None;
+    }
+    if let Some((_, id)) = json_server(outbound)
+        && !id.is_empty()
+        && name.contains(id)
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
 fn xray_group(
     exits: &[&RawValue],
     balancer: &Balancer,
@@ -633,11 +647,14 @@ fn xray_group(
         if fallback {
             group.fallback = Some(group.members.len());
         }
+        let outbound = node
+            .outbound
+            .expect("JSON profile always contains outbound");
+        let member_label = sanitize_member_label(&shape.tag, &outbound);
         group.members.push(XrayGroupMember {
             protocol: node.protocol,
-            outbound: node
-                .outbound
-                .expect("JSON profile always contains outbound"),
+            label: member_label,
+            outbound,
             fallback_only: !selected,
         });
         member_tags.push(shape.tag);
@@ -1405,5 +1422,33 @@ mod trojan_probe_tests {
         profile.outbound.as_mut().unwrap()["streamSettings"]["tlsSettings"] =
             json!({"allowInsecure":true});
         assert!(pin_trojan_outbound(&profile, public).is_err());
+    }
+
+    #[test]
+    fn xray_group_preserves_sanitized_member_labels_without_leaking_secret() {
+        let raw = json!({
+            "remarks": "🇫🇮 LTE АВТО",
+            "outbounds": [
+                {
+                    "tag": "FI-1",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": "fi1.example.net", "port": 443, "users": [{"id": "a3333333-b333-4333-8333-a33333333333", "encryption": "none"}]}]},
+                    "streamSettings": {"network": "ws", "security": "tls", "wsSettings": {"host": "fi1.example.net", "path": "/"}}
+                },
+                {
+                    "tag": "leak-a3333333-b333-4333-8333-a33333333333",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": "fi2.example.net", "port": 443, "users": [{"id": "a3333333-b333-4333-8333-a33333333333", "encryption": "none"}]}]},
+                    "streamSettings": {"network": "ws", "security": "tls", "wsSettings": {"host": "fi2.example.net", "path": "/"}}
+                }
+            ],
+            "routing": {
+                "balancers": [{"tag": "auto", "selector": ["FI-", "leak-"], "strategy": {"type": "leastPing"}}]
+            }
+        });
+        let parsed = parse_xray_subscription(raw.to_string().as_bytes()).unwrap();
+        let group = parsed.profiles[0].xray_group.as_ref().unwrap();
+        assert_eq!(group.members[0].label.as_deref(), Some("FI-1"));
+        assert_eq!(group.members[1].label, None);
     }
 }

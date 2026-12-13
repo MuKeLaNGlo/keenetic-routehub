@@ -679,9 +679,8 @@ async fn resolve_ipv4(host: &str, specified: &str) -> Result<(Ipv4Addr, bool), &
     }
     timeout(DNS_TIMEOUT, lookup_public_ipv4(host))
         .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or("Резолвер роутера не вернул IPv4.")?
+        .map_err(|_| "Таймаут DNS-резолвера роутера.")?
+        .map_err(|_| "Резолвер роутера не вернул IPv4.")?
         .first()
         .copied()
         .map(|ip| (ip, true))

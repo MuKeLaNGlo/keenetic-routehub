@@ -128,6 +128,7 @@ def build(version, output_dir, epoch, binary=None):
     metadata = {
         "control": (control, 0o644),
         "conffiles": (("\n".join(config_files) + "\n").encode(), 0o644),
+        "postinst": ((PACKAGING / "postinst").read_bytes(), 0o755),
         "prerm": ((PACKAGING / "prerm").read_bytes(), 0o755),
         "postrm": ((PACKAGING / "postrm").read_bytes(), 0o755),
     }

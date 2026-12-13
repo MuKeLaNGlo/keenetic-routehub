@@ -312,13 +312,76 @@ pub fn write_new(path: &Path, value: &Value) -> Result<()> {
     Ok(())
 }
 
+enum OwnedDir {
+    Temp(TempDir),
+    Adopted(PathBuf),
+}
+
+impl OwnedDir {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Temp(dir) => dir.path(),
+            Self::Adopted(path) => path.as_path(),
+        }
+    }
+
+    fn forget(self) -> PathBuf {
+        let path = self.path().to_path_buf();
+        std::mem::forget(self);
+        path
+    }
+}
+
+impl Drop for OwnedDir {
+    fn drop(&mut self) {
+        if let Self::Adopted(path) = self {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+enum OwnedFile {
+    Temp(NamedTempFile),
+    Adopted(PathBuf),
+}
+
+impl OwnedFile {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Temp(file) => file.path(),
+            Self::Adopted(path) => path.as_path(),
+        }
+    }
+
+    fn reopen(&self) -> std::io::Result<File> {
+        match self {
+            Self::Temp(file) => file.reopen(),
+            Self::Adopted(path) => File::open(path),
+        }
+    }
+
+    fn forget(self) -> PathBuf {
+        let path = self.path().to_path_buf();
+        std::mem::forget(self);
+        path
+    }
+}
+
+impl Drop for OwnedFile {
+    fn drop(&mut self) {
+        if let Self::Adopted(path) = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 struct AssetFiles {
-    dir: tempfile::TempDir,
+    dir: OwnedDir,
     versions: Vec<(String, String)>,
 }
 
 pub struct ConfigFile {
-    file: NamedTempFile,
+    file: OwnedFile,
     assets: Option<Arc<AssetFiles>>,
     non_rule_digest: Option<[u8; 32]>,
 }
@@ -341,10 +404,13 @@ impl RuntimeConfig {
         } else {
             let dir = Builder::new().prefix("xray-geo-").tempdir_in(root)?;
             geo.stage_runtime(&dir.path().join("assets"), &self.names)?;
-            Some(Arc::new(AssetFiles { dir, versions }))
+            Some(Arc::new(AssetFiles {
+                dir: OwnedDir::Temp(dir),
+                versions,
+            }))
         };
         Ok(ConfigFile {
-            file: write_private(&self.json, root)?,
+            file: OwnedFile::Temp(write_private(&self.json, root)?),
             assets,
             non_rule_digest: non_rule_digest(&self.json)?,
         })
@@ -366,6 +432,32 @@ fn non_rule_digest(config: &Value) -> Result<Option<[u8; 32]>> {
 }
 
 impl ConfigFile {
+    pub fn adopt(
+        config_path: PathBuf,
+        assets_dir: Option<(PathBuf, Vec<(String, String)>)>,
+    ) -> Result<Self> {
+        let file = File::open(&config_path)?;
+        let json: Value = serde_json::from_reader(std::io::BufReader::new(file))?;
+        let non_rule_digest = non_rule_digest(&json)?;
+        let assets = assets_dir.map(|(dir, versions)| {
+            Arc::new(AssetFiles {
+                dir: OwnedDir::Adopted(dir),
+                versions,
+            })
+        });
+        Ok(Self {
+            file: OwnedFile::Adopted(config_path),
+            assets,
+            non_rule_digest,
+        })
+    }
+
+    pub fn assets_handoff(&self) -> Option<(PathBuf, Vec<(String, String)>)> {
+        self.assets
+            .as_ref()
+            .map(|assets| (assets.dir.path().to_path_buf(), assets.versions.clone()))
+    }
+
     pub fn path(&self) -> &Path {
         self.file.path()
     }
@@ -395,7 +487,7 @@ impl ConfigFile {
 
 pub fn private_config(value: &Value) -> Result<ConfigFile> {
     Ok(ConfigFile {
-        file: write_private(value, &std::env::temp_dir())?,
+        file: OwnedFile::Temp(write_private(value, &std::env::temp_dir())?),
         assets: None,
         non_rule_digest: None,
     })
@@ -426,7 +518,7 @@ pub fn private_copy(previous: &ConfigFile) -> Result<ConfigFile> {
         .tempfile_in(parent)?;
     std::io::copy(&mut previous.file.reopen()?, file.as_file_mut())?;
     Ok(ConfigFile {
-        file,
+        file: OwnedFile::Temp(file),
         assets: previous.assets.clone(),
         non_rule_digest: previous.non_rule_digest,
     })
@@ -472,10 +564,22 @@ pub async fn check(path: &Path, config: &ConfigFile) -> Result<()> {
     Ok(())
 }
 
+enum EngineProcess {
+    Child(Child),
+    Adopted { pid: u32, exited: bool },
+}
+
+pub struct EngineHandoff {
+    pub pid: Option<u32>,
+    pub config_path: PathBuf,
+    pub assets: Option<(PathBuf, Vec<(String, String)>)>,
+    pub routing_api_dir: Option<PathBuf>,
+}
+
 pub struct Engine {
-    child: Child,
+    process: EngineProcess,
     config: ConfigFile,
-    routing_api: Option<TempDir>,
+    routing_api: Option<OwnedDir>,
 }
 
 // These builds use atomic rule replacement and can bind RoutingService on a
@@ -565,9 +669,9 @@ impl Engine {
                     .as_ref()
                     .is_none_or(|(dir, _)| dir.path().join(ROUTING_SOCKET).exists())
             {
-                let routing_api = api.map(|(dir, _config)| dir);
+                let routing_api = api.map(|(dir, _config)| OwnedDir::Temp(dir));
                 return Ok(Self {
-                    child,
+                    process: EngineProcess::Child(child),
                     config,
                     routing_api,
                 });
@@ -619,16 +723,72 @@ impl Engine {
         bail!("Xray не подтвердил замену правил ({})", output.status)
     }
 
+    pub fn adopt(pid: u32, config: ConfigFile, routing_api_dir: Option<PathBuf>) -> Self {
+        Self {
+            process: EngineProcess::Adopted { pid, exited: false },
+            config,
+            routing_api: routing_api_dir.map(OwnedDir::Adopted),
+        }
+    }
+
+    pub fn into_handoff(mut self) -> EngineHandoff {
+        let pid = self.pid();
+        let assets = self.config.assets_handoff();
+        std::mem::forget(self.config.assets.take());
+        let config_path = self.config.file.forget();
+        let routing_api_dir = self.routing_api.take().map(OwnedDir::forget);
+        std::mem::forget(self.process);
+        EngineHandoff {
+            pid,
+            config_path,
+            assets,
+            routing_api_dir,
+        }
+    }
+
     pub fn remember_config(&mut self, config: ConfigFile) {
         self.config = config;
     }
 
     pub fn pid(&self) -> Option<u32> {
-        self.child.id()
+        match &self.process {
+            EngineProcess::Child(child) => child.id(),
+            EngineProcess::Adopted { pid, exited } => (!*exited).then_some(*pid),
+        }
     }
 
     pub async fn wait(&mut self) -> Result<std::process::ExitStatus> {
-        Ok(self.child.wait().await?)
+        match &mut self.process {
+            EngineProcess::Child(child) => Ok(child.wait().await?),
+            EngineProcess::Adopted { pid, exited } => {
+                ensure!(!*exited, "ядро Xray уже завершилось");
+                let mut sigchld =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+                loop {
+                    let mut status: libc::c_int = 0;
+                    // SAFETY: pid is our adopted direct child process.
+                    let res =
+                        unsafe { libc::waitpid(*pid as libc::pid_t, &mut status, libc::WNOHANG) };
+                    if res == *pid as libc::pid_t {
+                        *exited = true;
+                        use std::os::unix::process::ExitStatusExt;
+                        return Ok(std::process::ExitStatus::from_raw(status));
+                    }
+                    if res < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        *exited = true;
+                        return Err(err.into());
+                    }
+                    tokio::select! {
+                        _ = sigchld.recv() => {},
+                        _ = time::sleep(Duration::from_millis(250)) => {},
+                    }
+                }
+            }
+        }
     }
 
     pub async fn stop(self) -> Result<()> {
@@ -636,18 +796,51 @@ impl Engine {
     }
 
     pub async fn stop_for_restart(mut self) -> Result<ConfigFile> {
-        if self.child.try_wait()?.is_none() {
-            if let Some(pid) = self.child.id() {
-                // SAFETY: pid is the live direct child owned by this Engine.
-                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        match &mut self.process {
+            EngineProcess::Child(child) => {
+                if child.try_wait()?.is_none() {
+                    if let Some(pid) = child.id() {
+                        // SAFETY: pid is the live direct child owned by this Engine.
+                        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                    }
+                    if time::timeout(Duration::from_secs(1), child.wait())
+                        .await
+                        .is_err()
+                    {
+                        child.kill().await?;
+                    }
+                }
             }
-            if time::timeout(Duration::from_secs(1), self.child.wait())
-                .await
-                .is_err()
-            {
-                self.child.kill().await?;
+            EngineProcess::Adopted { pid, exited } => {
+                if !*exited {
+                    stop_adopted_child(*pid).await;
+                    *exited = true;
+                }
             }
         }
         Ok(self.config)
+    }
+}
+
+pub async fn stop_adopted_child(pid: u32) {
+    let mut status: libc::c_int = 0;
+    // SAFETY: pid is our adopted direct child process.
+    let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+    if waited == 0 {
+        // SAFETY: pid is our live child.
+        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let res = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+            if res != 0 {
+                break;
+            }
+            if Instant::now() >= deadline {
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                unsafe { libc::waitpid(pid as i32, &mut status, 0) };
+                break;
+            }
+            time::sleep(Duration::from_millis(25)).await;
+        }
     }
 }

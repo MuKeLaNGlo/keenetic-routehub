@@ -26,6 +26,14 @@ enum Mode {
 
 impl Capture {
     pub fn new(plan: &Plan, directory: &Path) -> Result<Self> {
+        Self::build(plan, directory, true)
+    }
+
+    pub fn new_handoff(plan: &Plan, directory: &Path) -> Result<Self> {
+        Self::build(plan, directory, false)
+    }
+
+    fn build(plan: &Plan, directory: &Path, check_port: bool) -> Result<Self> {
         ensure!(cfg!(target_os = "linux"), "Захват LAN доступен на Linux");
         let transparent = plan
             .transparent
@@ -41,11 +49,14 @@ impl Capture {
             Mode::Tproxy => "routehub-transparent",
         });
         let listener = plan.panel_host.clone();
-        let bind = match mode {
-            Mode::Redirect => listener.as_str(),
-            Mode::Tproxy => "127.0.0.1",
-        };
-        std::net::TcpListener::bind((bind, transparent.port)).context("порт захвата LAN занят")?;
+        if check_port {
+            let bind = match mode {
+                Mode::Redirect => listener.as_str(),
+                Mode::Tproxy => "127.0.0.1",
+            };
+            std::net::TcpListener::bind((bind, transparent.port))
+                .context("порт захвата LAN занят")?;
+        }
         Ok(Self {
             helper,
             mode,
@@ -100,6 +111,10 @@ impl Capture {
             Mode::Tproxy => "stop",
         }])
         .await
+    }
+
+    pub async fn refresh(&self) -> Result<()> {
+        self.run(&["refresh"]).await
     }
 
     pub async fn cleanup(&self) -> Result<()> {

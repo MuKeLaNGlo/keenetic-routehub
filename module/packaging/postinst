@@ -1,0 +1,8 @@
+#!/bin/sh
+
+[ -z "${IPKG_INSTROOT:-}" ] || exit 0
+[ "${PKG_ROOT:-/}" = "/" ] || exit 0
+
+if [ -x /opt/etc/init.d/S98routehub ] && /opt/etc/init.d/S98routehub status >/dev/null 2>&1; then
+    /opt/etc/init.d/S98routehub upgrade || true
+fi

@@ -90,10 +90,13 @@ pub struct CatalogReferences<'a> {
     pub default_target: &'a str,
     pub global_targets: &'a [String],
     pub device_targets: &'a [String],
+    pub active_profile: &'a str,
+    pub boot_profile: &'a str,
+    pub last_profile: &'a str,
 }
 
 impl CatalogReferences<'_> {
-    fn for_profile(&self, id: &str) -> Vec<String> {
+    pub fn for_profile(&self, id: &str) -> Vec<String> {
         let mut refs = Vec::new();
         if self.default_target == id {
             refs.push("Маршрут по умолчанию".into());
@@ -103,6 +106,19 @@ impl CatalogReferences<'_> {
         }
         if self.device_targets.iter().any(|target| target == id) {
             refs.push("Правила устройств".into());
+        }
+        if !self.active_profile.is_empty() && self.active_profile == id {
+            refs.push("Основной профиль".into());
+        }
+        if !self.boot_profile.is_empty() && self.boot_profile == id {
+            refs.push("Автозапуск".into());
+        }
+        if !self.last_profile.is_empty()
+            && self.last_profile == id
+            && self.active_profile != id
+            && self.boot_profile != id
+        {
+            refs.push("Последний профиль".into());
         }
         refs
     }
@@ -187,25 +203,121 @@ pub fn merge_subscription_profiles(
 pub struct ProfileDelta {
     replacement: BTreeMap<usize, Profile>,
     added: Vec<Profile>,
+    removed: HashSet<usize>,
 }
 
 impl ProfileDelta {
     pub fn profiles<'a>(&'a self, base: &'a [Profile]) -> impl Iterator<Item = &'a Profile> {
         base.iter()
             .enumerate()
+            .filter(|(index, _)| !self.removed.contains(index))
             .map(|(index, original)| self.replacement.get(&index).unwrap_or(original))
             .chain(self.added.iter())
     }
 
     pub fn unchanged(&self) -> bool {
-        self.replacement.is_empty() && self.added.is_empty()
+        self.replacement.is_empty() && self.added.is_empty() && self.removed.is_empty()
+    }
+
+    pub fn mark_removed(&mut self, index: usize) {
+        self.replacement.remove(&index);
+        self.removed.insert(index);
     }
 
     pub fn apply(self, base: &mut Vec<Profile>) {
         for (index, profile) in self.replacement {
-            base[index] = profile;
+            if !self.removed.contains(&index) {
+                base[index] = profile;
+            }
+        }
+        if !self.removed.is_empty() {
+            let mut index = 0;
+            base.retain(|_| {
+                let keep = !self.removed.contains(&index);
+                index += 1;
+                keep
+            });
         }
         base.extend(self.added);
+    }
+}
+
+pub fn prune_unreferenced_missing(
+    profiles: &mut Vec<Profile>,
+    subscription_id: &str,
+    references: &CatalogReferences<'_>,
+) -> usize {
+    let before = profiles.len();
+    profiles.retain(|profile| {
+        !(profile.subscription_id == subscription_id
+            && profile.subscription_missing
+            && references.for_profile(&profile.id).is_empty())
+    });
+    before - profiles.len()
+}
+
+pub fn prune_missing_in_delta(
+    base: &[Profile],
+    subscription_id: &str,
+    references: &CatalogReferences<'_>,
+    delta: &mut ProfileDelta,
+    preview: &mut SubscriptionPreview,
+) {
+    for (i, prior) in base.iter().enumerate() {
+        if prior.subscription_id == subscription_id
+            && prior.subscription_missing
+            && references.for_profile(&prior.id).is_empty()
+        {
+            delta.mark_removed(i);
+            preview.missing.push(MissingSubscriptionProfile {
+                profile_id: prior.id.clone(),
+                name: nonempty(&prior.label, &prior.upstream_name).into(),
+                used_by: Vec::new(),
+            });
+        }
+    }
+}
+
+fn normalize_group_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn xray_group_name_key(entry: &Profile) -> String {
+    if entry.xray_group.is_some() {
+        let name = normalize_group_name(&entry.upstream_name);
+        if !name.is_empty() {
+            return format!("xray-group-name|{name}");
+        }
+    }
+    String::new()
+}
+
+fn push_ambiguous_candidates(
+    prior: &Profile,
+    incoming: &[Profile],
+    next_to_old: &HashMap<usize, usize>,
+    preview: &mut SubscriptionPreview,
+) {
+    let endpoint = subscription_endpoint_key(prior);
+    if endpoint.is_empty() {
+        return;
+    }
+    let candidates: Vec<_> = incoming
+        .iter()
+        .enumerate()
+        .filter(|(index, candidate)| {
+            !next_to_old.contains_key(index) && endpoint == subscription_endpoint_key(candidate)
+        })
+        .map(|(_, candidate)| candidate.upstream_name.clone())
+        .collect();
+    if !candidates.is_empty() {
+        preview.ambiguous.push(AmbiguousSubscriptionProfile {
+            profile_id: prior.id.clone(),
+            candidates,
+        });
     }
 }
 
@@ -244,6 +356,7 @@ pub fn subscription_profile_changes(
     for key in [
         by_endpoint_and_name as fn(&Profile) -> String,
         subscription_endpoint_key,
+        xray_group_name_key,
     ] {
         let old = group_rows(
             base,
@@ -330,8 +443,23 @@ pub fn subscription_profile_changes(
         });
     }
     for (i, prior) in base.iter().enumerate() {
-        if prior.subscription_id != source.id || matched.contains(&i) || prior.subscription_missing
-        {
+        if prior.subscription_id != source.id || matched.contains(&i) {
+            continue;
+        }
+        let used_by = references.for_profile(&prior.id);
+        if used_by.is_empty() {
+            delta.removed.insert(i);
+            preview.missing.push(MissingSubscriptionProfile {
+                profile_id: prior.id.clone(),
+                name: nonempty(&prior.label, &prior.upstream_name).into(),
+                used_by,
+            });
+            if !prior.subscription_missing {
+                push_ambiguous_candidates(prior, incoming, &next_to_old, preview);
+            }
+            continue;
+        }
+        if prior.subscription_missing {
             continue;
         }
         delta.replacement.insert(
@@ -344,30 +472,16 @@ pub fn subscription_profile_changes(
         preview.missing.push(MissingSubscriptionProfile {
             profile_id: prior.id.clone(),
             name: nonempty(&prior.label, &prior.upstream_name).into(),
-            used_by: references.for_profile(&prior.id),
+            used_by,
         });
-        let endpoint = subscription_endpoint_key(prior);
-        if endpoint.is_empty() {
-            continue;
-        }
-        let candidates: Vec<_> = incoming
-            .iter()
-            .enumerate()
-            .filter(|(index, candidate)| {
-                !next_to_old.contains_key(index) && endpoint == subscription_endpoint_key(candidate)
-            })
-            .map(|(_, candidate)| candidate.upstream_name.clone())
-            .collect();
-        if !candidates.is_empty() {
-            preview.ambiguous.push(AmbiguousSubscriptionProfile {
-                profile_id: prior.id.clone(),
-                candidates,
-            });
-        }
+        push_ambiguous_candidates(prior, incoming, &next_to_old, preview);
     }
     if delta
         .profiles(base)
-        .filter(|entry| entry.catalog_profile)
+        .filter(|entry| {
+            entry.catalog_profile
+                && (!entry.subscription_missing || !references.for_profile(&entry.id).is_empty())
+        })
         .count()
         > MAX_CATALOG_PROFILES
     {
@@ -460,4 +574,207 @@ fn json_endpoint_key(outbound: &Value) -> String {
         inner("httpupgradeSettings", "path"),
     ]
     .join("|")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{XrayGroupMember, XrayProfileGroup};
+    use serde_json::json;
+
+    fn vless_profile(id: &str, name: &str, host: &str, sub_id: &str) -> Profile {
+        let uri = format!(
+            "vless://a3333333-b333-4333-8333-a33333333333@{host}:443?type=tcp&security=tls#{name}"
+        );
+        Profile {
+            id: id.into(),
+            protocol: "vless".into(),
+            label: name.into(),
+            uri: uri.clone(),
+            subscription_id: sub_id.into(),
+            upstream_key: digest(&uri),
+            upstream_name: name.into(),
+            catalog_profile: true,
+            ..Default::default()
+        }
+    }
+
+    fn group_profile(id: &str, name: &str, hosts: &[&str], sub_id: &str) -> Profile {
+        let members: Vec<_> = hosts
+            .iter()
+            .map(|host| XrayGroupMember {
+                protocol: "vless".into(),
+                label: Some((*host).into()),
+                outbound: json!({
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": host, "port": 443, "users": [{"id": "a3333333-b333-4333-8333-a33333333333", "encryption": "none"}]}]},
+                    "streamSettings": {"network": "ws", "security": "tls", "wsSettings": {"host": host, "path": "/"}}
+                }),
+                fallback_only: false,
+            })
+            .collect();
+        Profile {
+            id: id.into(),
+            protocol: "vless".into(),
+            label: name.into(),
+            xray_group: Some(XrayProfileGroup {
+                strategy: "leastPing".into(),
+                members,
+                ..Default::default()
+            }),
+            subscription_id: sub_id.into(),
+            upstream_key: digest(format!("{name}|{}", hosts.join(","))),
+            upstream_name: name.into(),
+            catalog_profile: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn prunes_unreferenced_missing_and_retains_referenced_profiles() {
+        let source = Subscription {
+            id: "sub-1".into(),
+            ..Default::default()
+        };
+        let mut stale_missing = vless_profile("sub-stale", "Stale", "stale.example.net", "sub-1");
+        stale_missing.subscription_missing = true;
+        let disappeared_unref = vless_profile("sub-gone", "Gone", "gone.example.net", "sub-1");
+        let disappeared_active =
+            vless_profile("sub-active", "Active", "active.example.net", "sub-1");
+        let kept = vless_profile("sub-kept", "Kept", "kept.example.net", "sub-1");
+
+        let base = vec![
+            stale_missing,
+            disappeared_unref,
+            disappeared_active,
+            kept.clone(),
+        ];
+        let incoming = vec![Profile {
+            id: String::new(),
+            ..kept
+        }];
+        let refs = CatalogReferences {
+            active_profile: "sub-active",
+            ..Default::default()
+        };
+        let mut preview = SubscriptionPreview::new(&source.id, Utc::now());
+        let delta =
+            subscription_profile_changes(&base, &source, &incoming, &refs, &mut preview).unwrap();
+
+        assert_eq!(preview.missing.len(), 3);
+        let delta_ids: Vec<_> = delta.profiles(&base).map(|p| p.id.as_str()).collect();
+        assert_eq!(delta_ids, vec!["sub-active", "sub-kept"]);
+
+        let mut applied = base.clone();
+        delta.apply(&mut applied);
+        assert_eq!(applied.len(), 2);
+        assert_eq!(applied[0].id, "sub-active");
+        assert!(applied[0].subscription_missing);
+        assert_eq!(applied[1].id, "sub-kept");
+        assert!(!applied[1].subscription_missing);
+
+        let unreferenced_refs = CatalogReferences::default();
+        let pruned = prune_unreferenced_missing(&mut applied, "sub-1", &unreferenced_refs);
+        assert_eq!(pruned, 1);
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].id, "sub-kept");
+    }
+
+    #[test]
+    fn prune_unreferenced_missing_is_scoped_to_subscription_id() {
+        let mut missing_sub_a =
+            vless_profile("sub-a-missing", "Missing A", "a.example.net", "sub-a");
+        missing_sub_a.subscription_missing = true;
+        let mut missing_sub_b =
+            vless_profile("sub-b-missing", "Missing B", "b.example.net", "sub-b");
+        missing_sub_b.subscription_missing = true;
+
+        let mut profiles = vec![missing_sub_a, missing_sub_b];
+        let pruned =
+            prune_unreferenced_missing(&mut profiles, "sub-b", &CatalogReferences::default());
+        assert_eq!(pruned, 1);
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, "sub-a-missing");
+    }
+
+    #[test]
+    fn xray_group_updates_in_place_on_pool_resize_without_ghost_duplicate() {
+        let source = Subscription {
+            id: "sub-1".into(),
+            ..Default::default()
+        };
+        let mut old_group = group_profile(
+            "sub-stable-group",
+            "🇫🇮 LTE АВТО",
+            &["n1.example.net", "n2.example.net", "n3.example.net"],
+            "sub-1",
+        );
+        old_group.label = "Мой Финляндия".into();
+
+        let incoming_group = group_profile(
+            "",
+            "  🇫🇮   LTE АВТО ",
+            &["n1.example.net", "n4.example.net"],
+            "",
+        );
+
+        let mut preview = SubscriptionPreview::new(&source.id, Utc::now());
+        let merged = merge_subscription_profiles(
+            &[old_group],
+            &source,
+            &[incoming_group.clone()],
+            &CatalogReferences::default(),
+            &mut preview,
+        )
+        .unwrap();
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, "sub-stable-group");
+        assert_eq!(merged[0].label, "Мой Финляндия");
+        assert_eq!(merged[0].upstream_key, incoming_group.upstream_key);
+        assert_eq!(merged[0].xray_group.as_ref().unwrap().members.len(), 2);
+        assert!(preview.added.is_empty());
+        assert!(preview.missing.is_empty());
+        assert_eq!(preview.changed.len(), 1);
+        assert_eq!(preview.changed[0].kind, "params");
+    }
+
+    #[test]
+    fn removed_missing_profiles_do_not_count_against_catalog_limit() {
+        let source = Subscription {
+            id: "sub-1".into(),
+            ..Default::default()
+        };
+        let mut base = Vec::new();
+        for idx in 0..MAX_CATALOG_PROFILES {
+            let mut profile = vless_profile(
+                &format!("sub-old-{idx}"),
+                &format!("Old {idx}"),
+                &format!("old{idx}.example.net"),
+                "sub-1",
+            );
+            profile.subscription_missing = idx < 10;
+            base.push(profile);
+        }
+        let incoming: Vec<_> = (0..MAX_CATALOG_PROFILES)
+            .map(|idx| {
+                vless_profile(
+                    "",
+                    &format!("New {idx}"),
+                    &format!("new{idx}.example.net"),
+                    "",
+                )
+            })
+            .collect();
+        let mut preview = SubscriptionPreview::new(&source.id, Utc::now());
+        let merged = merge_subscription_profiles(
+            &base,
+            &source,
+            &incoming,
+            &CatalogReferences::default(),
+            &mut preview,
+        )
+        .unwrap();
+        assert_eq!(merged.len(), MAX_CATALOG_PROFILES);
+    }
 }

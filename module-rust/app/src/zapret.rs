@@ -77,13 +77,52 @@ impl Zapret {
     }
 
     pub async fn capability(&self) -> bool {
-        let response = timeout(
-            Duration::from_millis(800),
-            self.helper("capability").output(),
+        matches!(
+            self.read_helper("capability")
+                .await
+                .as_deref()
+                .map(str::trim),
+            Some("connbytes" | "userspace")
         )
-        .await;
-        matches!(response, Ok(Ok(output)) if output.status.success()
-            && matches!(output.stdout.as_slice().trim_ascii(), b"connbytes" | b"userspace"))
+    }
+
+    pub async fn engine_status(&self) -> &'static str {
+        let output = self.read_helper("status").await;
+        match output
+            .as_deref()
+            .and_then(|line| line.split_whitespace().next())
+        {
+            Some("inactive") => "inactive",
+            Some("running") => "running",
+            Some("degraded") => "degraded",
+            _ => "unknown",
+        }
+    }
+
+    pub async fn engine_version(&self) -> Option<String> {
+        let output = self.read_helper("engine-version").await?;
+        let (_, details) = output.lines().next()?.split_once(" version ")?;
+        let version = details.split_whitespace().next()?;
+        (version.len() <= 32
+            && version.strip_prefix('v').is_some_and(|number| {
+                number.starts_with(|c: char| c.is_ascii_digit())
+                    && number
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b".+-".contains(&c))
+            }))
+        .then(|| version.to_owned())
+    }
+
+    async fn read_helper(&self, action: &str) -> Option<String> {
+        let response = timeout(Duration::from_millis(800), self.helper(action).output())
+            .await
+            .ok()?
+            .ok()?;
+        if response.status.success() {
+            String::from_utf8(response.stdout).ok()
+        } else {
+            None
+        }
     }
 
     pub fn validate(&self, selection: &Selected) -> Result<()> {

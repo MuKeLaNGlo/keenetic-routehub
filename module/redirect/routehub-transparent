@@ -18,7 +18,7 @@ start_stamp() {
 }
 
 read_state() {
-    read -r interface source port owner stamp < "$state"
+    read -r interface source port owner stamp generation < "$state"
 }
 
 owner_alive() {
@@ -94,9 +94,13 @@ attach() {
 action=${1:-}
 if [ "$action" = watch ]; then
     [ -s "$state" ] || exit 0
-    read_state
-    while owner_alive && [ -s "$state" ]; do sleep 1; done
-    if [ -s "$state" ]; then "$0" stop-if "$owner" "$stamp"; fi
+    gen=${2:-}
+    while [ -s "$state" ] && read_state && [ "${generation:-}" = "$gen" ]; do
+        if ! owner_alive; then
+            if "$0" stop-if "$owner" "$stamp" "$gen"; then exit 0; fi
+        fi
+        sleep 1
+    done
     exit 0
 fi
 
@@ -133,12 +137,16 @@ case "$action" in
             exit 1
         fi
         umask 077
-        printf '%s %s %s %s %s\n' "$interface" "$source" "$port" "$owner" "$stamp" > "$state"
+        pending=$(mktemp /opt/var/run/.routehub-transparent.XXXXXX)
+        generation=${pending##*.}
+        trap 'rm -f "$pending"; rmdir "$lock"' EXIT
+        printf '%s %s %s %s %s %s\n' "$interface" "$source" "$port" "$owner" "$stamp" "$generation" > "$pending"
+        mv -f "$pending" "$state"
         trap '[ ! -s "$state" ] || cleanup; rmdir "$lock"' EXIT
         ip -4 route add local 0.0.0.0/0 dev lo table "$table"
         ip -4 rule add pref "$priority" fwmark "$mark" lookup "$table"
         attach
-        "$0" watch >/dev/null 2>&1 </dev/null &
+        "$0" watch "$generation" >/dev/null 2>&1 </dev/null 9>&- &
         trap 'rmdir "$lock"' EXIT
         ;;
     refresh)
@@ -154,7 +162,7 @@ case "$action" in
         [ -s "$state" ] || exit 0
         read_state
         if [ "$action" = stop-if ]; then
-            [ "${2:-}" = "$owner" ] && [ "${3:-}" = "$stamp" ] || exit 0
+            [ "${2:-}" = "$owner" ] && [ "${3:-}" = "$stamp" ] && [ "${4:-}" = "${generation:-}" ] || exit 0
         fi
         cleanup
         ;;

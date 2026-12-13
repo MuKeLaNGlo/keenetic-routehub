@@ -104,14 +104,48 @@ forget_redirected_sessions() {
     done
 }
 
+cleanup_orphan_chain() {
+    local rules old_ifs line noglob=0
+    rules=$(nat -S PREROUTING) || return 1
+    case $- in *f*) noglob=1 ;; esac
+    set -f
+    old_ifs=$IFS
+    IFS='
+'
+    for line in $rules; do
+        case "$line" in
+            "-A PREROUTING "*" -j $chain"|"-A PREROUTING "*" -j $chain "*)
+                IFS=$old_ifs
+                if ! nat -D PREROUTING ${line#-A PREROUTING }; then
+                    [ "$noglob" = 1 ] || set +f
+                    return 1
+                fi
+                IFS='
+'
+                ;;
+        esac
+    done
+    IFS=$old_ifs
+    [ "$noglob" = 1 ] || set +f
+    if nat -S "$chain" >/dev/null 2>&1; then
+        nat -F "$chain" && nat -X "$chain" || return 1
+    fi
+}
+
 cleanup() {
     local rules
     rules=$(nat -S) || return 1
-    detach || return 1
-    if printf '%s\n' "$rules" | awk -v owned="$chain" '$1=="-N" && $2==owned {found=1} END {exit !found}'; then
-        nat -F "$chain" && nat -X "$chain" || return 1
+    if [ -n "${interface:-}" ] && [ -n "${source:-}" ] && [ -n "${router:-}" ]; then
+        detach || return 1
     fi
-    forget_redirected_sessions
+    if printf '%s\n' "$rules" | awk -v owned="$chain" '$1=="-N" && $2==owned {found=1} END {exit !found}'; then
+        if ! (nat -F "$chain" && nat -X "$chain"); then
+            cleanup_orphan_chain || return 1
+        fi
+    fi
+    if [ -n "${source:-}" ] && [ -n "${router:-}" ] && [ -n "${port:-}" ]; then
+        forget_redirected_sessions
+    fi
     rm -f "$state"
 }
 
@@ -174,7 +208,12 @@ case "$action" in
         exit 0
         ;;
     start) [ "$#" -eq 6 ] || exit 2 ;;
-    refresh|stop|stop-if) [ -s "$state" ] || exit 0 ;;
+    refresh|stop-if) [ -s "$state" ] || exit 0 ;;
+    stop)
+        if [ ! -s "$state" ] && ! nat -S "$chain" >/dev/null 2>&1; then
+            exit 0
+        fi
+        ;;
     *) echo 'usage: routehub-dns start IFACE CIDR ROUTER_IPV4 PORT PID | stop | status | refresh' >&2; exit 2 ;;
 esac
 lock_state
@@ -192,17 +231,25 @@ case "$action" in
         resolver_ready
         if [ -s "$state" ]; then
             requested="$interface $source $router $port $owner $stamp"
-            read_state
-            if [ "$requested" = "$interface $source $router $port $owner $stamp" ]; then
+            interface='' source='' router='' port='' owner='' stamp='' generation=''
+            if read_state && [ "$requested" = "$interface $source $router $port $owner $stamp" ]; then
                 attach || { cleanup; exit 1; }
                 exit 0
             fi
-            echo 'RouteHub DNS: stop the existing redirect before changing its scope' >&2
-            exit 1
+            if [ -n "$owner" ] && [ -n "$stamp" ] && owner_alive; then
+                echo 'RouteHub DNS: stop the existing redirect before changing its scope' >&2
+                exit 1
+            fi
+            cleanup || cleanup_orphan_chain
+            rm -f "$state"
+            interface=$2 source=$3 router=$4 port=$5 owner=$6
+            stamp=$(start_stamp "$owner")
         fi
         if nat -S "$chain" >/dev/null 2>&1; then
-            echo 'RouteHub DNS: firewall chain already exists' >&2
-            exit 1
+            cleanup_orphan_chain || {
+                echo 'RouteHub DNS: failed to clean up stale firewall chain' >&2
+                exit 1
+            }
         fi
         pending=$(mktemp "$run/pending.XXXXXX")
         generation=${pending##*.}
@@ -224,10 +271,14 @@ case "$action" in
         fi
         ;;
     stop|stop-if)
-        [ -s "$state" ] && read_state || exit 0
-        if [ "$action" = stop-if ]; then
-            [ "$generation" = "${2:-}" ] || exit 0
+        if [ -s "$state" ] && read_state; then
+            if [ "$action" = stop-if ]; then
+                [ "$generation" = "${2:-}" ] || exit 0
+            fi
+            cleanup
+        elif [ "$action" = stop ]; then
+            cleanup_orphan_chain
+            rm -f "$state"
         fi
-        cleanup
         ;;
 esac

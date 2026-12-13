@@ -76,11 +76,70 @@ stop_service() {
         [ -x /opt/lib/routehub/routehub-redirect-tcp ]; then
         /opt/lib/routehub/routehub-redirect-tcp stop || return 1
     fi
+    if [ -s /var/run/routehub-zapret/child ] &&
+        [ -x /opt/lib/routehub/routehub-zapret ]; then
+        /opt/lib/routehub/routehub-zapret stop || return 1
+    fi
+    if [ -s /opt/var/run/routehub-dns/active ] && [ -x /opt/lib/routehub/routehub-dns ]; then
+        /opt/lib/routehub/routehub-dns stop || return 1
+    fi
     rm -f "$pidfile"
 }
 
+supports_usr2_handoff() {
+    sig=$(kill -l USR2 2>/dev/null || printf '12')
+    case "$sig" in ''|*[!0-9]*) sig=12 ;; esac
+    awk -v sig="$sig" '
+        $1 == "SigCgt:" {
+            hex = tolower($2)
+            n = length(hex)
+            if (n < 8) exit 1
+            word = substr(hex, n - 7, 8)
+            val = 0
+            for (i = 1; i <= 8; i++) {
+                c = substr(word, i, 1)
+                d = index("0123456789abcdef", c) - 1
+                if (d < 0) exit 1
+                val = val * 16 + d
+            }
+            bit = 1
+            for (i = 1; i < sig; i++) bit *= 2
+            if (int(val / bit) % 2 == 1) ok = 1
+        }
+        END { exit !ok }
+    ' "/proc/$1/status" 2>/dev/null
+}
+
+upgrade_service() {
+    if pid=$(service_pid 2>/dev/null); then
+        if supports_usr2_handoff "$pid"; then
+            kill -USR2 "$pid" 2>/dev/null
+            remaining=25
+            while [ "$remaining" -gt 0 ]; do
+                if ! kill -0 "$pid" 2>/dev/null; then
+                    break
+                fi
+                exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+                if [ "$exe" = "$daemon" ]; then
+                    sleep 1
+                    exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+                    if kill -0 "$pid" 2>/dev/null && [ "$exe" = "$daemon" ]; then
+                        return 0
+                    fi
+                    break
+                fi
+                sleep 0.2 2>/dev/null || sleep 1
+                remaining=$((remaining - 1))
+            done
+        fi
+        stop_service && start_service
+    elif boot_enabled; then
+        start_service
+    fi
+}
+
 case "${1:-}" in
-    start|restart|stop|start-once|enable|disable)
+    start|restart|stop|start-once|upgrade|enable|disable)
         if ! mkdir "$lock" 2>/dev/null; then
             echo "A RouteHub service operation is already in progress" >&2
             exit 1
@@ -97,7 +156,7 @@ case "${1:-}" in
         exit 1
         ;;
     *)
-        printf 'Usage: %s {start|start-once|stop|restart|enable|disable|status}\n' "$0" >&2
+        printf 'Usage: %s {start|start-once|stop|restart|upgrade|enable|disable|status}\n' "$0" >&2
         exit 2
         ;;
 esac
@@ -113,6 +172,7 @@ case "$1" in
         fi
         stop_service && { [ "$restart_enabled" = no ] || start_service; }
         ;;
+    upgrade) upgrade_service ;;
     enable) touch "$autostart" ;;
     disable) rm -f "$autostart" && stop_service ;;
 esac

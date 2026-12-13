@@ -56,6 +56,23 @@ impl Health {
         anyhow::bail!("не удалось зарезервировать порт проверки VPN");
     }
 
+    pub fn from_adopted(port: u16, user: String, password: String) -> Option<Self> {
+        if port == 0 || user.is_empty() || password.is_empty() {
+            return None;
+        }
+        Some(Self {
+            address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+            user,
+            password,
+            selection: watch::channel(None).0,
+            latest: RwLock::new(None),
+        })
+    }
+
+    pub fn credentials(&self) -> (u16, &str, &str) {
+        (self.address.port(), &self.user, &self.password)
+    }
+
     pub fn append_config(&self, config: &mut Value, plan: &Plan) -> Result<()> {
         const ID: &str = "routehub-vpn-health";
         let selected = (!plan.health_target.is_empty())

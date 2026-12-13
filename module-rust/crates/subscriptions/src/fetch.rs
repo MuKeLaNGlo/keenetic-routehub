@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use reqwest::cookie::{CookieStore, Jar};
@@ -94,26 +95,61 @@ pub struct SubscriptionDownload {
 
 struct PublicResolver;
 
-static DNS_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static DNS_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(10);
+const DNS_CACHE_TTL: Duration = Duration::from_secs(45);
+const DNS_CACHE_MAX_ENTRIES: usize = 256;
+
+fn dns_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<Ipv4Addr>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<Ipv4Addr>)>>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
 
 pub async fn lookup_public_ipv4(hostname: &str) -> io::Result<Vec<Ipv4Addr>> {
-    let fqdn = format!("{}.", hostname.trim_end_matches('.'));
+    let key = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+    if let Some((_, cached)) = dns_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .filter(|(resolved_at, _)| resolved_at.elapsed() < DNS_CACHE_TTL)
+    {
+        return Ok(cached.clone());
+    }
+    let fqdn = format!("{key}.");
     let slot = DNS_SLOTS.acquire().await.map_err(io::Error::other)?;
     // A timed-out HTTP request cannot release the slot until the OS resolver
     // actually finishes, so DNS stalls cannot create unbounded worker threads.
-    tokio::task::spawn_blocking(move || {
+    let addrs: Vec<Ipv4Addr> = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        Ok((fqdn.as_str(), 0)
-            .to_socket_addrs()?
-            .filter_map(|socket| match socket {
-                SocketAddr::V4(socket) if is_public_ipv4(*socket.ip()) => Some(*socket.ip()),
-                _ => None,
-            })
-            .take(4)
-            .collect())
+        io::Result::Ok(
+            (fqdn.as_str(), 0)
+                .to_socket_addrs()?
+                .filter_map(|socket| match socket {
+                    SocketAddr::V4(socket) if is_public_ipv4(*socket.ip()) => Some(*socket.ip()),
+                    _ => None,
+                })
+                .take(4)
+                .collect(),
+        )
     })
     .await
-    .map_err(io::Error::other)?
+    .map_err(io::Error::other)??;
+    if !addrs.is_empty() && !key.is_empty() {
+        let mut cache = dns_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|_, (resolved_at, _)| resolved_at.elapsed() < DNS_CACHE_TTL);
+        if cache.len() >= DNS_CACHE_MAX_ENTRIES
+            && !cache.contains_key(&key)
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, (resolved_at, _))| *resolved_at)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(key, (Instant::now(), addrs.clone()));
+    }
+    Ok(addrs)
 }
 
 impl Resolve for PublicResolver {
@@ -376,5 +412,10 @@ mod tests {
                 "{redirect}"
             );
         }
+    }
+
+    #[test]
+    fn dns_semaphore_allows_ten_concurrent_lookups() {
+        assert_eq!(DNS_SLOTS.available_permits(), 10);
     }
 }

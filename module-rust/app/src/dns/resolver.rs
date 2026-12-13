@@ -8,9 +8,10 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use hickory_proto::{
     op::{Message, MessageType, OpCode, Query, ResponseCode},
-    rr::{DNSClass, Name, RData, RecordType},
+    rr::{DNSClass, Name, RData, RecordType, rdata::opt::EdnsCode},
 };
 use ipnet::IpNet;
+use serde::Serialize;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
@@ -27,10 +28,43 @@ const WIRE_LIMIT: usize = u16::MAX as usize;
 const CACHE_LIMIT: usize = 1024;
 const CACHE_BYTES: usize = 512 << 10;
 const DNS_MEDIA_TYPE: &str = "application/dns-message";
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
+const HEALTH_FAILURE_THRESHOLD: u32 = 2;
+const HEALTH_COOLDOWN: Duration = Duration::from_secs(30);
+const SAMPLE_AD_DOMAINS: [&str; 6] = [
+    "doubleclick.net",
+    "ad.doubleclick.net",
+    "ads.google.com",
+    "pagead2.googlesyndication.com",
+    "googleadservices.com",
+    "adservice.google.com",
+];
 
 pub(super) struct Exchange {
     pub http: reqwest::Client,
     tls: TlsConnector,
+}
+
+pub(super) fn parse_plain_target(endpoint: &str) -> Result<SocketAddr> {
+    endpoint
+        .parse::<SocketAddr>()
+        .or_else(|_| endpoint.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+        .map_err(Into::into)
+}
+
+fn parse_dot_target(endpoint: &str) -> Result<(String, u16)> {
+    if let Ok(addr) = endpoint.parse::<SocketAddr>() {
+        return Ok((addr.ip().to_string(), addr.port()));
+    }
+    let bare = endpoint
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(endpoint);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok((ip.to_string(), 853));
+    }
+    let (host, port) = endpoint.rsplit_once(':').unwrap_or((endpoint, "853"));
+    Ok((host.to_owned(), port.parse::<u16>()?))
 }
 
 impl Exchange {
@@ -60,7 +94,7 @@ impl Exchange {
         question: &Message,
     ) -> Result<Message> {
         if protocol == "plain" {
-            return plain(SocketAddr::new(endpoint.parse()?, 53), question).await;
+            return plain(parse_plain_target(endpoint)?, question).await;
         }
         let id = if protocol == "doh" { 0 } else { random_id()? };
         let mut out = question.clone();
@@ -68,11 +102,11 @@ impl Exchange {
         let wire = out.to_vec()?;
         let reply = match protocol {
             "dot" => {
-                let (host, port) = endpoint.rsplit_once(':').unwrap_or((endpoint, "853"));
-                let connection = TcpStream::connect((host, port.parse::<u16>()?)).await?;
+                let (host, port) = parse_dot_target(endpoint)?;
+                let connection = TcpStream::connect((host.as_str(), port)).await?;
                 let mut secured = self
                     .tls
-                    .connect(ServerName::try_from(host.to_owned())?, connection)
+                    .connect(ServerName::try_from(host)?, connection)
                     .await?;
                 stream_exchange(&mut secured, &wire).await?
             }
@@ -123,7 +157,7 @@ fn random_id() -> Result<u16> {
     Ok(u16::from_ne_bytes(bytes))
 }
 
-async fn plain(endpoint: SocketAddr, question: &Message) -> Result<Message> {
+pub(super) async fn plain(endpoint: SocketAddr, question: &Message) -> Result<Message> {
     let bind = if endpoint.is_ipv4() {
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
     } else {
@@ -329,6 +363,11 @@ impl Cache {
         let mut result = Message::from_vec(&entry.wire).ok()?;
         result.metadata.id = request.metadata.id;
         result.queries.clone_from(&request.queries);
+        if request.edns.is_none() {
+            result.edns = None;
+        } else if let Some(edns) = &mut result.edns {
+            edns.options_mut().as_mut().clear();
+        }
         for record in result
             .answers
             .iter_mut()
@@ -385,11 +424,185 @@ impl Cache {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveUpstream {
+    None,
+    Primary,
+    Fallback,
+}
+
+impl ActiveUpstream {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Primary => "primary",
+            Self::Fallback => "fallback",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamStatus {
+    pub ok: bool,
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub consecutive_failures: u32,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolverStatus {
+    pub active: &'static str,
+    pub primary_ok: bool,
+    pub secondary_ok: bool,
+    pub primary_status: UpstreamStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary_status: Option<UpstreamStatus>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct EndpointHealth {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+    last_ok: Option<bool>,
+    last_latency_ms: Option<u64>,
+    last_error: Option<String>,
+}
+
+impl EndpointHealth {
+    fn in_cooldown(&self, now: Instant) -> bool {
+        self.cooldown_until.is_some_and(|until| now < until)
+    }
+
+    pub(super) fn record_success(&mut self, latency_ms: u64) {
+        self.consecutive_failures = 0;
+        self.cooldown_until = None;
+        self.last_ok = Some(true);
+        self.last_latency_ms = Some(latency_ms);
+        self.last_error = None;
+    }
+
+    pub(super) fn record_failure(&mut self, now: Instant, error: String) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.last_ok = Some(false);
+        self.last_latency_ms = None;
+        self.last_error = Some(error);
+        if self.consecutive_failures >= HEALTH_FAILURE_THRESHOLD {
+            self.cooldown_until = Some(now + HEALTH_COOLDOWN);
+        }
+    }
+
+    fn snapshot(&self, now: Instant) -> UpstreamStatus {
+        let in_cooldown = self.in_cooldown(now);
+        let state = if in_cooldown {
+            "cooldown"
+        } else {
+            match self.last_ok {
+                Some(true) => "ok",
+                Some(false) => "failed",
+                None => "unknown",
+            }
+        };
+        UpstreamStatus {
+            ok: self.last_ok == Some(true) && !in_cooldown,
+            state,
+            latency_ms: self.last_latency_ms,
+            error: self.last_error.clone(),
+            consecutive_failures: self.consecutive_failures,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct HealthTracker {
+    pub active: ActiveUpstream,
+    pub primary: EndpointHealth,
+    pub secondary: EndpointHealth,
+}
+
+impl Default for HealthTracker {
+    fn default() -> Self {
+        Self {
+            active: ActiveUpstream::None,
+            primary: EndpointHealth::default(),
+            secondary: EndpointHealth::default(),
+        }
+    }
+}
+
+impl HealthTracker {
+    pub fn any_ok(&self) -> bool {
+        self.active != ActiveUpstream::None
+    }
+}
+
+async fn probe_single_upstream(
+    exchange: &Exchange,
+    protocol: &str,
+    endpoint: &str,
+    question: &Message,
+) -> Result<u64, String> {
+    let started = Instant::now();
+    match timeout(
+        Duration::from_secs(3),
+        exchange.send(protocol, endpoint, question),
+    )
+    .await
+    {
+        Ok(Ok(message)) if has_answer(&message) => Ok(started.elapsed().as_millis() as u64),
+        Ok(Ok(message)) => Err(format!("ответ {:?}", message.metadata.response_code)),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err("таймаут 3 с".into()),
+    }
+}
+
+pub(super) async fn probe_upstream_health(
+    exchange: &Exchange,
+    settings: &Settings,
+) -> HealthTracker {
+    let mut tracker = HealthTracker::default();
+    let Ok(question) = test_query() else {
+        return tracker;
+    };
+    let now = Instant::now();
+    match probe_single_upstream(exchange, &settings.protocol, &settings.primary, &question).await {
+        Ok(ms) => {
+            tracker.primary.record_success(ms);
+            tracker.active = ActiveUpstream::Primary;
+            return tracker;
+        }
+        Err(err) => {
+            tracker.primary.record_failure(now, err);
+        }
+    }
+    if !settings.secondary.is_empty() {
+        match probe_single_upstream(exchange, &settings.protocol, &settings.secondary, &question)
+            .await
+        {
+            Ok(ms) => {
+                tracker.secondary.record_success(ms);
+                tracker.active = ActiveUpstream::Fallback;
+                return tracker;
+            }
+            Err(err) => {
+                tracker.secondary.record_failure(now, err);
+            }
+        }
+    }
+    tracker.active = ActiveUpstream::None;
+    tracker
+}
+
 pub struct Resolver {
     pub settings: Settings,
     pub blocklist: Arc<Blocklist>,
     pub native: Option<SocketAddr>,
     cache: Mutex<Cache>,
+    health: Mutex<HealthTracker>,
 }
 
 impl Resolver {
@@ -399,6 +612,31 @@ impl Resolver {
             blocklist,
             native,
             cache: Mutex::new(Cache::default()),
+            health: Mutex::new(HealthTracker::default()),
+        }
+    }
+
+    pub(super) fn seed_health(&self, tracker: HealthTracker) {
+        *self.health.lock().expect("DNS health") = tracker;
+    }
+
+    pub(super) fn copy_health_from(&self, other: &Resolver) {
+        let snapshot = other.health.lock().expect("DNS health").clone();
+        *self.health.lock().expect("DNS health") = snapshot;
+    }
+
+    pub fn status(&self) -> ResolverStatus {
+        let now = Instant::now();
+        let health = self.health.lock().expect("DNS health");
+        let primary_status = health.primary.snapshot(now);
+        let secondary_status =
+            (!self.settings.secondary.is_empty()).then(|| health.secondary.snapshot(now));
+        ResolverStatus {
+            active: health.active.as_str(),
+            primary_ok: primary_status.ok,
+            secondary_ok: secondary_status.as_ref().is_some_and(|s| s.ok),
+            primary_status,
+            secondary_status,
         }
     }
 
@@ -412,6 +650,14 @@ impl Resolver {
         self.settings.adblock
             && !self.excluded(name)
             && suffix_match(name, |suffix| self.blocklist.contains(suffix))
+    }
+
+    pub fn sample_blocked(&self) -> bool {
+        if !self.settings.adblock || self.blocklist.is_empty() {
+            return false;
+        }
+        SAMPLE_AD_DOMAINS.iter().any(|domain| self.blocked(domain))
+            || self.blocklist.iter().any(|domain| self.blocked(domain))
     }
 
     pub async fn resolve(&self, exchange: &Exchange, request: &Message) -> Message {
@@ -437,12 +683,13 @@ impl Resolver {
         if self.blocked(&name) {
             return error_reply(request, ResponseCode::NXDomain);
         }
-        let use_cache = self.settings.cache
-            && request.metadata.recursion_desired
-            && request
-                .edns
+        let has_ecs = request.edns.as_ref().is_some_and(|edns| {
+            edns.options()
                 .as_ref()
-                .is_none_or(|edns| edns.options().as_ref().is_empty());
+                .iter()
+                .any(|(code, _)| *code == EdnsCode::Subnet)
+        });
+        let use_cache = self.settings.cache && request.metadata.recursion_desired && !has_ecs;
         let key = CacheKey {
             name,
             kind: question.query_type(),
@@ -461,22 +708,82 @@ impl Resolver {
         {
             return answer;
         }
-        for endpoint in [&self.settings.primary, &self.settings.secondary] {
-            if endpoint.is_empty() {
+
+        let has_secondary = !self.settings.secondary.is_empty();
+        let now = Instant::now();
+        let skip_primary = {
+            let health = self.health.lock().expect("DNS health");
+            has_secondary && health.primary.in_cooldown(now) && !health.secondary.in_cooldown(now)
+        };
+        let candidates: [(bool, &str); 2] = [
+            (true, &self.settings.primary),
+            (false, &self.settings.secondary),
+        ];
+
+        for (is_primary, endpoint) in candidates {
+            if endpoint.is_empty() || (is_primary && skip_primary) {
                 continue;
             }
+            let started = Instant::now();
             let result = timeout(
-                Duration::from_secs(2),
+                UPSTREAM_TIMEOUT,
                 exchange.send(&self.settings.protocol, endpoint, request),
             )
             .await;
-            let Ok(Ok(answer)) = result else { continue };
-            if matches!(
-                answer.metadata.response_code,
-                ResponseCode::ServFail | ResponseCode::Refused
-            ) {
-                continue;
-            }
+            let answer = match result {
+                Ok(Ok(answer))
+                    if !matches!(
+                        answer.metadata.response_code,
+                        ResponseCode::ServFail | ResponseCode::Refused
+                    ) =>
+                {
+                    let latency = started.elapsed().as_millis() as u64;
+                    let mut health = self.health.lock().expect("DNS health");
+                    if is_primary {
+                        health.primary.record_success(latency);
+                        health.active = ActiveUpstream::Primary;
+                    } else {
+                        health.secondary.record_success(latency);
+                        health.active = ActiveUpstream::Fallback;
+                    }
+                    answer
+                }
+                Ok(Ok(answer)) => {
+                    let failure_now = Instant::now();
+                    let err = format!("ответ {:?}", answer.metadata.response_code);
+                    let mut health = self.health.lock().expect("DNS health");
+                    if is_primary {
+                        health.primary.record_failure(failure_now, err);
+                    } else {
+                        health.secondary.record_failure(failure_now, err);
+                    }
+                    continue;
+                }
+                Ok(Err(err)) => {
+                    let failure_now = Instant::now();
+                    let mut health = self.health.lock().expect("DNS health");
+                    if is_primary {
+                        health.primary.record_failure(failure_now, err.to_string());
+                    } else {
+                        health
+                            .secondary
+                            .record_failure(failure_now, err.to_string());
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    let failure_now = Instant::now();
+                    let mut health = self.health.lock().expect("DNS health");
+                    if is_primary {
+                        health.primary.record_failure(failure_now, "таймаут".into());
+                    } else {
+                        health
+                            .secondary
+                            .record_failure(failure_now, "таймаут".into());
+                    }
+                    continue;
+                }
+            };
             if !self.excluded(&key.name) && answer.answers.iter().any(|record| {
                 matches!(&record.data, RData::CNAME(name) if self.blocked(&canonical_name(&name.0.to_ascii())))
             }) {
@@ -490,6 +797,7 @@ impl Resolver {
             }
             return answer;
         }
+        self.health.lock().expect("DNS health").active = ActiveUpstream::None;
         error_reply(request, ResponseCode::ServFail)
     }
 }
@@ -625,5 +933,174 @@ mod tests {
         assert_eq!(result.metadata.id, request.metadata.id);
         assert_eq!(result.answers[0].ttl, 45);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn parse_plain_and_dot_targets_handle_ports_and_bracketed_ipv6() {
+        assert_eq!(
+            parse_plain_target("1.1.1.1:5353").unwrap(),
+            "1.1.1.1:5353".parse().unwrap()
+        );
+        assert_eq!(
+            parse_plain_target("1.1.1.1").unwrap(),
+            "1.1.1.1:53".parse().unwrap()
+        );
+        assert_eq!(
+            parse_dot_target("[2606:4700:4700::1111]").unwrap(),
+            ("2606:4700:4700::1111".into(), 853)
+        );
+        assert_eq!(
+            parse_dot_target("[2606:4700:4700::1111]:8853").unwrap(),
+            ("2606:4700:4700::1111".into(), 8853)
+        );
+        assert_eq!(
+            parse_dot_target("dns.example:853").unwrap(),
+            ("dns.example".into(), 853)
+        );
+    }
+
+    #[tokio::test]
+    async fn edns0_cookies_and_padding_hit_cache_while_ecs_bypasses() {
+        use hickory_proto::op::Edns;
+        use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsOption};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..2 {
+                let (len, src) = udp.recv_from(&mut buf).await.unwrap();
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let req = Message::from_vec(&buf[..len]).unwrap();
+                let ans = answer_for(&req, 60);
+                udp.send_to(&ans.to_vec().unwrap(), src).await.unwrap();
+            }
+        });
+
+        let settings = Settings {
+            protocol: "plain".into(),
+            primary: addr.to_string(),
+            secondary: String::new(),
+            cache: true,
+            adblock: false,
+            ..Settings::fallback()
+        };
+        let resolver = Resolver::new(settings, Arc::default(), None);
+        let exchange = Exchange::new().unwrap();
+
+        let mut cookie_req = test_query().unwrap();
+        let mut edns = Edns::new();
+        edns.options_mut()
+            .insert(EdnsOption::Unknown(10, vec![1, 2, 3, 4, 5, 6, 7, 8]));
+        edns.options_mut()
+            .insert(EdnsOption::Unknown(12, vec![0; 16]));
+        cookie_req.edns = Some(edns);
+
+        let r1 = resolver.resolve(&exchange, &cookie_req).await;
+        assert!(has_answer(&r1));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second query with EDNS0 Cookie/Padding must hit cache.
+        cookie_req.metadata.id = cookie_req.metadata.id.wrapping_add(1);
+        let r2 = resolver.resolve(&exchange, &cookie_req).await;
+        assert!(has_answer(&r2));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Query with EDNS0 Client Subnet (ECS) must bypass cache.
+        let mut ecs_req = test_query().unwrap();
+        let mut ecs_edns = Edns::new();
+        ecs_edns
+            .options_mut()
+            .insert(EdnsOption::Subnet(ClientSubnet::new(
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)),
+                24,
+                0,
+            )));
+        ecs_req.edns = Some(ecs_edns);
+        let r3 = resolver.resolve(&exchange, &ecs_req).await;
+        assert!(has_answer(&r3));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn primary_failure_cooldown_fails_over_immediately_and_reports_active() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let primary_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_sock.local_addr().unwrap();
+        let secondary_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let secondary_addr = secondary_sock.local_addr().unwrap();
+
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let secondary_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = Arc::clone(&primary_hits);
+        let s_hits = Arc::clone(&secondary_hits);
+
+        let p_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, src)) = primary_sock.recv_from(&mut buf).await {
+                p_hits.fetch_add(1, Ordering::SeqCst);
+                let req = Message::from_vec(&buf[..len]).unwrap();
+                let fail = error_reply(&req, ResponseCode::ServFail);
+                primary_sock
+                    .send_to(&fail.to_vec().unwrap(), src)
+                    .await
+                    .unwrap();
+            }
+        });
+        let s_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, src)) = secondary_sock.recv_from(&mut buf).await {
+                s_hits.fetch_add(1, Ordering::SeqCst);
+                let req = Message::from_vec(&buf[..len]).unwrap();
+                let ans = answer_for(&req, 30);
+                secondary_sock
+                    .send_to(&ans.to_vec().unwrap(), src)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let settings = Settings {
+            protocol: "plain".into(),
+            primary: primary_addr.to_string(),
+            secondary: secondary_addr.to_string(),
+            cache: false,
+            adblock: false,
+            ..Settings::fallback()
+        };
+        let resolver = Resolver::new(settings, Arc::default(), None);
+        let exchange = Exchange::new().unwrap();
+
+        assert_eq!(resolver.status().active, "none");
+
+        // Two consecutive primary failures enter 30s cooldown.
+        for _ in 0..2 {
+            let ans = resolver.resolve(&exchange, &test_query().unwrap()).await;
+            assert!(has_answer(&ans));
+        }
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 2);
+
+        let status = resolver.status();
+        assert_eq!(status.active, "fallback");
+        assert!(!status.primary_ok);
+        assert!(status.secondary_ok);
+        assert_eq!(status.primary_status.state, "cooldown");
+        assert_eq!(status.primary_status.consecutive_failures, 2);
+
+        // Third query must skip primary immediately during cooldown.
+        let ans = resolver.resolve(&exchange, &test_query().unwrap()).await;
+        assert!(has_answer(&ans));
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(secondary_hits.load(Ordering::SeqCst), 3);
+
+        p_task.abort();
+        s_task.abort();
     }
 }

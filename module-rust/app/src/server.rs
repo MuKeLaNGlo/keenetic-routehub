@@ -21,13 +21,16 @@ use axum::{
 use chrono::Utc;
 use ipnet::IpNet;
 use routehub_policy::{Binding, Destination, Plan as Policy};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    ffi::CString,
     net::SocketAddr,
-    os::unix::fs::symlink,
+    os::unix::ffi::OsStrExt,
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
+    time::Duration,
 };
 use tokio::{
     net::TcpListener,
@@ -43,6 +46,7 @@ const CONTENT_POLICY: &str = "default-src 'none'; script-src 'self' 'unsafe-inli
 pub(crate) struct Published {
     pub(crate) plan: Plan,
     pub(crate) revision: String,
+    pub(crate) revision_number: u64,
     pub(crate) policy: Arc<Policy>,
     configured: Arc<Policy>,
     geo: Arc<GeoCache>,
@@ -152,6 +156,8 @@ struct PlanChange {
     expected: String,
     next: Plan,
     status_only: bool,
+    non_dataplane: bool,
+    meta: Option<(String, String)>,
     result: oneshot::Sender<Result<String, ServerError>>,
 }
 
@@ -170,8 +176,15 @@ impl App {
             state["vpn"]["health"] = status;
         }
         if current.plan.zapret {
+            let (available, engine_status, engine_version) = tokio::join!(
+                self.zapret.capability(),
+                self.zapret.engine_status(),
+                self.zapret.engine_version(),
+            );
             state["zapret"]["strategies"] = json!(self.zapret.strategies());
-            state["zapret"]["available"] = json!(self.zapret.capability().await);
+            state["zapret"]["available"] = json!(available);
+            state["zapret"]["engineStatus"] = json!(engine_status);
+            state["zapret"]["engineVersion"] = json!(engine_version);
         }
         state
     }
@@ -233,7 +246,19 @@ impl App {
     }
 
     pub(crate) async fn commit(&self, expected: &str, next: Plan) -> Result<String, ServerError> {
-        self.submit(expected, next, false).await
+        self.submit(expected, next, false, false, None).await
+    }
+
+    pub(crate) async fn commit_edit(
+        &self,
+        expected: &str,
+        next: Plan,
+        non_dataplane: bool,
+        by: String,
+        note: String,
+    ) -> Result<String, ServerError> {
+        self.submit(expected, next, false, non_dataplane, Some((by, note)))
+            .await
     }
 
     pub(crate) async fn commit_status(
@@ -241,7 +266,9 @@ impl App {
         expected: &str,
         next: Plan,
     ) -> Result<(), ServerError> {
-        self.submit(expected, next, true).await.map(|_| ())
+        self.submit(expected, next, true, true, None)
+            .await
+            .map(|_| ())
     }
 
     async fn submit(
@@ -249,6 +276,8 @@ impl App {
         expected: &str,
         next: Plan,
         status_only: bool,
+        non_dataplane: bool,
+        meta: Option<(String, String)>,
     ) -> Result<String, ServerError> {
         let (result, recv) = oneshot::channel();
         self.updates
@@ -256,6 +285,8 @@ impl App {
                 expected: expected.into(),
                 next,
                 status_only,
+                non_dataplane,
+                meta,
                 result,
             })))
             .map_err(|_| ServerError::unavailable())?;
@@ -275,6 +306,314 @@ pub struct ServerConfig {
     pub log: Option<Arc<Log>>,
 }
 
+enum RuntimeDir {
+    Temp(tempfile::TempDir),
+    Adopted(PathBuf),
+}
+
+impl RuntimeDir {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Temp(dir) => dir.path(),
+            Self::Adopted(path) => path.as_path(),
+        }
+    }
+
+    fn forget(self) -> PathBuf {
+        let path = self.path().to_path_buf();
+        std::mem::forget(self);
+        path
+    }
+}
+
+impl Drop for RuntimeDir {
+    fn drop(&mut self) {
+        if let Self::Adopted(path) = self {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HandoffState {
+    version: u8,
+    pid: u32,
+    start_stamp: u64,
+    runtime_dir: PathBuf,
+    xray_pid: Option<u32>,
+    xray_config_path: Option<PathBuf>,
+    xray_assets: Option<(PathBuf, Vec<(String, String)>)>,
+    routing_api_dir: Option<PathBuf>,
+    xray_version: String,
+    capture_active: bool,
+    dns_lan_active: bool,
+    zapret_active: bool,
+    managed_core_path: Option<PathBuf>,
+    #[serde(default)]
+    health_port: u16,
+    #[serde(default)]
+    health_user: String,
+    #[serde(default)]
+    health_pass: String,
+    #[serde(default)]
+    selected: Option<Selected>,
+    #[serde(default)]
+    last_profile: String,
+}
+
+enum ShutdownAction {
+    Stop,
+    Handoff,
+}
+
+struct HandoffBundle {
+    state: HandoffState,
+    handoff_path: PathBuf,
+}
+
+enum TaskOutcome {
+    Stopped,
+    Handoff(HandoffBundle),
+}
+
+impl TaskOutcome {
+    fn into_unit(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_start_stamp(pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = text.rsplit_once(") ")?;
+    let mut parts = fields.split_whitespace();
+    if parts.next()? == "Z" {
+        return None;
+    }
+    parts.nth(18)?.parse().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_start_stamp(_pid: u32) -> Option<u64> {
+    Some(1)
+}
+
+#[cfg(target_os = "linux")]
+fn is_live_child(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    let expected_ppid = format!("PPid:\t{}", std::process::id());
+    let has_ppid = status.lines().any(|line| line.trim() == expected_ppid);
+    let not_zombie = !status
+        .lines()
+        .any(|line| line.starts_with("State:") && line.contains('Z'));
+    // SAFETY: kill(pid, 0) checks process existence without sending a signal.
+    has_ppid && not_zombie && unsafe { libc::kill(pid as i32, 0) } == 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_live_child(pid: u32) -> bool {
+    // SAFETY: kill(pid, 0) checks process existence without sending a signal.
+    pid > 1 && unsafe { libc::kill(pid as i32, 0) } == 0
+}
+
+fn read_validated_handoff(path: &Path) -> Option<HandoffState> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    // SAFETY: geteuid takes no arguments and returns current effective UID.
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_file()
+        || meta.uid() != uid
+        || meta.permissions().mode() & 0o077 != 0
+        || meta.len() > 64 * 1024
+    {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    let state: HandoffState = serde_json::from_slice(&data).ok()?;
+    if state.version != 1 || state.pid != std::process::id() {
+        return None;
+    }
+    if process_start_stamp(state.pid) != Some(state.start_stamp) {
+        return None;
+    }
+    let dir_meta = std::fs::symlink_metadata(&state.runtime_dir).ok()?;
+    if !dir_meta.is_dir() || dir_meta.uid() != uid || dir_meta.permissions().mode() & 0o777 != 0o700
+    {
+        return None;
+    }
+    let _ = std::fs::remove_file(path);
+    Some(state)
+}
+
+fn find_handoff() -> Option<HandoffState> {
+    if let Some(path) = std::env::var_os("ROUTEHUB_HANDOFF").map(PathBuf::from)
+        && let Some(state) = read_validated_handoff(&path)
+    {
+        return Some(state);
+    }
+    let root = std::env::temp_dir();
+    let entries = std::fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("routehub-rust-"))
+        {
+            let candidate = entry.path().join("handoff.json");
+            if let Some(state) = read_validated_handoff(&candidate) {
+                return Some(state);
+            }
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+fn resolve_handoff_binary(runtime_dir: &Path) -> Option<PathBuf> {
+    let next = runtime_dir.join("routehub.next");
+    if is_executable_file(&next) {
+        return Some(next);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(raw) = exe.to_str()
+            && let Some(stripped) = raw.strip_suffix(" (deleted)")
+        {
+            let candidate = PathBuf::from(stripped);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+        if is_executable_file(&exe) {
+            return Some(exe);
+        }
+    }
+    std::env::args_os()
+        .next()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && is_executable_file(path))
+}
+
+fn execve_handoff(binary: &Path, handoff_path: &Path) -> anyhow::Error {
+    let Ok(c_bin) = CString::new(binary.as_os_str().as_bytes()) else {
+        return anyhow::anyhow!("некорректный путь исполняемого файла для обновления");
+    };
+    let mut argv: Vec<CString> = std::env::args_os()
+        .filter_map(|arg| CString::new(arg.as_bytes()).ok())
+        .collect();
+    if argv.is_empty() {
+        argv.push(c_bin.clone());
+    }
+    let mut envp: Vec<CString> = std::env::vars_os()
+        .filter(|(key, _)| key != "ROUTEHUB_HANDOFF")
+        .filter_map(|(key, value)| {
+            let mut combined = key.as_bytes().to_vec();
+            combined.push(b'=');
+            combined.extend_from_slice(value.as_bytes());
+            CString::new(combined).ok()
+        })
+        .collect();
+    let mut handoff_env = b"ROUTEHUB_HANDOFF=".to_vec();
+    handoff_env.extend_from_slice(handoff_path.as_os_str().as_bytes());
+    if let Ok(entry) = CString::new(handoff_env) {
+        envp.push(entry);
+    }
+    let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|s| s.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
+    let mut envp_ptrs: Vec<*const libc::c_char> = envp.iter().map(|s| s.as_ptr()).collect();
+    envp_ptrs.push(std::ptr::null());
+    // SAFETY: c_bin, argv_ptrs, and envp_ptrs are valid NUL-terminated arrays alive across execve.
+    unsafe {
+        libc::execve(c_bin.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+    }
+    anyhow::Error::from(std::io::Error::last_os_error()).context("не удалось выполнить execve")
+}
+
+fn restore_handoff_selection(
+    plan: &Plan,
+    settings: &mut Option<Settings>,
+    handoff: Option<&HandoffState>,
+    allow_lan: bool,
+    zapret: &Zapret,
+) -> (Selected, Selected) {
+    let mut selected = Selected::boot(plan, settings.as_ref());
+    if plan.zapret {
+        if let Some(settings) = settings.as_ref() {
+            selected.youtube = settings.boot.zapret_youtube
+                && zapret.has_strategy("youtube", &selected.youtube_strategy);
+            selected.discord = settings.boot.zapret_discord
+                && zapret.has_strategy("discord", &selected.discord_strategy);
+        } else if allow_lan && let Some(services) = &plan.zapret_services {
+            selected.youtube = services.youtube && zapret.has_strategy("youtube", "custom");
+            selected.discord = services.discord && zapret.has_strategy("discord", "custom");
+            selected.youtube_strategy = "custom".into();
+            selected.discord_strategy = "custom".into();
+        }
+    }
+    let Some(state) = handoff else {
+        return (selected, Selected::default());
+    };
+    let has_profile = |id: &str| !id.is_empty() && plan.profiles.iter().any(|p| p.id == id);
+    if let Some(saved) = &state.selected {
+        if has_profile(&saved.profile) {
+            selected.profile = saved.profile.clone();
+            selected.vpn = saved.vpn;
+        } else {
+            selected.vpn = false;
+        }
+        if !saved.youtube_strategy.is_empty() && Zapret::strategy_known(&saved.youtube_strategy) {
+            selected.youtube_strategy = saved.youtube_strategy.clone();
+        }
+        if !saved.discord_strategy.is_empty() && Zapret::strategy_known(&saved.discord_strategy) {
+            selected.discord_strategy = saved.discord_strategy.clone();
+        }
+        selected.youtube = plan.zapret
+            && saved.youtube
+            && zapret.has_strategy("youtube", &selected.youtube_strategy);
+        selected.discord = plan.zapret
+            && saved.discord
+            && zapret.has_strategy("discord", &selected.discord_strategy);
+    }
+    if let Some(settings) = settings.as_mut() {
+        if has_profile(&state.last_profile) {
+            settings.last_profile = state.last_profile.clone();
+        }
+        if let Some(saved) = &state.selected {
+            if !saved.youtube_strategy.is_empty() && Zapret::strategy_known(&saved.youtube_strategy)
+            {
+                settings.youtube_strategy = saved.youtube_strategy.clone();
+            }
+            if !saved.discord_strategy.is_empty() && Zapret::strategy_known(&saved.discord_strategy)
+            {
+                settings.discord_strategy = saved.discord_strategy.clone();
+            }
+        }
+    }
+    let zapret_before = if let Some(saved) = &state.selected {
+        saved.clone()
+    } else if state.zapret_active {
+        Selected {
+            youtube: selected.youtube || !selected.discord,
+            discord: selected.discord,
+            youtube_strategy: selected.youtube_strategy.clone(),
+            discord_strategy: selected.discord_strategy.clone(),
+            ..Default::default()
+        }
+    } else {
+        Selected::default()
+    };
+    (selected, zapret_before)
+}
+
 pub async fn serve(config: ServerConfig) -> Result<()> {
     let ServerConfig {
         plan,
@@ -287,8 +626,15 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         dns_listen,
         log,
     } = config;
+    let handoff = find_handoff();
     let capture = allow_lan
-        .then(|| crate::lan::Capture::new(&plan, &helper_dir))
+        .then(|| {
+            if handoff.is_some() {
+                crate::lan::Capture::new_handoff(&plan, &helper_dir)
+            } else {
+                crate::lan::Capture::new(&plan, &helper_dir)
+            }
+        })
         .transpose()?;
     let avoid = [
         plan.panel_port,
@@ -296,46 +642,63 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         plan.transparent.as_ref().map_or(0, |lan| lan.port),
         dns_listen.map_or(0, |address| address.port()),
     ];
-    let (health, reservation) = match crate::vpn_health::Health::reserve(&avoid).await {
+    let (mut health, reservation) = match crate::vpn_health::Health::reserve(&avoid).await {
         Ok((health, reservation)) => (Some(Arc::new(health)), Some(reservation)),
         Err(_) => (None, None),
     };
+    let address = plan.panel()?;
+    let listener = TcpListener::bind(address).await?;
     let topology = crate::topology::TopologyCache::default();
     let inventory = inventory_for(&topology, &plan, allow_lan).await;
     let data_dir = config.parent().unwrap_or(Path::new(".")).to_path_buf();
     let zapret = Arc::new(Zapret::new(helper_dir.clone(), data_dir.clone()));
-    let settings = Settings::load(&config)?;
-    let mut selected = Selected::boot(&plan, settings.as_ref());
-    if plan.zapret {
-        if let Some(settings) = &settings {
-            selected.youtube = settings.boot.zapret_youtube
-                && zapret.has_strategy("youtube", &selected.youtube_strategy);
-            selected.discord = settings.boot.zapret_discord
-                && zapret.has_strategy("discord", &selected.discord_strategy);
-        } else if allow_lan && let Some(services) = &plan.zapret_services {
-            selected.youtube = services.youtube && zapret.has_strategy("youtube", "custom");
-            selected.discord = services.discord && zapret.has_strategy("discord", "custom");
-            selected.youtube_strategy = "custom".into();
-            selected.discord_strategy = "custom".into();
+    let mut settings = Settings::load(&config)?;
+    let (mut selected, zapret_before) =
+        restore_handoff_selection(&plan, &mut settings, handoff.as_ref(), allow_lan, &zapret);
+    let mut prepared = selected.apply(plan.clone());
+    let mut catalog_pin_pending = false;
+    if let Err(err) = crate::subscriptions_api::pin_catalog_profiles(&mut prepared).await {
+        catalog_pin_pending = true;
+        prepared = selected.apply(plan.clone());
+        if let Some(log) = &log {
+            let _ = log.append(&format!(
+                "Не удалось закрепить профили каталога при запуске: {err}"
+            ));
         }
     }
-    let mut prepared = selected.apply(plan.clone());
-    crate::subscriptions_api::pin_catalog_profiles(&mut prepared).await?;
     let awg = crate::managed_awg::Pool::default()
         .prepare(&prepared, &selected)
         .await?;
     let settings = settings.unwrap_or_default();
     let engine = std::fs::canonicalize(engine)?;
-    let runtime_dir = crate::runtime_dir::create()?;
+    let runtime_dir = match &handoff {
+        Some(state) => RuntimeDir::Adopted(state.runtime_dir.clone()),
+        None => RuntimeDir::Temp(crate::runtime_dir::create()?),
+    };
     let core_link = runtime_dir.path().join("xray-active");
     repoint_core(&core_link, &engine)?;
     let mut version = xray::version(&engine).await;
+    let initial_revision = new_revision()?;
+    let rev_dir = data_dir.join("revisions");
+    let revision_number = match transaction::init_index(&rev_dir, &config, &plan, &initial_revision)
+    {
+        Ok(rev_index) => rev_index.active.seq,
+        Err(err) => {
+            let msg = format!("Предупреждение: не удалось инициализировать индекс ревизий: {err}");
+            eprintln!("{msg}");
+            if let Some(log) = &log {
+                let _ = log.append(&msg);
+            }
+            transaction::fallback_revision_number(&rev_dir)
+        }
+    };
     let mut published = publish(
         plan,
         &selected,
         &version,
         &settings.boot,
-        new_revision()?,
+        initial_revision,
+        revision_number,
         inventory.clone(),
         Arc::new(geo),
     )?;
@@ -347,10 +710,8 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         &published.geo,
     )?;
 
-    let address = published.plan.panel()?;
-    let listener = TcpListener::bind(address).await?;
     let socks = published.plan.socks();
-    if let Err(err) = zapret.select(&Selected::default(), &selected).await {
+    if let Err(err) = zapret.select(&zapret_before, &selected).await {
         if let Some(log) = &log {
             let _ = log.append(&err.to_string());
         }
@@ -362,6 +723,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
             &version,
             &settings.boot,
             published.revision,
+            published.revision_number,
             inventory,
             published.geo,
         )?;
@@ -376,60 +738,129 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     if let Some(health) = &health {
         health.append_config(&mut compiled.json, &prepared)?;
     }
-    let xray_config = compiled.write(runtime_dir.path(), &published.geo, None)?;
-    let compiled_digest = xray_config.fingerprint()?;
-    drop(compiled);
-    drop(prepared);
-    let mut managed =
-        match core_store::restore(&config, runtime_dir.path(), &engine, &xray_config).await {
-            Ok(candidate) => candidate,
-            Err(err) => {
-                if let Some(log) = &log {
-                    let _ = log.append(&err.to_string());
-                }
-                None
-            }
-        };
-    if let Some(candidate) = &managed {
-        repoint_core(&core_link, candidate.path())?;
+    let mut adopted_result: Option<(xray::Engine, [u8; 32], Option<PathBuf>)> = None;
+    if let Some(state) = &handoff
+        && awg.ports().is_empty()
+        && let (Some(xray_pid), Some(cfg_path)) = (state.xray_pid, state.xray_config_path.as_ref())
+        && is_live_child(xray_pid)
+        && cfg_path.exists()
+        && let Ok(adopted_cfg) =
+            xray::ConfigFile::adopt(cfg_path.clone(), state.xray_assets.clone())
+        && let Ok(adopted_digest) = adopted_cfg.fingerprint()
+    {
+        if let Some(managed_path) = state
+            .managed_core_path
+            .as_ref()
+            .filter(|path| path.exists())
+        {
+            let _ = repoint_core(&core_link, managed_path);
+        }
+        if !state.xray_version.is_empty() {
+            version = state.xray_version.clone();
+        }
+        if let Some(capture) = &capture
+            && state.capture_active
+        {
+            let _ = capture.refresh().await;
+        }
+        let engine_instance =
+            xray::Engine::adopt(xray_pid, adopted_cfg, state.routing_api_dir.clone());
+        adopted_result = Some((
+            engine_instance,
+            adopted_digest,
+            state.managed_core_path.clone(),
+        ));
     }
-    drop(reservation);
-    let xray = async {
-        xray::check(&core_link, &xray_config).await?;
-        if let Some(candidate) = &managed {
-            let candidate_config = xray::private_copy(&xray_config)?;
-            match initial_engine(
-                &core_link,
-                candidate_config,
-                socks,
-                capture.as_ref(),
-                candidate.version(),
+    let (xray, compiled_digest, managed, handoff_managed_path, capture_activated) =
+        if let Some((adopted_engine, adopted_digest, managed_path)) = adopted_result {
+            drop(compiled);
+            drop(prepared);
+            drop(reservation);
+            let adopted_capture =
+                capture.is_some() && handoff.as_ref().is_some_and(|state| state.capture_active);
+            if let Some(state) = &handoff {
+                health = crate::vpn_health::Health::from_adopted(
+                    state.health_port,
+                    state.health_user.clone(),
+                    state.health_pass.clone(),
+                )
+                .map(Arc::new);
+            }
+            (
+                adopted_engine,
+                adopted_digest,
+                None,
+                managed_path,
+                adopted_capture,
             )
-            .await
-            {
-                Ok(instance) => {
-                    version = candidate.version().to_owned();
-                    return Ok(instance);
+        } else {
+            if let Some(state) = &handoff {
+                if let Some(xray_pid) = state.xray_pid.filter(|&pid| is_live_child(pid)) {
+                    xray::stop_adopted_child(xray_pid).await;
                 }
-                Err(err) => {
-                    if let Some(log) = &log {
-                        let _ = log.append(&err.to_string());
-                    }
-                    repoint_core(&core_link, &engine)?;
-                    managed = None;
+                if let Some(capture) = &capture
+                    && state.capture_active
+                {
+                    let _ = capture.cleanup().await;
                 }
             }
-        }
-        initial_engine(&core_link, xray_config, socks, capture.as_ref(), &version).await
-    }
-    .await;
-    let xray = match xray {
-        Ok(engine) => engine,
-        Err(err) => {
-            let _ = zapret.select(&selected, &Selected::default()).await;
-            return Err(err);
-        }
-    };
+            let xray_config = compiled.write(runtime_dir.path(), &published.geo, None)?;
+            let compiled_digest = xray_config.fingerprint()?;
+            drop(compiled);
+            drop(prepared);
+            let mut managed =
+                match core_store::restore(&config, runtime_dir.path(), &engine, &xray_config).await
+                {
+                    Ok(candidate) => candidate,
+                    Err(err) => {
+                        if let Some(log) = &log {
+                            let _ = log.append(&err.to_string());
+                        }
+                        None
+                    }
+                };
+            if let Some(candidate) = &managed {
+                repoint_core(&core_link, candidate.path())?;
+            }
+            drop(reservation);
+            let xray = async {
+                xray::check(&core_link, &xray_config).await?;
+                if let Some(candidate) = &managed {
+                    let candidate_config = xray::private_copy(&xray_config)?;
+                    match initial_engine(
+                        &core_link,
+                        candidate_config,
+                        socks,
+                        capture.as_ref(),
+                        candidate.version(),
+                    )
+                    .await
+                    {
+                        Ok(instance) => {
+                            version = candidate.version().to_owned();
+                            return Ok(instance);
+                        }
+                        Err(err) => {
+                            if let Some(log) = &log {
+                                let _ = log.append(&err.to_string());
+                            }
+                            repoint_core(&core_link, &engine)?;
+                            managed = None;
+                        }
+                    }
+                }
+                initial_engine(&core_link, xray_config, socks, capture.as_ref(), &version).await
+            }
+            .await;
+            let xray = match xray {
+                Ok(engine) => engine,
+                Err(err) => {
+                    let _ = zapret.select(&selected, &Selected::default()).await;
+                    return Err(err);
+                }
+            };
+            (xray, compiled_digest, managed, None, capture.is_some())
+        };
     if version.is_empty() {
         published
             .runtime
@@ -488,6 +919,16 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     if let Some(health) = &health {
         health.select(Some((&selected, &published.plan)));
     }
+    let diagnostics = crate::diagnostics_api::Diagnostics::default();
+    if catalog_pin_pending {
+        diagnostics.event(
+            "engine",
+            "warn",
+            "RouteHub",
+            "Отложенная подготовка профилей",
+            "Не удалось подтвердить адреса профилей каталога при старте; повтор в фоне.",
+        );
+    }
     let app = Arc::new(App {
         authority: address.to_string(),
         allowed,
@@ -506,7 +947,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         subscriptions: Default::default(),
         core_runtime_dir: runtime_dir.path().to_path_buf(),
         cores: Default::default(),
-        diagnostics: Default::default(),
+        diagnostics,
         dns,
         managed_awg_ports: RwLock::new(awg.ports()),
         geo_slot: tokio::sync::Semaphore::new(1),
@@ -616,28 +1057,43 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     if log.as_ref().is_none_or(|log| log.append(&msg).is_err()) {
         eprintln!("{msg}");
     }
-    let server = axum::serve(
-        listener,
-        routes.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async {
-        let _ = shutdown().await;
-    });
+    let (http_stop_tx, http_stop_rx) = oneshot::channel::<()>();
+    let server = std::future::IntoFuture::into_future(
+        axum::serve(
+            listener,
+            routes.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = shutdown() => {},
+                _ = http_stop_rx => {},
+            }
+        }),
+    );
+    let mut server = std::pin::pin!(server);
     let refresh = crate::subscriptions_api::schedule(app.clone());
     let geo_refresh = watch_geo(app.clone());
+    let telemetry_run = telemetry.run();
+    let last_config = xray::private_copy(xray.config_file()).ok();
+    let handoff_app = app.clone();
     let mut worker = Worker {
         app,
         config,
         receiver,
         engine: Some(xray),
+        last_config,
         digest: compiled_digest,
         selected,
         settings,
         version,
         socks,
         capture,
+        capture_activated,
         awg,
         managed,
+        handoff_managed_path,
+        catalog_pin_pending,
+        backoff_step: 0,
         _runtime_dir: runtime_dir,
     };
     let refresh = async {
@@ -650,9 +1106,72 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         }
         std::future::pending::<()>().await
     };
-    let (stop, stopping) = oneshot::channel();
+    let mut refresh = std::pin::pin!(refresh);
+    let mut health_worker = std::pin::pin!(health_worker);
+    let mut geo_refresh = std::pin::pin!(geo_refresh);
+    let mut telemetry_run = std::pin::pin!(telemetry_run);
+    let (stop, stopping) = oneshot::channel::<ShutdownAction>();
     let mut task = tokio::spawn(async move {
-        let result = run_transactions(&mut worker, stopping).await;
+        let outcome = run_transactions(&mut worker, stopping).await;
+        if matches!(outcome, Ok(ShutdownAction::Handoff)) {
+            let dns_lan_active = serde_json::to_value(worker.app.dns.snapshot().await)
+                .ok()
+                .and_then(|v| v["lanActive"].as_bool())
+                .unwrap_or(false);
+            let engine_handoff = worker.engine.take().map(xray::Engine::into_handoff);
+            let managed_core_path = worker
+                .managed
+                .take()
+                .map(|managed| {
+                    let path = managed.path().to_path_buf();
+                    std::mem::forget(managed);
+                    path
+                })
+                .or_else(|| worker.handoff_managed_path.take());
+            std::mem::forget(worker.last_config.take());
+            let runtime_dir_path = std::mem::replace(
+                &mut worker._runtime_dir,
+                RuntimeDir::Adopted(PathBuf::new()),
+            )
+            .forget();
+            let pid = std::process::id();
+            let handoff_path = runtime_dir_path.join("handoff.json");
+            let (health_port, health_user, health_pass) = worker
+                .app
+                .health
+                .as_ref()
+                .map(|h| {
+                    let (port, user, pass) = h.credentials();
+                    (port, user.to_owned(), pass.to_owned())
+                })
+                .unwrap_or_default();
+            let state = HandoffState {
+                version: 1,
+                pid,
+                start_stamp: process_start_stamp(pid).unwrap_or(1),
+                runtime_dir: runtime_dir_path,
+                xray_pid: engine_handoff.as_ref().and_then(|e| e.pid),
+                xray_config_path: engine_handoff.as_ref().map(|e| e.config_path.clone()),
+                xray_assets: engine_handoff.as_ref().and_then(|e| e.assets.clone()),
+                routing_api_dir: engine_handoff
+                    .as_ref()
+                    .and_then(|e| e.routing_api_dir.clone()),
+                xray_version: worker.version.clone(),
+                capture_active: worker.capture_activated,
+                dns_lan_active,
+                zapret_active: worker.selected.zapret_active(),
+                managed_core_path,
+                health_port,
+                health_user,
+                health_pass,
+                selected: Some(worker.selected.clone()),
+                last_profile: worker.settings.last_profile.clone(),
+            };
+            return Ok(TaskOutcome::Handoff(HandoffBundle {
+                state,
+                handoff_path,
+            }));
+        }
         worker.app.dns.shutdown().await;
         let zapret = worker
             .app
@@ -669,18 +1188,52 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         } else {
             Ok(())
         };
-        result.and(zapret).and(capture).and(engine)
+        outcome
+            .map(|_| ())
+            .and(zapret)
+            .and(capture)
+            .and(engine)
+            .map(|_| TaskOutcome::Stopped)
     });
-    let result = tokio::select! {
-        _=health_worker=>unreachable!(),
-        _=geo_refresh=>unreachable!(),
-        _=refresh=>unreachable!(),
-        _=telemetry.run()=>unreachable!(),
-        result=server=>result.map_err(anyhow::Error::from),
-        result=&mut task=>return result?,
+    let mut sigusr2 =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())?;
+    let mut handoff_binary: Option<PathBuf> = None;
+    let server_result: Result<()> = loop {
+        tokio::select! {
+            _ = &mut health_worker => unreachable!(),
+            _ = &mut geo_refresh => unreachable!(),
+            _ = &mut refresh => unreachable!(),
+            _ = &mut telemetry_run => unreachable!(),
+            _ = sigusr2.recv() => {
+                if let Some(binary) = resolve_handoff_binary(&handoff_app.core_runtime_dir) {
+                    handoff_binary = Some(binary);
+                    let _ = http_stop_tx.send(());
+                    break (&mut server).await.map_err(anyhow::Error::from);
+                }
+                if let Some(log) = &handoff_app.log {
+                    let _ = log.append("SIGUSR2: не найден исполняемый файл для обновления без остановки");
+                }
+            }
+            result = &mut server => break result.map_err(anyhow::Error::from),
+            result = &mut task => return result?.and_then(|_| Ok(())),
+        }
     };
-    let _ = stop.send(());
-    result.and(task.await?)
+    if let Some(binary) = handoff_binary {
+        let _ = stop.send(ShutdownAction::Handoff);
+        if let TaskOutcome::Handoff(bundle) = task.await?? {
+            if let Ok(pending) = transaction::stage(&bundle.handoff_path, &bundle.state)
+                && pending.persist(&bundle.handoff_path).is_ok()
+            {
+                let err = execve_handoff(&binary, &bundle.handoff_path);
+                let _ = std::fs::remove_file(&bundle.handoff_path);
+                return Err(err);
+            }
+            anyhow::bail!("не удалось сохранить состояние передачи управления");
+        }
+        return Ok(());
+    }
+    let _ = stop.send(ShutdownAction::Stop);
+    server_result.and(task.await??.into_unit())
 }
 
 async fn initial_engine(
@@ -750,6 +1303,7 @@ fn publish(
     version: &str,
     boot: &crate::runtime::Boot,
     revision: String,
+    revision_number: u64,
     inventory: Option<Vec<Binding>>,
     geo: Arc<GeoCache>,
 ) -> Result<Published> {
@@ -764,11 +1318,12 @@ fn publish(
     } else {
         configured.clone()
     };
-    let public = public_plan(&plan, &revision)?;
+    let public = public_plan(&plan, &revision, revision_number)?;
     let runtime = selected.state(version, &plan, boot, capture);
     Ok(Published {
         plan,
         revision,
+        revision_number,
         configured,
         policy,
         geo,
@@ -782,41 +1337,153 @@ struct Worker {
     config: PathBuf,
     receiver: mpsc::Receiver<WorkerMessage>,
     engine: Option<xray::Engine>,
+    last_config: Option<xray::ConfigFile>,
     digest: [u8; 32],
     selected: Selected,
     settings: Settings,
     version: String,
     socks: SocketAddr,
     capture: Option<crate::lan::Capture>,
+    capture_activated: bool,
     awg: crate::managed_awg::Pool,
     managed: Option<ManagedCore>,
-    _runtime_dir: tempfile::TempDir,
+    handoff_managed_path: Option<PathBuf>,
+    catalog_pin_pending: bool,
+    backoff_step: usize,
+    _runtime_dir: RuntimeDir,
 }
 
-async fn run_transactions(worker: &mut Worker, mut stopping: oneshot::Receiver<()>) -> Result<()> {
+const CRASH_BACKOFF_SECS: [u64; 4] = [1, 2, 5, 15];
+
+async fn handle_worker_message(worker: &mut Worker, message: Option<WorkerMessage>) -> bool {
+    match message {
+        Some(WorkerMessage::Plan(change)) => {
+            let PlanChange {
+                expected,
+                next,
+                status_only,
+                non_dataplane,
+                meta,
+                result,
+            } = *change;
+            let _ = result.send(
+                worker
+                    .apply(&expected, next, status_only, non_dataplane, meta)
+                    .await,
+            );
+            true
+        }
+        Some(WorkerMessage::Runtime(change, result)) => {
+            let _ = result.send(worker.change_runtime(change).await);
+            true
+        }
+        Some(WorkerMessage::Core(candidate, result)) => {
+            let _ = result.send(
+                worker
+                    .change_core(candidate)
+                    .await
+                    .map_err(ServerError::apply),
+            );
+            true
+        }
+        Some(WorkerMessage::Geo(update, result)) => {
+            let _ = result.send(worker.change_geo(update).await.map_err(ServerError::apply));
+            true
+        }
+        None => false,
+    }
+}
+
+async fn run_transactions(
+    worker: &mut Worker,
+    mut stopping: oneshot::Receiver<ShutdownAction>,
+) -> Result<ShutdownAction> {
     loop {
-        let Some(engine) = worker.engine.as_mut() else {
-            return Err(anyhow::anyhow!("не удалось восстановить ядро Xray"));
-        };
-        tokio::select! {
-            _=&mut stopping=>return Ok(()),
-            state=engine.wait()=>return state.and_then(|status|Err(anyhow::anyhow!("ядро Xray завершилось: {status}"))),
-            message=worker.receiver.recv()=>{
-                match message {
-                    Some(WorkerMessage::Plan(change)) => {
-                        let PlanChange {expected,next,status_only,result}=*change;
-                        let _ = result.send(worker.apply(&expected, next, status_only).await);
+        if let Some(engine) = worker.engine.as_mut() {
+            let pin_delay = if worker.catalog_pin_pending {
+                Duration::from_secs(15)
+            } else {
+                Duration::from_secs(86_400)
+            };
+            tokio::select! {
+                action = &mut stopping => {
+                    return Ok(action.unwrap_or(ShutdownAction::Stop));
+                }
+                state = engine.wait() => {
+                    let msg = match state {
+                        Ok(status) => format!("ядро Xray завершилось: {status}"),
+                        Err(err) => format!("ошибка ожидания ядра Xray: {err}"),
+                    };
+                    if let Some(log) = &worker.app.log {
+                        let _ = log.append(&msg);
                     }
-                    Some(WorkerMessage::Runtime(change, result)) => {
-                        let _ = result.send(worker.change_runtime(change).await);
+                    worker.app.diagnostics.event(
+                        "engine",
+                        "error",
+                        "Xray",
+                        "Ядро Xray завершилось",
+                        &msg,
+                    );
+                    worker.app.telemetry.set_xray_pid(None);
+                    if let Some(previous) = worker.engine.take()
+                        && let Ok(cfg) = previous.stop_for_restart().await
+                    {
+                        worker.last_config = Some(cfg);
                     }
-                    Some(WorkerMessage::Core(candidate, result)) => {
-                        let _ = result.send(worker.change_core(candidate).await.map_err(ServerError::apply));
+                }
+                _ = tokio::time::sleep(pin_delay), if worker.catalog_pin_pending => {
+                    worker.retry_catalog_pin().await;
+                }
+                message = worker.receiver.recv() => {
+                    if !handle_worker_message(worker, message).await {
+                        return Ok(ShutdownAction::Stop);
                     }
-                    Some(WorkerMessage::Geo(update,result)) => {
-                        let _=result.send(worker.change_geo(update).await.map_err(ServerError::apply));
+                }
+            }
+        } else {
+            let delay = Duration::from_secs(
+                CRASH_BACKOFF_SECS[worker.backoff_step.min(CRASH_BACKOFF_SECS.len() - 1)],
+            );
+            tokio::select! {
+                action = &mut stopping => {
+                    return Ok(action.unwrap_or(ShutdownAction::Stop));
+                }
+                _ = tokio::time::sleep(delay) => {
+                    match worker.recover_engine().await {
+                        Ok(()) => {
+                            worker.backoff_step = 0;
+                            if let Some(log) = &worker.app.log {
+                                let _ = log.append("Ядро Xray перезапущено после сбоя");
+                            }
+                            worker.app.diagnostics.event(
+                                "engine",
+                                "info",
+                                "Xray",
+                                "Ядро Xray восстановлено",
+                                "",
+                            );
+                        }
+                        Err(err) => {
+                            worker.backoff_step =
+                                (worker.backoff_step + 1).min(CRASH_BACKOFF_SECS.len() - 1);
+                            let msg = format!("Не удалось перезапустить Xray: {err}");
+                            if let Some(log) = &worker.app.log {
+                                let _ = log.append(&msg);
+                            }
+                            worker.app.diagnostics.event(
+                                "engine",
+                                "warn",
+                                "Xray",
+                                "Повторный запуск Xray не удался",
+                                &msg,
+                            );
+                        }
                     }
-                    None => return Ok(()),
+                }
+                message = worker.receiver.recv() => {
+                    if !handle_worker_message(worker, message).await {
+                        return Ok(ShutdownAction::Stop);
+                    }
                 }
             }
         }
@@ -834,6 +1501,95 @@ fn repoint_core(link: &Path, target: &Path) -> Result<()> {
 }
 
 impl Worker {
+    async fn retry_catalog_pin(&mut self) {
+        let active = self.app.snapshot();
+        let mut prepared = self.selected.apply(active.plan.clone());
+        if crate::subscriptions_api::pin_catalog_profiles(&mut prepared)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let capture = self.capture.is_some();
+        let Ok(mut compiled) = xray::compile_runtime(
+            &prepared,
+            capture,
+            &active.policy,
+            &self.awg.ports(),
+            &active.geo,
+        ) else {
+            return;
+        };
+        if let Some(health) = &self.app.health
+            && health.append_config(&mut compiled.json, &prepared).is_err()
+        {
+            return;
+        }
+        let Ok(config) = compiled.write(
+            self._runtime_dir.path(),
+            &active.geo,
+            self.engine.as_ref().map(xray::Engine::config_file),
+        ) else {
+            return;
+        };
+        let Ok(digest) = config.fingerprint() else {
+            return;
+        };
+        let changed = digest != self.digest;
+        if changed && xray::check(self.app.xray_path(), &config).await.is_err() {
+            return;
+        }
+        if self
+            .replace_config(changed, config, || Ok(()))
+            .await
+            .is_ok()
+        {
+            self.digest = digest;
+            self.catalog_pin_pending = false;
+            self.app.diagnostics.event(
+                "engine",
+                "info",
+                "RouteHub",
+                "Профили каталога подготовлены",
+                "",
+            );
+        }
+    }
+
+    async fn recover_engine(&mut self) -> Result<()> {
+        let cfg = if let Some(last) = &self.last_config {
+            xray::private_copy(last)?
+        } else {
+            let active = self.app.snapshot();
+            let mut prepared = self.selected.apply(active.plan.clone());
+            if crate::subscriptions_api::pin_catalog_profiles(&mut prepared)
+                .await
+                .is_err()
+            {
+                prepared = self.selected.apply(active.plan.clone());
+            }
+            let mut compiled = xray::compile_runtime(
+                &prepared,
+                self.capture.is_some(),
+                &active.policy,
+                &self.awg.ports(),
+                &active.geo,
+            )?;
+            if let Some(health) = &self.app.health {
+                health.append_config(&mut compiled.json, &prepared)?;
+            }
+            compiled.write(self._runtime_dir.path(), &active.geo, None)?
+        };
+        let path = self.app.xray_path().to_path_buf();
+        xray::check(&path, &cfg).await?;
+        let version = self.version.clone();
+        let engine = self.restart(&path, cfg, &version).await?;
+        self.last_config = xray::private_copy(engine.config_file()).ok();
+        self.app.telemetry.set_xray_pid(engine.pid());
+        self.engine = Some(engine);
+        Ok(())
+    }
+
     async fn change_geo(&mut self, update: GeoUpdate) -> Result<()> {
         let active = self.app.snapshot();
         let plan = &active.plan;
@@ -846,14 +1602,20 @@ impl Worker {
         } else {
             active.revision.clone()
         };
+        let next_number = if reload {
+            active.revision_number + 1
+        } else {
+            active.revision_number
+        };
         let capture = self.capture.is_some();
         let inventory = inventory_for(&self.app.topology, plan, capture).await;
-        let updated = publish(
+        let mut updated = publish(
             plan.clone(),
             &self.selected,
             &self.version,
             &self.settings.boot,
-            revision,
+            revision.clone(),
+            next_number,
             inventory,
             geo,
         )?;
@@ -897,6 +1659,26 @@ impl Worker {
             self.digest = digest;
         }
         cache.commit();
+        if reload {
+            let history = self.app.data_dir.join("revisions");
+            if transaction::archive(&history, &active.revision, &active.plan).is_ok()
+                && let Ok(index) = transaction::record_commit(
+                    &history,
+                    &self.config,
+                    plan,
+                    &revision,
+                    "GeoIP".into(),
+                    "Обновление базы GeoIP".into(),
+                    1,
+                    "ok".into(),
+                )
+                && index.active.seq != updated.revision_number
+            {
+                updated.revision_number = index.active.seq;
+                updated.public =
+                    public_plan(&updated.plan, &updated.revision, updated.revision_number)?;
+            }
+        }
         *self
             .app
             .state
@@ -906,8 +1688,13 @@ impl Worker {
     }
 
     async fn change_core(&mut self, candidate: ManagedCore) -> Result<()> {
-        let engine = self.engine.as_ref().context("Ядро не запущено")?;
-        let candidate_config = xray::private_copy(engine.config_file())?;
+        let base_config = self
+            .engine
+            .as_ref()
+            .map(xray::Engine::config_file)
+            .or(self.last_config.as_ref())
+            .context("Ядро не запущено")?;
+        let candidate_config = xray::private_copy(base_config)?;
         xray::check(candidate.path(), &candidate_config).await?;
         let config_path = self.config.clone();
         let (candidate, pending) = tokio::task::spawn_blocking(move || {
@@ -917,11 +1704,16 @@ impl Worker {
         .await??;
         let link = self.app.xray_path().to_owned();
         let previous_path = std::fs::read_link(&link)?;
-        if let Some(capture) = &self.capture {
-            capture.deactivate().await?;
-        }
-        let previous = self.engine.take().context("Ядро не запущено")?;
-        let old_config = previous.stop_for_restart().await?;
+        let old_config = if let Some(previous) = self.engine.take() {
+            previous.stop_for_restart().await?
+        } else {
+            xray::private_copy(
+                self.last_config
+                    .as_ref()
+                    .context("Конфигурация Xray недоступна")?,
+            )?
+        };
+        let old_backup = xray::private_copy(&old_config).ok();
         let attempt = match self
             .restart(candidate.path(), candidate_config, candidate.version())
             .await
@@ -940,9 +1732,6 @@ impl Worker {
                 if verified {
                     Ok(current)
                 } else {
-                    if let Some(capture) = &self.capture {
-                        let _ = capture.deactivate().await;
-                    }
                     let _ = current.stop().await;
                     Err(anyhow::anyhow!(
                         "Контрольный HTTPS-запрос через активный VPN не прошёл после обновления"
@@ -955,10 +1744,13 @@ impl Worker {
             Ok(current) => match repoint_core(&link, candidate.path()) {
                 Ok(()) => match pending.commit() {
                     Ok(()) => {
+                        self.last_config = xray::private_copy(current.config_file()).ok();
+                        self.backoff_step = 0;
                         self.app.telemetry.set_xray_pid(current.pid());
                         self.engine = Some(current);
                         self.version = candidate.version().to_owned();
                         self.managed = Some(candidate);
+                        self.handoff_managed_path = None;
                         let mut active = self.app.snapshot().as_ref().clone();
                         active.runtime["xrayVersion"] = json!(self.version);
                         *self
@@ -969,29 +1761,38 @@ impl Worker {
                         return Ok(());
                     }
                     Err(error) => {
-                        if let Some(capture) = &self.capture {
-                            let _ = capture.deactivate().await;
-                        }
                         let _ = current.stop().await;
                         repoint_core(&link, &previous_path)?;
                         error
                     }
                 },
                 Err(error) => {
-                    if let Some(capture) = &self.capture {
-                        let _ = capture.deactivate().await;
-                    }
                     let _ = current.stop().await;
                     error
                 }
             },
             Err(error) => error,
         };
-        let restored = self
-            .restart(&previous_path, old_config, &self.version)
-            .await?;
-        self.app.telemetry.set_xray_pid(restored.pid());
-        self.engine = Some(restored);
+        let version = self.version.clone();
+        match self.restart(&previous_path, old_config, &version).await {
+            Ok(restored) => {
+                self.last_config = xray::private_copy(restored.config_file()).ok();
+                self.app.telemetry.set_xray_pid(restored.pid());
+                self.engine = Some(restored);
+            }
+            Err(restore_err) => {
+                self.last_config = old_backup;
+                self.app.telemetry.set_xray_pid(None);
+                self.engine = None;
+                self.app.diagnostics.event(
+                    "engine",
+                    "error",
+                    "Xray",
+                    "Не удалось восстановить Xray после сбоя обновления",
+                    restore_err.to_string(),
+                );
+            }
+        }
         Err(failure.context("Обновление не применилось, прежнее ядро Xray восстановлено"))
     }
 
@@ -1034,27 +1835,33 @@ impl Worker {
         } else {
             (change, None)
         };
-        let contains = |id: &str| plan.profiles.iter().any(|profile| profile.id == id);
+        let selectable = |id: &str| {
+            plan.profiles
+                .iter()
+                .any(|profile| profile.id == id && !profile.subscription_missing)
+        };
         let choose = || {
-            if contains(&settings.last_profile) {
+            if selectable(&settings.last_profile) {
                 settings.last_profile.clone()
-            } else if contains(&plan.default_target) {
+            } else if selectable(&plan.default_target) {
                 plan.default_target.clone()
             } else {
                 plan.profiles
-                    .first()
+                    .iter()
+                    .find(|p| !p.subscription_missing)
                     .map(|p| p.id.clone())
                     .unwrap_or_default()
             }
         };
+        let mut boot_only = false;
         match change {
             RuntimeChange::Vpn(input) => {
                 if !input.profile.is_empty() {
                     next.profile.clone_from(&input.profile);
-                } else if !contains(&next.profile) {
+                } else if !selectable(&next.profile) {
                     next.profile = choose();
                 }
-                if !contains(&next.profile) && (input.enabled || !input.profile.is_empty()) {
+                if !selectable(&next.profile) && (input.enabled || !input.profile.is_empty()) {
                     return Err(ServerError {
                         status: StatusCode::BAD_REQUEST,
                         message: "Выберите существующий профиль VPN".into(),
@@ -1066,7 +1873,7 @@ impl Worker {
                 }
             }
             RuntimeChange::Boot(mut boot) => {
-                if !contains(&boot.profile) && !boot.profile.is_empty() {
+                if !selectable(&boot.profile) && !boot.profile.is_empty() {
                     return Err(ServerError {
                         status: StatusCode::BAD_REQUEST,
                         message: "Выберите существующий профиль автозапуска".into(),
@@ -1097,6 +1904,7 @@ impl Worker {
                         .map_err(ServerError::apply)?;
                 }
                 settings.boot = boot;
+                boot_only = true;
             }
             RuntimeChange::Zapret(input) => {
                 let (enabled, strategy, saved) = match input.service.as_str() {
@@ -1144,6 +1952,24 @@ impl Worker {
             RuntimeChange::AutoZapret(_) => unreachable!(),
         }
         let capture = self.capture.is_some();
+        if boot_only {
+            let path = self.config.with_file_name("runtime.json");
+            let pending = transaction::stage(&path, &settings).map_err(ServerError::apply)?;
+            pending
+                .persist(&path)
+                .map_err(|err| ServerError::apply(err.error))?;
+            self.settings = settings;
+            let mut updated = active.as_ref().clone();
+            updated.runtime =
+                self.selected
+                    .state(&self.version, &updated.plan, &self.settings.boot, capture);
+            *self
+                .app
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(updated);
+            return Ok(self.app.runtime_view().await);
+        }
         let inventory = inventory_for(&self.app.topology, plan, capture).await;
         let published = publish(
             plan.clone(),
@@ -1151,6 +1977,7 @@ impl Worker {
             &self.version,
             &settings.boot,
             active.revision.clone(),
+            active.revision_number,
             inventory.clone(),
             active.geo.clone(),
         )
@@ -1184,7 +2011,12 @@ impl Worker {
         .map_err(ServerError::apply)?;
         let digest = config.fingerprint().map_err(ServerError::apply)?;
         let changed = digest != self.digest;
-        if changed {
+        let hot_reload = changed
+            && self
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.can_reload_rules(&config));
+        if changed && !hot_reload {
             xray::check(self.app.xray_path(), &config)
                 .await
                 .map_err(ServerError::apply)?;
@@ -1196,7 +2028,12 @@ impl Worker {
             .select(&self.selected, &next)
             .await
             .map_err(ServerError::apply)?;
-        if let Err(error) = self.activate(changed, config, pending, &path).await {
+        let apply_result = if hot_reload {
+            self.reload_rules(config, pending, &path).await.map(|_| ())
+        } else {
+            self.activate(changed, config, pending, &path).await
+        };
+        if let Err(error) = apply_result {
             self.app
                 .zapret
                 .select(&next, &self.selected)
@@ -1230,6 +2067,8 @@ impl Worker {
         expected: &str,
         mut plan: Plan,
         status_only: bool,
+        non_dataplane: bool,
+        meta: Option<(String, String)>,
     ) -> Result<String, ServerError> {
         let active = self.app.snapshot();
         if expected != active.revision {
@@ -1250,18 +2089,25 @@ impl Worker {
         } else {
             new_revision().map_err(ServerError::apply)?
         };
+        let next_seq = if status_only {
+            active.revision_number
+        } else {
+            active.revision_number + 1
+        };
         let capture = self.capture.is_some();
         let inventory = inventory_for(&self.app.topology, &plan, capture).await;
-        let published = publish(
+        let mut published = publish(
             plan,
             &self.selected,
             &self.version,
             &self.settings.boot,
             revision.clone(),
+            next_seq,
             inventory.clone(),
             geo,
         )
         .map_err(ServerError::apply)?;
+        let history = self.app.data_dir.join("revisions");
         if status_only {
             transaction::stage(&self.config, &published.plan)
                 .and_then(|pending| {
@@ -1269,6 +2115,7 @@ impl Worker {
                     Ok(())
                 })
                 .map_err(ServerError::apply)?;
+            transaction::refresh_config_hash(&history, &self.config, &published.plan);
             *self
                 .app
                 .state
@@ -1287,6 +2134,47 @@ impl Worker {
         .next()
         {
             return Err(ServerError::apply(error));
+        }
+        let (default_by, default_note, change_count) =
+            describe_commit(&active.plan, &published.plan);
+        let (by, note) = meta.unwrap_or((default_by, default_note));
+        let checks_only = (non_dataplane || plan_only_saved_checks(&active.plan, &published.plan))
+            && published.plan.geo_sources == active.plan.geo_sources;
+        if checks_only {
+            let pending =
+                transaction::stage(&self.config, &published.plan).map_err(ServerError::apply)?;
+            let snapshot = transaction::archive(&history, &active.revision, &active.plan)
+                .map_err(ServerError::apply)?;
+            if let Err(err) = pending.persist(&self.config) {
+                let _ = std::fs::remove_file(snapshot);
+                return Err(ServerError::apply(err.error));
+            }
+            if let Ok(index) = transaction::record_commit(
+                &history,
+                &self.config,
+                &published.plan,
+                &revision,
+                by,
+                note,
+                change_count,
+                "ok".into(),
+            ) && index.active.seq != published.revision_number
+            {
+                published.revision_number = index.active.seq;
+                published.public = public_plan(
+                    &published.plan,
+                    &published.revision,
+                    published.revision_number,
+                )
+                .map_err(ServerError::apply)?;
+            }
+            *self
+                .app
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(published);
+            transaction::prune(&history);
+            return Ok(revision);
         }
         let mut prepared = self.selected.apply(published.plan.clone());
         crate::subscriptions_api::pin_catalog_profiles(&mut prepared)
@@ -1329,7 +2217,6 @@ impl Worker {
         }
         let pending =
             transaction::stage(&self.config, &published.plan).map_err(ServerError::apply)?;
-        let history = self.app.data_dir.join("revisions");
         let snapshot = transaction::archive(&history, &active.revision, &active.plan)
             .map_err(ServerError::apply)?;
         let destination = self.config.clone();
@@ -1347,8 +2234,74 @@ impl Worker {
         self.digest = digest;
         self.app.update_awg_ports(&awg);
         self.awg = awg;
+        if !self.selected.vpn {
+            let selectable = |id: &str| {
+                published
+                    .plan
+                    .profiles
+                    .iter()
+                    .any(|p| p.id == id && !p.subscription_missing)
+            };
+            let next_valid = || {
+                if selectable(&published.plan.default_target) {
+                    published.plan.default_target.clone()
+                } else {
+                    published
+                        .plan
+                        .profiles
+                        .iter()
+                        .find(|p| !p.subscription_missing)
+                        .map(|p| p.id.clone())
+                        .unwrap_or_default()
+                }
+            };
+            let mut runtime_dirty = false;
+            if !self.selected.profile.is_empty() && !selectable(&self.selected.profile) {
+                self.selected.profile = next_valid();
+                runtime_dirty = true;
+            }
+            if !self.settings.last_profile.is_empty() && !selectable(&self.settings.last_profile) {
+                self.settings.last_profile = if selectable(&self.selected.profile) {
+                    self.selected.profile.clone()
+                } else {
+                    next_valid()
+                };
+                runtime_dirty = true;
+            }
+            if runtime_dirty {
+                let runtime_path = self.config.with_file_name("runtime.json");
+                if let Ok(pending_rt) = transaction::stage(&runtime_path, &self.settings) {
+                    let _ = pending_rt.persist(&runtime_path);
+                }
+                published.runtime = self.selected.state(
+                    &self.version,
+                    &published.plan,
+                    &self.settings.boot,
+                    capture,
+                );
+            }
+        }
         if restarted && let Some(health) = &self.app.health {
             health.select(Some((&self.selected, &published.plan)));
+        }
+        if let Ok(index) = transaction::record_commit(
+            &history,
+            &self.config,
+            &published.plan,
+            &revision,
+            by,
+            note,
+            change_count,
+            "ok".into(),
+        ) && index.active.seq != published.revision_number
+        {
+            published.revision_number = index.active.seq;
+            published.public = public_plan(
+                &published.plan,
+                &published.revision,
+                published.revision_number,
+            )
+            .map_err(ServerError::apply)?;
         }
         *self
             .app
@@ -1385,6 +2338,7 @@ impl Worker {
             Ok(xray::RulesReload::Applied) => match pending.persist(destination) {
                 Ok(_) => {
                     engine.remember_config(config);
+                    self.last_config = xray::private_copy(engine.config_file()).ok();
                     return Ok(false);
                 }
                 Err(error) => error.error.into(),
@@ -1422,50 +2376,79 @@ impl Worker {
             return persist();
         }
         let path = self.app.xray_path().to_path_buf();
-        if let Some(capture) = &self.capture {
-            capture.deactivate().await?;
-        }
-        let Some(previous) = self.engine.take() else {
-            return Err(anyhow::anyhow!("Ядро не запущено"));
+        let old_config = if let Some(previous) = self.engine.take() {
+            Some(previous.stop_for_restart().await?)
+        } else {
+            self.last_config
+                .as_ref()
+                .and_then(|cfg| xray::private_copy(cfg).ok())
         };
-        let old_config = previous.stop_for_restart().await?;
-        let new = self.restart(&path, config, &self.version).await;
+        let old_backup = old_config
+            .as_ref()
+            .and_then(|cfg| xray::private_copy(cfg).ok());
+        let version = self.version.clone();
+        let new = self.restart(&path, config, &version).await;
         let failure = match new {
             Ok(engine) => match persist() {
                 Ok(_) => {
+                    self.last_config = xray::private_copy(engine.config_file()).ok();
+                    self.backoff_step = 0;
                     self.app.telemetry.set_xray_pid(engine.pid());
                     self.engine = Some(engine);
                     return Ok(());
                 }
                 Err(err) => {
-                    if let Some(capture) = &self.capture {
-                        let _ = capture.deactivate().await;
-                    }
                     let _ = engine.stop().await;
                     err
                 }
             },
             Err(err) => err,
         };
-        let engine = self.restart(&path, old_config, &self.version).await?;
-        self.app.telemetry.set_xray_pid(engine.pid());
-        self.engine = Some(engine);
+        if let Some(old_config) = old_config {
+            match self.restart(&path, old_config, &version).await {
+                Ok(engine) => {
+                    self.last_config = xray::private_copy(engine.config_file()).ok();
+                    self.app.telemetry.set_xray_pid(engine.pid());
+                    self.engine = Some(engine);
+                }
+                Err(restore_err) => {
+                    self.last_config = old_backup;
+                    self.app.telemetry.set_xray_pid(None);
+                    self.engine = None;
+                    self.app.diagnostics.event(
+                        "engine",
+                        "error",
+                        "Xray",
+                        "Не удалось восстановить Xray после сбоя конфигурации",
+                        restore_err.to_string(),
+                    );
+                }
+            }
+        }
         Err(failure.context("изменения не применились, прежняя конфигурация восстановлена"))
     }
 
     async fn restart(
-        &self,
+        &mut self,
         path: &Path,
         config: xray::ConfigFile,
         version: &str,
     ) -> Result<xray::Engine> {
         let engine = xray::Engine::start(path.to_owned(), config, self.socks, version).await?;
         if let Some(capture) = &self.capture {
-            let pid = engine.pid().context("ядро Xray завершилось")?;
-            if let Err(error) = capture.activate(pid).await {
-                let _ = capture.deactivate().await;
-                let _ = engine.stop().await;
-                return Err(error);
+            if self.capture_activated {
+                if let Err(error) = capture.refresh().await {
+                    let _ = engine.stop().await;
+                    return Err(error);
+                }
+            } else {
+                let pid = engine.pid().context("ядро Xray завершилось")?;
+                if let Err(error) = capture.activate(pid).await {
+                    let _ = capture.deactivate().await;
+                    let _ = engine.stop().await;
+                    return Err(error);
+                }
+                self.capture_activated = true;
             }
         }
         Ok(engine)
@@ -1722,7 +2705,7 @@ fn public_response(body: Bytes) -> Response {
         .into_response()
 }
 
-fn public_plan(plan: &Plan, revision: &str) -> Result<Bytes> {
+fn public_plan(plan: &Plan, revision: &str, revision_number: u64) -> Result<Bytes> {
     // Serialize the redacted profile list directly to avoid copying provider
     // config, private keys and credentials into an intermediate JSON tree.
     #[derive(serde::Serialize)]
@@ -1754,6 +2737,7 @@ fn public_plan(plan: &Plan, revision: &str) -> Result<Bytes> {
         #[serde(skip_serializing_if = "Vec::is_empty")]
         subscriptions: Vec<routehub_subscriptions::Subscription>,
         revision: &'a str,
+        revision_number: u64,
     }
     fn str_empty(value: &&str) -> bool {
         value.is_empty()
@@ -1776,15 +2760,138 @@ fn public_plan(plan: &Plan, revision: &str) -> Result<Bytes> {
         saved_checks: &plan.saved_checks,
         subscriptions: routehub_subscriptions::public_subscriptions(&plan.subscriptions),
         revision,
+        revision_number,
     })?;
     bytes.push(b'\n');
     Ok(bytes.into())
 }
 
+fn field_eq<T: Serialize>(a: &T, b: &T) -> bool {
+    serde_json::to_vec(a).ok() == serde_json::to_vec(b).ok()
+}
+
+fn plan_only_saved_checks(old: &Plan, new: &Plan) -> bool {
+    field_eq(&old.profiles, &new.profiles)
+        && field_eq(&old.rules, &new.rules)
+        && old.default_target == new.default_target
+        && field_eq(&old.devices, &new.devices)
+        && field_eq(&old.zapret_services, &new.zapret_services)
+        && old.geo_sources == new.geo_sources
+        && field_eq(&old.named_sets, &new.named_sets)
+        && field_eq(&old.games, &new.games)
+        && field_eq(&old.subscriptions, &new.subscriptions)
+        && !field_eq(&old.saved_checks, &new.saved_checks)
+}
+
+fn describe_commit(old: &Plan, new: &Plan) -> (String, String, usize) {
+    let mut parts: Vec<&'static str> = Vec::new();
+    let mut changes = 0usize;
+    if !field_eq(&old.profiles, &new.profiles) {
+        parts.push("профили");
+        changes += old.profiles.len().abs_diff(new.profiles.len()).max(1);
+    }
+    if !field_eq(&old.rules, &new.rules) {
+        parts.push("правила");
+        changes += old.rules.len().abs_diff(new.rules.len()).max(1);
+    }
+    if old.default_target != new.default_target {
+        parts.push("маршрут по умолчанию");
+        changes += 1;
+    }
+    if !field_eq(&old.devices, &new.devices) {
+        parts.push("устройства");
+        changes += old.devices.len().abs_diff(new.devices.len()).max(1);
+    }
+    if !field_eq(&old.named_sets, &new.named_sets) {
+        parts.push("наборы");
+        changes += old.named_sets.len().abs_diff(new.named_sets.len()).max(1);
+    }
+    if !field_eq(&old.games, &new.games) {
+        parts.push("игровые пресеты");
+        changes += old.games.len().abs_diff(new.games.len()).max(1);
+    }
+    if !field_eq(&old.saved_checks, &new.saved_checks) {
+        parts.push("сохранённые проверки");
+        changes += old
+            .saved_checks
+            .len()
+            .abs_diff(new.saved_checks.len())
+            .max(1);
+    }
+    if old.geo_sources != new.geo_sources {
+        parts.push("GeoIP");
+        changes += 1;
+    }
+    if !field_eq(&old.zapret_services, &new.zapret_services) {
+        parts.push("Zapret");
+        changes += 1;
+    }
+    let subscriptions_changed = !field_eq(&old.subscriptions, &new.subscriptions);
+    if subscriptions_changed {
+        parts.push("подписки");
+        changes += old
+            .subscriptions
+            .len()
+            .abs_diff(new.subscriptions.len())
+            .max(1);
+    }
+    let by = if subscriptions_changed && parts.iter().all(|p| matches!(*p, "подписки" | "профили"))
+    {
+        "RouteHub".into()
+    } else {
+        "Панель".into()
+    };
+    let note = if parts.is_empty() {
+        "Обновлён план маршрутизации".into()
+    } else {
+        format!("Изменено: {}", parts.join(", "))
+    };
+    (by, note, changes.max(1))
+}
+
 async fn revisions(State(app): State<Arc<App>>) -> Json<Vec<Value>> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut rows = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(app.data_dir.join("revisions")) {
+    let history = app.data_dir.join("revisions");
+    if let Ok(Some(index)) = transaction::read_index(&history) {
+        let mut rows = Vec::with_capacity(1 + index.entries.len());
+        rows.push(json!({
+            "revision": index.active.token,
+            "revisionNumber": index.active.seq,
+            "active": true,
+            "createdAt": index.active.at,
+            "by": index.active.by,
+            "note": index.active.note,
+            "changes": index.active.changes,
+            "result": index.active.result,
+        }));
+        for entry in index.entries {
+            if transaction::revision_path(&history, &entry.token).is_ok_and(|path| path.is_file()) {
+                rows.push(json!({
+                    "revision": entry.token,
+                    "revisionNumber": entry.seq,
+                    "active": false,
+                    "createdAt": entry.at,
+                    "by": entry.by,
+                    "note": entry.note,
+                    "changes": entry.changes,
+                    "result": entry.result,
+                }));
+            }
+        }
+        return Json(rows);
+    }
+    let snapshot = app.snapshot();
+    let mut rows = vec![json!({
+        "revision": snapshot.revision,
+        "revisionNumber": snapshot.revision_number,
+        "active": true,
+        "createdAt": Utc::now(),
+        "by": "RouteHub",
+        "note": "Активная конфигурация",
+        "changes": 0,
+        "result": "ok",
+    })];
+    let mut archived = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&history) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(id) = name.to_str().and_then(|v| v.strip_suffix(".json")) else {
@@ -1806,18 +2913,23 @@ async fn revisions(State(app): State<Arc<App>>) -> Json<Vec<Value>> {
             let Ok(at) = meta.modified() else {
                 continue;
             };
-            rows.push(
-                json!({"revision":id,"createdAt":chrono::DateTime::<Utc>::from(at),
-                "by":"RouteHub","note":"Сохранена перед заменой плана маршрутизации"}),
-            );
+            archived.push((at, id.to_owned()));
         }
     }
-    rows.sort_unstable_by(|a, b| {
-        b["createdAt"]
-            .as_str()
-            .cmp(&a["createdAt"].as_str())
-            .then_with(|| b["revision"].as_str().cmp(&a["revision"].as_str()))
-    });
+    archived.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let total = archived.len();
+    for (idx, (at, id)) in archived.into_iter().enumerate() {
+        rows.push(json!({
+            "revision": id,
+            "revisionNumber": (total - idx) as u64,
+            "active": false,
+            "createdAt": chrono::DateTime::<Utc>::from(at),
+            "by": "RouteHub",
+            "note": "Сохранена перед заменой плана маршрутизации",
+            "changes": 0,
+            "result": "ok",
+        }));
+    }
     Json(rows)
 }
 
@@ -1982,13 +3094,22 @@ fn merge_plan_update(current: &Plan, update: PlanUpdate) -> Result<(Plan, bool)>
         && update.geo_sources.is_none()
         && update.named_sets.is_none()
         && update.games.is_none();
+    let games_only = update.games.is_some()
+        && update.profiles.is_none()
+        && update.rules.is_none()
+        && update.default_target.is_none()
+        && update.devices.is_none()
+        && update.zapret_services.is_none()
+        && update.geo_sources.is_none()
+        && update.named_sets.is_none()
+        && update.saved_checks.is_none();
     if let (Some(profiles), Some(rules)) = (update.profiles, update.rules) {
         next.profiles = profiles
             .into_iter()
             .map(|profile| profile.merge(&current.profiles))
             .collect::<Result<Vec<_>>>()?;
         next.rules = rules;
-    } else if !checks_only {
+    } else if !checks_only && !games_only {
         anyhow::bail!("Укажите ревизию и данные для сохранения");
     }
     if let Some(value) = update.default_target {
@@ -2025,11 +3146,15 @@ async fn edit_plan(State(app): State<Arc<App>>, request: Request) -> Response {
     if current.revision != revision {
         return ServerError::conflict().into_response();
     }
-    let (next, _) = match merge_plan_update(&current.plan, update) {
+    let (next, checks_only) = match merge_plan_update(&current.plan, update) {
         Ok(plan) => plan,
         Err(err) => return error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
-    match app.commit(&revision, next).await {
+    let (_, note, _) = describe_commit(&current.plan, &next);
+    match app
+        .commit_edit(&revision, next, checks_only, "Панель".into(), note)
+        .await
+    {
         Ok(_) => public_response(app.snapshot().public.clone()),
         Err(err) => err.into_response(),
     }
@@ -2139,7 +3264,8 @@ async fn restore_revision(State(app): State<Arc<App>>, request: Request) -> Resp
         Ok(input) => input,
         Err(response) => return *response,
     };
-    let path = match transaction::revision_path(&app.data_dir.join("revisions"), &input.revision) {
+    let history = app.data_dir.join("revisions");
+    let path = match transaction::resolve_revision_path(&history, &input.revision) {
         Ok(path) if !input.base_revision.is_empty() => path,
         _ => return error(StatusCode::BAD_REQUEST, "Выберите сохранённую ревизию"),
     };
@@ -2157,6 +3283,23 @@ async fn restore_revision(State(app): State<Arc<App>>, request: Request) -> Resp
             );
         }
     };
+    let target_token = path
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default();
+    let note = transaction::read_index(&history)
+        .ok()
+        .flatten()
+        .and_then(|index| {
+            index
+                .entries
+                .into_iter()
+                .find(|entry| entry.token == target_token)
+        })
+        .map_or_else(
+            || "Восстановление ревизии".into(),
+            |entry| format!("Восстановление ревизии r{}", entry.seq),
+        );
     let mut next = current.plan.clone();
     next.profiles = saved.profiles;
     next.rules = saved.rules;
@@ -2168,7 +3311,10 @@ async fn restore_revision(State(app): State<Arc<App>>, request: Request) -> Resp
     next.named_sets = saved.named_sets;
     next.games = saved.games;
     next.subscriptions = saved.subscriptions;
-    match app.commit(&input.base_revision, next).await {
+    match app
+        .commit_edit(&input.base_revision, next, false, "Панель".into(), note)
+        .await
+    {
         Ok(_) => public_response(app.snapshot().public.clone()),
         Err(err) => err.into_response(),
     }
@@ -2382,11 +3528,7 @@ async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
     );
     let dns_state = serde_json::to_value(app.dns.snapshot().await).unwrap_or_default();
     let dns_lan = dns_state["lanAvailable"] == true;
-    let probe_parallelism = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|info| crate::storage::read_proc_kib(&info, "MemAvailable"))
-        .filter(|value| *value >= 72 * 1024)
-        .map_or(2, |_| 4);
+    let probe_parallelism = crate::storage::available_probe_concurrency();
     Json(json!({
         "access":if can_write {"write"} else {"read"},
         "profileProbeConcurrency":probe_parallelism,
@@ -2596,5 +3738,216 @@ async fn watch_geo(app: Arc<App>) {
             attempts.insert(id.clone(), now);
             let _ = app.refresh_geo(&id).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_plan_update_supports_games_only_and_checks_only() {
+        let plan = Plan::default();
+        let preset = crate::config::GamePreset {
+            id: "preset-1".into(),
+            name: "Game".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let games_update = PlanUpdate {
+            revision: "rev".into(),
+            profiles: None,
+            rules: None,
+            default_target: None,
+            devices: None,
+            zapret_services: None,
+            geo_sources: None,
+            named_sets: None,
+            games: Some(vec![preset]),
+            saved_checks: None,
+        };
+        let (merged, checks_only) = merge_plan_update(&plan, games_update).unwrap();
+        assert!(!checks_only);
+        assert_eq!(merged.games.len(), 1);
+        assert_eq!(merged.games[0].id, "preset-1");
+
+        let empty_update = PlanUpdate {
+            revision: "rev".into(),
+            profiles: None,
+            rules: None,
+            default_target: None,
+            devices: None,
+            zapret_services: None,
+            geo_sources: None,
+            named_sets: None,
+            games: None,
+            saved_checks: None,
+        };
+        assert!(merge_plan_update(&plan, empty_update).is_err());
+    }
+
+    #[test]
+    fn public_plan_exposes_additive_revision_number() {
+        let plan = Plan::default();
+        let bytes = public_plan(&plan, "0123456789abcdef0123456789abcdef", 7).unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["revision"], "0123456789abcdef0123456789abcdef");
+        assert_eq!(value["revisionNumber"], 7);
+    }
+
+    #[test]
+    fn handoff_validation_requires_private_file_and_matching_pid() {
+        let dir = tempfile::Builder::new()
+            .prefix("routehub-rust-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("handoff.json");
+        let pid = std::process::id();
+        let state = HandoffState {
+            version: 1,
+            pid,
+            start_stamp: process_start_stamp(pid).unwrap_or(1),
+            runtime_dir: dir.path().to_path_buf(),
+            xray_pid: Some(pid),
+            xray_config_path: None,
+            xray_assets: None,
+            routing_api_dir: None,
+            xray_version: "26.11.9".into(),
+            capture_active: false,
+            dns_lan_active: false,
+            zapret_active: false,
+            managed_core_path: None,
+            health_port: 12345,
+            health_user: "u".into(),
+            health_pass: "p".into(),
+            selected: Some(Selected {
+                vpn: false,
+                profile: "p2".into(),
+                ..Default::default()
+            }),
+            last_profile: "p2".into(),
+        };
+        transaction::stage(&path, &state)
+            .unwrap()
+            .persist(&path)
+            .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_validated_handoff(&path).is_none());
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = read_validated_handoff(&path).expect("valid handoff");
+        assert_eq!(loaded.pid, pid);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn restore_handoff_selection_preserves_live_vpn_and_zapret_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let helper_dir = dir.path().join("helpers");
+        let strategies_dir = data_dir.join("zapret-strategies");
+        std::fs::create_dir_all(&strategies_dir).unwrap();
+        let strategy_file = strategies_dir.join("youtube-variant-1.args");
+        std::fs::write(&strategy_file, "--filter-tcp=443\n--lua-desync=fake\n").unwrap();
+        std::fs::set_permissions(&strategy_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let zapret = Zapret::new(helper_dir, data_dir);
+
+        let mut plan = Plan::default();
+        plan.zapret = true;
+        plan.profiles = vec![
+            routehub_subscriptions::Profile {
+                id: "p1".into(),
+                protocol: "vless".into(),
+                ..Default::default()
+            },
+            routehub_subscriptions::Profile {
+                id: "p2".into(),
+                protocol: "vless".into(),
+                ..Default::default()
+            },
+        ];
+        let mut settings = Some(Settings {
+            boot: crate::runtime::Boot {
+                vpn: true,
+                profile: "p1".into(),
+                zapret_youtube: false,
+                zapret_discord: true,
+            },
+            last_profile: "p1".into(),
+            youtube_strategy: "variant-1".into(),
+            discord_strategy: "variant-2".into(),
+        });
+        let handoff = HandoffState {
+            version: 1,
+            pid: 100,
+            start_stamp: 1,
+            runtime_dir: dir.path().to_path_buf(),
+            xray_pid: None,
+            xray_config_path: None,
+            xray_assets: None,
+            routing_api_dir: None,
+            xray_version: String::new(),
+            capture_active: false,
+            dns_lan_active: false,
+            zapret_active: true,
+            managed_core_path: None,
+            health_port: 0,
+            health_user: String::new(),
+            health_pass: String::new(),
+            selected: Some(Selected {
+                vpn: false,
+                profile: "p2".into(),
+                youtube: true,
+                discord: true,
+                youtube_strategy: "variant-1".into(),
+                discord_strategy: "variant-2".into(),
+            }),
+            last_profile: "p2".into(),
+        };
+
+        let (restored, zapret_before) =
+            restore_handoff_selection(&plan, &mut settings, Some(&handoff), false, &zapret);
+        assert!(!restored.vpn);
+        assert_eq!(restored.profile, "p2");
+        assert!(restored.youtube);
+        assert!(!restored.discord);
+        assert_eq!(restored.youtube_strategy, "variant-1");
+        assert_eq!(settings.as_ref().unwrap().last_profile, "p2");
+        assert!(zapret_before.youtube);
+        assert!(zapret_before.discord);
+        assert!(zapret_before.zapret_differs(&restored));
+    }
+
+    #[test]
+    fn plan_only_saved_checks_detects_non_dataplane_edits() {
+        let mut a = Plan::default();
+        let mut b = Plan::default();
+        assert!(!plan_only_saved_checks(&a, &b));
+
+        b.saved_checks.push(
+            serde_json::from_value(json!({
+                "id": "chk-1",
+                "name": "Test check",
+                "source": { "type": "segment", "segmentId": "br0" },
+                "target": "example.com",
+                "family": "v4",
+                "proto": "tcp",
+                "port": 443,
+                "expect": "direct",
+                "required": false
+            }))
+            .unwrap(),
+        );
+        assert!(plan_only_saved_checks(&a, &b));
+
+        b.default_target = "@block".into();
+        assert!(!plan_only_saved_checks(&a, &b));
+        let (by, note, changes) = describe_commit(&a, &b);
+        assert_eq!(by, "Панель");
+        assert!(note.contains("маршрут по умолчанию"));
+        assert!(changes >= 2);
+        a.default_target = "@block".into();
+        assert!(plan_only_saved_checks(&a, &b));
     }
 }

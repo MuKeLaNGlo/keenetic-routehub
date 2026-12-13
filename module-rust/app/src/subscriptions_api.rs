@@ -35,7 +35,6 @@ const PREVIEW_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_REQUEST: usize = 4096;
 const MAX_IMPORT_PROBE: usize = 32 << 10;
 const PROBE_SLOTS: usize = 4;
-const MIN_EXTRA_PROBE_MEMORY_KIB: u64 = 72 * 1024;
 const CONFLICT: &str = "конфигурация изменилась. Обновите данные и получите новый предпросмотр";
 const NOT_FOUND: &str = "подписка не найдена";
 
@@ -78,16 +77,8 @@ impl SubscriptionsState {
 
     pub(crate) fn probe_slot(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
         let permit = self.probes.try_acquire().ok()?;
-        if self.probes.available_permits() < PROBE_SLOTS - 2
-            && !std::fs::read_to_string("/proc/meminfo")
-                .ok()
-                .is_some_and(|info| {
-                    info.lines()
-                        .find_map(|line| line.strip_prefix("MemAvailable:"))
-                        .and_then(|line| line.split_whitespace().next())
-                        .and_then(|value| value.parse::<u64>().ok())
-                        .is_some_and(|available| available >= MIN_EXTRA_PROBE_MEMORY_KIB)
-                })
+        if PROBE_SLOTS - self.probes.available_permits()
+            > crate::storage::available_probe_concurrency()
         {
             return None;
         }
@@ -390,6 +381,19 @@ async fn save(State(app): State<Arc<App>>, req: Request) -> Result<Json<Value>, 
     Ok(Json(view(&app.snapshot())))
 }
 
+fn plan_target_lists(plan: &Plan) -> (Vec<String>, Vec<String>) {
+    let global: Vec<_> = plan.rules.iter().map(|rule| rule.target.clone()).collect();
+    let devices: Vec<_> = plan
+        .devices
+        .iter()
+        .flat_map(|device| {
+            std::iter::once(device.default_target.clone())
+                .chain(device.rules.iter().map(|rule| rule.target.clone()))
+        })
+        .collect();
+    (global, devices)
+}
+
 async fn remove(State(app): State<Arc<App>>, req: Request) -> Result<Json<Value>, ServerError> {
     let input: ChangeRequest = read_input(&app, req).await?;
     let active = app.snapshot();
@@ -400,12 +404,28 @@ async fn remove(State(app): State<Arc<App>>, req: Request) -> Result<Json<Value>
     let index = subscription_index(&next, &input.id)
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, NOT_FOUND))?;
     next.subscriptions.remove(index);
+    let (global, devices) = plan_target_lists(&next);
+    let [selected, boot] = active.profile_references();
+    let refs = CatalogReferences {
+        default_target: &next.default_target,
+        global_targets: &global,
+        device_targets: &devices,
+        active_profile: selected.unwrap_or_default(),
+        boot_profile: boot.unwrap_or_default(),
+        last_profile: "",
+    };
+    next.profiles.retain(|profile| {
+        profile.subscription_id != input.id
+            || !profile.subscription_missing
+            || !refs.for_profile(&profile.id).is_empty()
+    });
     for profile in &mut next.profiles {
         if profile.subscription_id == input.id {
             profile.subscription_id.clear();
             profile.upstream_name.clear();
             profile.upstream_key.clear();
             profile.subscription_missing = false;
+            profile.catalog_profile = false;
         }
     }
     app.commit(&active.revision, next)
@@ -447,6 +467,16 @@ async fn load_preview(
     let download = fetch_subscription(source).await?;
     let mut delta = ProfileDelta::default();
     let mut validators = None;
+    let (global, devices) = plan_target_lists(&active.plan);
+    let [selected, boot] = active.profile_references();
+    let refs = CatalogReferences {
+        default_target: &active.plan.default_target,
+        global_targets: &global,
+        device_targets: &devices,
+        active_profile: selected.unwrap_or_default(),
+        boot_profile: boot.unwrap_or_default(),
+        last_profile: "",
+    };
     if !download.unchanged {
         let parsed = parse_subscription(&download.body);
         drop(download.body);
@@ -458,26 +488,6 @@ async fn load_preview(
             }
         };
         preview.incompatible = parsed.incompatible;
-        let global: Vec<_> = active
-            .plan
-            .rules
-            .iter()
-            .map(|rule| rule.target.clone())
-            .collect();
-        let devices: Vec<_> = active
-            .plan
-            .devices
-            .iter()
-            .flat_map(|device| {
-                std::iter::once(device.default_target.clone())
-                    .chain(device.rules.iter().map(|rule| rule.target.clone()))
-            })
-            .collect();
-        let refs = CatalogReferences {
-            default_target: &active.plan.default_target,
-            global_targets: &global,
-            device_targets: &devices,
-        };
         delta = subscription_profile_changes(
             &active.plan.profiles,
             source,
@@ -485,18 +495,27 @@ async fn load_preview(
             &refs,
             preview,
         )?;
-        let [selected, boot] = active.profile_references();
-        for row in &mut preview.missing {
-            if selected == Some(row.profile_id.as_str()) {
-                row.used_by.push("Основной профиль".into());
-            }
-            if boot == Some(row.profile_id.as_str()) {
-                row.used_by.push("Автозапуск".into());
-            }
-        }
         validators = Some((download.etag, download.modified));
+    } else {
+        routehub_subscriptions::prune_missing_in_delta(
+            &active.plan.profiles,
+            &source.id,
+            &refs,
+            &mut delta,
+            preview,
+        );
     }
-    let token = new_token().map_err(|error| error.message)?;
+    let truly_unchanged = delta.unchanged()
+        && preview.added.is_empty()
+        && preview.changed.is_empty()
+        && preview.missing.is_empty()
+        && preview.incompatible.is_empty()
+        && preview.ambiguous.is_empty();
+    let token = if truly_unchanged {
+        String::new()
+    } else {
+        new_token().map_err(|error| error.message)?
+    };
     preview.token.clone_from(&token);
     preview.ok = true;
     Ok(PreviewEntry {
@@ -525,7 +544,11 @@ async fn preview(
     })?;
     let (description, entry) = build_preview(&active, &active.plan.subscriptions[idx]).await;
     if let Some(entry) = entry {
-        app.subscriptions.cache(&input.id, entry);
+        if entry.token.is_empty() {
+            let _ = apply_preview(&app, &input.id, entry).await;
+        } else {
+            app.subscriptions.cache(&input.id, entry);
+        }
     } else {
         fail_attempt(
             &app,
@@ -573,8 +596,20 @@ async fn apply_preview(
     }
     let index = subscription_index(&active.plan, id).ok_or_else(conflict)?;
     let mut next = active.plan.clone();
-    let unchanged = entry.delta.unchanged();
+    let delta_unchanged = entry.delta.unchanged();
     entry.delta.apply(&mut next.profiles);
+    let (global, devices) = plan_target_lists(&next);
+    let [selected, boot] = active.profile_references();
+    let refs = CatalogReferences {
+        default_target: &next.default_target,
+        global_targets: &global,
+        device_targets: &devices,
+        active_profile: selected.unwrap_or_default(),
+        boot_profile: boot.unwrap_or_default(),
+        last_profile: "",
+    };
+    let pruned = routehub_subscriptions::prune_unreferenced_missing(&mut next.profiles, id, &refs);
+    let unchanged = delta_unchanged && pruned == 0;
     let (snapshot, profiles) = subscription_snapshot(&next.profiles, id);
     if profiles == 0 {
         return Err(fail(
@@ -648,6 +683,12 @@ async fn probe_stored(State(app): State<Arc<App>>, req: Request) -> Result<Respo
         .find(|profile| profile.id == input.profile)
         .cloned()
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Профиль VPN не найден"))?;
+    if profile.subscription_missing {
+        return Err(fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Профиль отсутствует в последнем обновлении подписки и не может быть проверен",
+        ));
+    }
     Ok(probe_response(&app, profile).await)
 }
 
