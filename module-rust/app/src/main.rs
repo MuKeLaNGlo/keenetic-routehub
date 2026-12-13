@@ -17,6 +17,7 @@ mod subscriptions_api;
 mod telemetry;
 mod topology;
 mod transaction;
+mod updater;
 mod vpn_health;
 mod xray;
 mod zapret;

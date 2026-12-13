@@ -23,6 +23,11 @@ import type {
   ServiceCheckItem,
   SubscriptionPreview,
   SubscriptionStatus,
+  SystemUpdateActionResponse,
+  SystemUpdateAvailable,
+  SystemUpdateChannel,
+  SystemUpdateState,
+  SystemUpdateStatus,
   Task,
   TaskKind,
   TaskStep,
@@ -49,6 +54,7 @@ import {
   seedRuntime,
   seedStrategies,
   seedSubscriptionStatus,
+  seedSystemUpdate,
   seedTopology,
   seedUpdates,
 } from './seed'
@@ -65,6 +71,8 @@ interface ServerState {
   tasks: Task[]
   subs: SubscriptionStatus[]
   updates: UpdateInfo[]
+  systemUpdate: SystemUpdateStatus
+  systemUpdateStartedAt: string
   flags: ScenarioFlags
   /** Config to restore if a trial expires. */
   trialPrev: Config | null
@@ -93,6 +101,8 @@ function fresh(): ServerState {
     tasks: [],
     subs: seedSubscriptionStatus(),
     updates: seedUpdates(),
+    systemUpdate: seedSystemUpdate(),
+    systemUpdateStartedAt: new Date(Date.now() - 3 * 86_400_000).toISOString(),
     flags: { ...DEFAULT_FLAGS },
     trialPrev: null,
     subscriptionApplied: false,
@@ -104,6 +114,34 @@ const clone = <T,>(v: T): T => structuredClone(v)
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 let seq = 0
 const uid = (p: string) => `${p}-${Date.now().toString(36)}-${(seq++).toString(36)}`
+
+const SYSTEM_UPDATE_ACTIVE_STATES: SystemUpdateState[] = [
+  'checking',
+  'downloading',
+  'verifying',
+  'applying',
+  'restarting',
+  'verifying-restart',
+]
+
+function mockSystemCandidate(currentVersion: string, channel: SystemUpdateChannel): SystemUpdateAvailable | null {
+  if (channel === 'stable') return null
+  if (currentVersion === '0.1.0-alpha.3') return null
+  return {
+    version: '0.1.0-alpha.3',
+    tag: 'v0.1.0-alpha.3',
+    channel: 'prerelease',
+    publishedAt: ago(120),
+    notes: '• Исправлена проверка TLS при переключении профиля.\n• Уменьшено потребление памяти коллектором.\n• Улучшена диагностика Zapret 2.',
+    filename: 'routehub-0.1.0-alpha.3-aarch64-3.10.ipk',
+    url: 'https://github.com/MuKeLaNGlo/keenetic-routehub/releases/download/v0.1.0-alpha.3/routehub-0.1.0-alpha.3-aarch64-3.10.ipk',
+    sha256: '4f9c2e8a71b03d5f1c9a0e6b4d2f8a1c3e5b7d9f0a2c4e6b8d0f1a3c5e7b9d01',
+    size: 12_845_056,
+    binarySha256: '8b1d4f6a9c2e0b3d5f7a9c1e3b5d7f9a0c2e4b6d8f0a1c3e5b7d9f1a3c5e7b9d',
+    binarySize: 24_117_248,
+    staged: false,
+  }
+}
 
 export class MockRouteHub implements RouteHubApi {
   private s: ServerState
@@ -299,6 +337,13 @@ export class MockRouteHub implements RouteHubApi {
   async getUpdates() {
     await this.latency()
     return clone(this.s.updates)
+  }
+  async getDaemonStatus() {
+    return { version: this.s.systemUpdate.currentVersion, startedAt: this.s.systemUpdateStartedAt }
+  }
+  async getSystemUpdate() {
+    await this.latency(80, 200)
+    return clone(this.s.systemUpdate)
   }
 
   /* ───────────── apply ───────────── */
@@ -1112,6 +1157,253 @@ export class MockRouteHub implements RouteHubApi {
       this.emit('runtime')
     })
     return clone(task)
+  }
+
+  async checkSystemUpdate(channel?: SystemUpdateChannel): Promise<SystemUpdateStatus> {
+    await this.latency(220, 480)
+    this.requireWrite()
+    const su = this.s.systemUpdate
+    if (SYSTEM_UPDATE_ACTIVE_STATES.includes(su.state)) {
+      throw new Error('Операция обновления RouteHub уже выполняется.')
+    }
+    const effectiveChannel = channel ?? su.channel
+    su.channel = effectiveChannel
+    const startedAt = new Date().toISOString()
+    su.checkedAt = startedAt
+    su.error = null
+    const candidate = mockSystemCandidate(su.currentVersion, effectiveChannel)
+    su.available = candidate
+    su.state = candidate ? 'available' : 'up-to-date'
+    su.lastOperation = {
+      id: uid('upd'),
+      action: 'check',
+      fromVersion: su.currentVersion,
+      toVersion: candidate?.version ?? su.currentVersion,
+      startedAt,
+      finishedAt: startedAt,
+      status: 'succeeded',
+      stage: 'checked',
+      message: candidate ? `Найдено обновление ${candidate.version}` : 'Установлена актуальная версия',
+      error: null,
+    }
+    this.emit('runtime')
+    return clone(su)
+  }
+
+  async applySystemUpdate(targetVersion?: string, channel?: SystemUpdateChannel): Promise<SystemUpdateActionResponse> {
+    await this.latency(120, 260)
+    this.requireWrite()
+    const su = this.s.systemUpdate
+    if (!su.canApply) {
+      throw new Error(su.unsupportedReason ?? 'Самообновление недоступно для этого типа установки.')
+    }
+    if (SYSTEM_UPDATE_ACTIVE_STATES.includes(su.state)) {
+      throw new Error('Операция обновления RouteHub уже выполняется.')
+    }
+    if (!su.available) {
+      throw new Error('Сначала проверьте доступные обновления.')
+    }
+    if (targetVersion && targetVersion !== su.available.version) {
+      throw new Error(`Запрошена версия ${targetVersion}, но доступна ${su.available.version}.`)
+    }
+    if (channel) su.channel = channel
+
+    const operationId = uid('upd')
+    const fromVersion = su.currentVersion
+    const toVersion = su.available.version
+    const startedAt = new Date().toISOString()
+    su.state = 'downloading'
+    su.error = null
+    su.lastOperation = {
+      id: operationId,
+      action: 'apply',
+      fromVersion,
+      toVersion,
+      startedAt,
+      finishedAt: null,
+      status: 'running',
+      stage: 'downloading',
+      message: `Загрузка RouteHub ${toVersion}`,
+      error: null,
+    }
+    this.emit('runtime')
+    this.emit('tasks', false)
+
+    this.scheduleSystemUpdateTransition(operationId, [
+      { delayMs: 450, state: 'verifying', stage: 'verifying', message: 'Проверка SHA-256 и ELF64 ARM64' },
+      { delayMs: 900, state: 'applying', stage: 'applying', message: 'Атомарная замена файлов' },
+      { delayMs: 1350, state: 'restarting', stage: 'restarting', message: 'SIGUSR2 перезапуск процесса' },
+      { delayMs: 1800, state: 'verifying-restart', stage: 'verifying-restart', message: 'Проверка /api/status после перезапуска' },
+    ], () => {
+      const finishedAt = new Date().toISOString()
+      const current = this.s.systemUpdate
+      if (this.s.flags.updateOutcome === 'verify-fail') {
+        const reason = 'Новый процесс не подтвердил запуск за 25 с — выполнен автооткат'
+        current.state = 'rolled-back'
+        current.error = reason
+        current.lastOperation = {
+          id: operationId,
+          action: 'apply',
+          fromVersion,
+          toVersion,
+          startedAt,
+          finishedAt,
+          status: 'rolled-back',
+          stage: 'rolled-back',
+          message: `Возвращена версия ${fromVersion}`,
+          error: reason,
+        }
+        current.history = [
+          { at: finishedAt, action: 'apply' as const, from: fromVersion, to: toVersion, result: 'rolled-back' as const, detail: reason },
+          ...current.history,
+        ].slice(0, 12)
+        this.event({
+          type: 'update',
+          severity: 'error',
+          object: { kind: 'component', name: 'RouteHub' },
+          title: `Обновление RouteHub ${toVersion} отменено — возвращена ${fromVersion}`,
+          detail: reason,
+        })
+      } else {
+        current.currentVersion = toVersion
+        this.s.systemUpdateStartedAt = finishedAt
+        current.available = null
+        current.state = 'succeeded'
+        current.error = null
+        current.rollback = { available: true, version: fromVersion, backedUpAt: finishedAt }
+        current.lastOperation = {
+          id: operationId,
+          action: 'apply',
+          fromVersion,
+          toVersion,
+          startedAt,
+          finishedAt,
+          status: 'succeeded',
+          stage: 'verified',
+          message: `Обновление до ${toVersion} подтверждено`,
+          error: null,
+        }
+        current.history = [
+          { at: finishedAt, action: 'apply' as const, from: fromVersion, to: toVersion, result: 'ok' as const, detail: 'SIGUSR2 handoff verified' },
+          ...current.history,
+        ].slice(0, 12)
+        this.event({
+          type: 'engine',
+          severity: 'ok',
+          object: { kind: 'component', name: 'RouteHub' },
+          title: `RouteHub обновлён до ${toVersion}`,
+          detail: 'Бесшовный перезапуск SIGUSR2 подтверждён.',
+        })
+      }
+      this.emit('runtime')
+      this.emit('tasks', false)
+    })
+
+    return { ok: true, operationId, fromVersion, toVersion, status: clone(su) }
+  }
+
+  async rollbackSystemUpdate(): Promise<SystemUpdateActionResponse> {
+    await this.latency(120, 260)
+    this.requireWrite()
+    const su = this.s.systemUpdate
+    if (!su.canApply) {
+      throw new Error(su.unsupportedReason ?? 'Откат недоступен для этого типа установки.')
+    }
+    if (SYSTEM_UPDATE_ACTIVE_STATES.includes(su.state)) {
+      throw new Error('Операция обновления RouteHub уже выполняется.')
+    }
+    if (!su.rollback.available || !su.rollback.version) {
+      throw new Error('Резервная копия для отката недоступна.')
+    }
+
+    const operationId = uid('upd')
+    const fromVersion = su.currentVersion
+    const toVersion = su.rollback.version
+    const startedAt = new Date().toISOString()
+    su.state = 'applying'
+    su.error = null
+    su.lastOperation = {
+      id: operationId,
+      action: 'rollback',
+      fromVersion,
+      toVersion,
+      startedAt,
+      finishedAt: null,
+      status: 'running',
+      stage: 'applying',
+      message: `Откат RouteHub на ${toVersion}`,
+      error: null,
+    }
+    this.emit('runtime')
+    this.emit('tasks', false)
+
+    this.scheduleSystemUpdateTransition(operationId, [
+      { delayMs: 500, state: 'restarting', stage: 'restarting', message: 'SIGUSR2 перезапуск на прежнюю версию' },
+      { delayMs: 1000, state: 'verifying-restart', stage: 'verifying-restart', message: 'Проверка /api/status после отката' },
+    ], () => {
+      const finishedAt = new Date().toISOString()
+      const current = this.s.systemUpdate
+      current.currentVersion = toVersion
+      this.s.systemUpdateStartedAt = finishedAt
+      current.available = null
+      current.state = 'succeeded'
+      current.error = null
+      current.rollback = { available: false, version: null, backedUpAt: null }
+      current.lastOperation = {
+        id: operationId,
+        action: 'rollback',
+        fromVersion,
+        toVersion,
+        startedAt,
+        finishedAt,
+        status: 'succeeded',
+        stage: 'verified',
+        message: `Откат на ${toVersion} подтверждён`,
+        error: null,
+      }
+      current.history = [
+        { at: finishedAt, action: 'rollback' as const, from: fromVersion, to: toVersion, result: 'ok' as const, detail: 'Ручной откат подтверждён' },
+        ...current.history,
+      ].slice(0, 12)
+      this.event({
+        type: 'rollback',
+        severity: 'warn',
+        object: { kind: 'component', name: 'RouteHub' },
+        title: `Выполнен откат RouteHub на ${toVersion}`,
+        detail: 'Бесшовный перезапуск подтверждён.',
+      })
+      this.emit('runtime')
+      this.emit('tasks', false)
+    })
+
+    return { ok: true, operationId, fromVersion, toVersion, status: clone(su) }
+  }
+
+  private scheduleSystemUpdateTransition(
+    operationId: string,
+    steps: { delayMs: number; state: SystemUpdateState; stage: string; message: string }[],
+    complete: () => void,
+  ) {
+    steps.forEach((step, idx) => {
+      const key = `sysupd-${operationId}-${idx}`
+      const timer = window.setTimeout(() => {
+        this.timers.delete(key)
+        const current = this.s.systemUpdate
+        if (current.lastOperation?.id !== operationId) return
+        current.state = step.state
+        current.lastOperation = { ...current.lastOperation, stage: step.stage, message: step.message }
+        this.emit('runtime')
+      }, step.delayMs)
+      this.timers.set(key, timer)
+    })
+    const finalDelay = (steps.at(-1)?.delayMs ?? 0) + 550
+    const finalKey = `sysupd-${operationId}-done`
+    const finalTimer = window.setTimeout(() => {
+      this.timers.delete(finalKey)
+      if (this.s.systemUpdate.lastOperation?.id !== operationId) return
+      complete()
+    }, finalDelay)
+    this.timers.set(finalKey, finalTimer)
   }
 
   async cancelTask(taskId: string) {

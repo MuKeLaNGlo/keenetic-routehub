@@ -16,6 +16,7 @@ import type {
   Revision,
   Runtime,
   SubscriptionStatus,
+  SystemUpdateStatus,
   Task,
   Topology,
   TrafficPeriod,
@@ -123,6 +124,15 @@ export const useSubscriptionStatus = () => useResource<SubscriptionStatus[]>('su
 export const useStrategies = () => useResource<ZapretStrategy[]>('strategies', () => api.getZapretStrategies(), [])
 export const useFlows = () => useResource<ClassifiedFlow[]>('flows', () => api.getClassifiedFlows(), [])
 export const useUpdates = () => useResource<UpdateInfo[]>('updates', () => api.getUpdates(), ['runtime', 'tasks'])
+const fetchSystemUpdate = () => api.getSystemUpdate()
+export const useSystemUpdate = () => useResource<SystemUpdateStatus>('system-update', fetchSystemUpdate, ['runtime', 'tasks'])
+
+/** Publish the latest system-update snapshot returned by a check/apply/rollback call. */
+export function publishSystemUpdate(status: SystemUpdateStatus) {
+  const e = entry('system-update', fetchSystemUpdate, ['runtime', 'tasks'])
+  e.publication += 1
+  set(e, { data: status, error: null, loading: false, updatedAt: Date.now() })
+}
 export const useTraffic = (p: TrafficPeriod) => useResource<TrafficSeries>(`traffic:${p}`, () => api.getTraffic(p), ['runtime'])
 
 /** Write permission of this session. */

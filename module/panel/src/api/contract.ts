@@ -898,6 +898,92 @@ export interface UpdateInfo {
   history: { at: IsoTime; from: string; to: string; result: 'ok' | 'rolled-back' | 'failed' }[]
 }
 
+export type SystemUpdateChannel = 'stable' | 'prerelease'
+
+export type SystemUpdateInstallMode = 'entware' | 'offline-storage' | 'unsupported'
+
+export type SystemUpdateState =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up-to-date'
+  | 'downloading'
+  | 'verifying'
+  | 'applying'
+  | 'restarting'
+  | 'verifying-restart'
+  | 'succeeded'
+  | 'rolled-back'
+  | 'failed'
+
+export interface SystemUpdateAvailable {
+  version: string
+  tag: string
+  channel: SystemUpdateChannel
+  publishedAt: IsoTime
+  notes?: string | null
+  filename: string
+  url: string
+  sha256: string
+  size: number
+  binarySha256?: string | null
+  binarySize?: number | null
+  staged: boolean
+}
+
+export interface SystemUpdateRollback {
+  available: boolean
+  version: string | null
+  backedUpAt: IsoTime | null
+}
+
+export interface SystemUpdateOperation {
+  id: string
+  action: 'check' | 'apply' | 'rollback'
+  fromVersion: string
+  toVersion: string
+  startedAt: IsoTime
+  finishedAt?: IsoTime | null
+  status: 'running' | 'succeeded' | 'rolled-back' | 'failed'
+  stage: string
+  message: string
+  error: string | null
+}
+
+export interface SystemUpdateHistoryEntry {
+  at: IsoTime
+  action: 'check' | 'apply' | 'rollback'
+  from: string
+  to: string
+  result: 'ok' | 'rolled-back' | 'failed'
+  detail?: string | null
+}
+
+export interface SystemUpdateStatus {
+  currentVersion: string
+  arch: string
+  channel: SystemUpdateChannel
+  installMode: SystemUpdateInstallMode
+  installRoot: string | null
+  canApply: boolean
+  unsupportedReason: string | null
+  state: SystemUpdateState
+  checkedAt: IsoTime | null
+  available: SystemUpdateAvailable | null
+  rollback: SystemUpdateRollback
+  lastOperation: SystemUpdateOperation | null
+  error: string | null
+  history: SystemUpdateHistoryEntry[]
+}
+
+export interface SystemUpdateActionResponse {
+  ok: boolean
+  operationId: string
+  fromVersion: string
+  toVersion: string
+  status: SystemUpdateStatus
+}
+
 export interface SupportReport {
   sections: { title: string; lines: { key: string; value: string; redacted?: boolean }[] }[]
   redactedCount: number
@@ -955,6 +1041,8 @@ export interface RouteHubApi {
   getZapretStrategies(): Promise<ZapretStrategy[]>
   getClassifiedFlows(): Promise<ClassifiedFlow[]>
   getUpdates(): Promise<UpdateInfo[]>
+  getSystemUpdate(): Promise<SystemUpdateStatus>
+  getDaemonStatus?(): Promise<{ version: string; startedAt?: string }>
 
   /** Validate and save a settings change against the active revision in one request. */
   saveSettings(config: Config, baseRevision: number): Promise<Config>
@@ -996,6 +1084,9 @@ export interface RouteHubApi {
   saveDns?(policyId: Id): Promise<Config>
   checkUpdate(component: UpdateComponent): Promise<Task>
   runUpdate(component: UpdateComponent): Promise<Task>
+  checkSystemUpdate(channel?: SystemUpdateChannel): Promise<SystemUpdateStatus>
+  applySystemUpdate(targetVersion?: string, channel?: SystemUpdateChannel): Promise<SystemUpdateActionResponse>
+  rollbackSystemUpdate(): Promise<SystemUpdateActionResponse>
   cancelTask(taskId: Id): Promise<void>
 
   /** Push channel (SSE / WebSocket in production). Returns unsubscribe. */

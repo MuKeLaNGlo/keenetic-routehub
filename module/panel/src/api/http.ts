@@ -4,6 +4,7 @@ import type {
   ApplyPlan, ApplyResult, Capabilities, ChangeTopic, CheckComparison, Config, ConnectionObservation, DnsCheckResult, EngineInfo,
   GeoSource, JournalEvent, ProfileImportCandidate, ProfileImportOptions, ProbeResult, ProfileProbeUpdate, Revision, RouteHubApi,
   RouterResources, RuleImportOptions, RuleImportPreview, Runtime, ServiceCheckItem, ServiceLogStorage, SubscriptionInput, SubscriptionPreview, SubscriptionStatus, SupportReport,
+  SystemUpdateActionResponse, SystemUpdateChannel, SystemUpdateStatus,
   Task, TaskKind, Topology, TraceQuery, TraceResult, TrafficPeriod, TrafficSeries, UpdateComponent, UpdateInfo,
   ZapretAutoSelectResult, ZapretCheckResult, ZapretServiceId, ZapretStrategy,
 } from './contract'
@@ -13,7 +14,7 @@ import {
   type LegacyDNS, type LegacyInventory, type LegacyPlan, type LegacyPlanUpdate, type LegacyProfile, type LegacyRule, type LegacyRuntime,
 } from './legacy'
 
-class RequestError extends Error {
+export class RequestError extends Error {
   readonly status: number
   readonly retryAfterMs: number | undefined
 
@@ -554,6 +555,35 @@ export class HttpRouteHub implements RouteHubApi {
   getClassifiedFlows = emptyList
   async getUpdates(): Promise<UpdateInfo[]> {
     return (await optional<UpdateInfo[]>('/api/panel/cores/updates')) ?? []
+  }
+
+  getDaemonStatus(): Promise<{ version: string; startedAt?: string }> {
+    return json<{ version: string; startedAt?: string }>('/api/status')
+  }
+
+  getSystemUpdate(): Promise<SystemUpdateStatus> {
+    return json<SystemUpdateStatus>('/api/system/update')
+  }
+
+  async checkSystemUpdate(channel?: SystemUpdateChannel): Promise<SystemUpdateStatus> {
+    const status = await json<SystemUpdateStatus>('/api/system/update/check', 'POST', channel ? { channel } : {})
+    this.publish('runtime', 'tasks', 'events')
+    return status
+  }
+
+  async applySystemUpdate(targetVersion?: string, channel?: SystemUpdateChannel): Promise<SystemUpdateActionResponse> {
+    const body: { targetVersion?: string; channel?: SystemUpdateChannel } = {}
+    if (targetVersion !== undefined) body.targetVersion = targetVersion
+    if (channel !== undefined) body.channel = channel
+    const response = await json<SystemUpdateActionResponse>('/api/system/update/apply', 'POST', body)
+    this.publish('runtime', 'tasks', 'events')
+    return response
+  }
+
+  async rollbackSystemUpdate(): Promise<SystemUpdateActionResponse> {
+    const response = await json<SystemUpdateActionResponse>('/api/system/update/rollback', 'POST', {})
+    this.publish('runtime', 'tasks', 'events')
+    return response
   }
 
   checkUpdate(component: UpdateComponent): Promise<Task> {

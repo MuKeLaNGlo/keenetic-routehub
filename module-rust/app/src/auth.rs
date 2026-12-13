@@ -26,6 +26,13 @@ const LIFE: Duration = Duration::from_secs(12 * 3600);
 const ROUNDS: u32 = 600_000;
 const KEY_HEADER: &str = "x-routehub-key";
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffSession {
+    pub digest: String,
+    pub remaining_secs: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CredentialFile {
@@ -196,6 +203,65 @@ impl Auth {
 
     pub fn can_edit(&self) -> bool {
         self.key.is_some()
+    }
+
+    pub fn export_sessions(&self) -> Vec<HandoffSession> {
+        let Ok(mut state) = self.state.lock() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        state.sessions.retain(|_, expiry| *expiry > now);
+        state
+            .sessions
+            .iter()
+            .filter_map(|(digest, expiry)| {
+                let remaining = expiry.saturating_duration_since(now);
+                if remaining.is_zero() {
+                    return None;
+                }
+                let secs = remaining.as_secs().clamp(1, LIFE.as_secs());
+                Some(HandoffSession {
+                    digest: hex::encode(digest),
+                    remaining_secs: secs,
+                })
+            })
+            .collect()
+    }
+
+    pub fn restore_sessions(&self, entries: &[HandoffSession]) {
+        if !self.available || entries.is_empty() {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        state.sessions.retain(|_, expiry| *expiry > now);
+        for entry in entries {
+            if state.sessions.len() >= 64 {
+                break;
+            }
+            if entry.remaining_secs == 0 {
+                continue;
+            }
+            let Ok(bytes) = hex::decode(&entry.digest) else {
+                continue;
+            };
+            let Ok(session_digest) = <[u8; 32]>::try_from(bytes.as_slice()) else {
+                continue;
+            };
+            let ttl = Duration::from_secs(entry.remaining_secs.min(LIFE.as_secs()));
+            let new_expiry = now + ttl;
+            state
+                .sessions
+                .entry(session_digest)
+                .and_modify(|existing| {
+                    if new_expiry > *existing {
+                        *existing = new_expiry;
+                    }
+                })
+                .or_insert(new_expiry);
+        }
     }
 
     pub fn valid(&self, headers: &HeaderMap) -> bool {
@@ -666,5 +732,53 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn export_and_restore_sessions_preserves_valid_and_skips_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred_path = dir.path().join("panel-password.json");
+        let salt = [3u8; 16];
+        let cred = Credential {
+            salt,
+            digest: hash_password("correct-password-123", &salt),
+        };
+        save_credential(&cred_path, &cred).unwrap();
+
+        let auth1 = Auth::new(cred_path.clone(), None);
+        let valid_cookie = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let expired_cookie = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        {
+            let mut state = auth1.state.lock().unwrap();
+            state.sessions.insert(
+                digest(valid_cookie),
+                Instant::now() + Duration::from_secs(1200),
+            );
+            state.sessions.insert(
+                digest(expired_cookie),
+                Instant::now() - Duration::from_secs(10),
+            );
+        }
+
+        let exported = auth1.export_sessions();
+        assert_eq!(exported.len(), 1);
+        assert!(exported[0].remaining_secs > 0 && exported[0].remaining_secs <= 1200);
+
+        let auth2 = Auth::new(cred_path, None);
+        auth2.restore_sessions(&exported);
+
+        let mut valid_headers = HeaderMap::new();
+        valid_headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{COOKIE}={valid_cookie}")).unwrap(),
+        );
+        assert!(auth2.valid(&valid_headers));
+
+        let mut expired_headers = HeaderMap::new();
+        expired_headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{COOKIE}={expired_cookie}")).unwrap(),
+        );
+        assert!(!auth2.valid(&expired_headers));
     }
 }

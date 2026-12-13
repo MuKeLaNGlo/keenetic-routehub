@@ -14,6 +14,7 @@ import type {
   Rule,
   Runtime,
   SubscriptionStatus,
+  SystemUpdateStatus,
   Topology,
   UpdateInfo,
   ZapretStrategy,
@@ -487,6 +488,62 @@ export function seedUpdates(): UpdateInfo[] {
       checks: [], history: [{ at: ago(60 * 5), from: '2026-11-14', to: '2026-11-19', result: 'failed' }],
     },
   ]
+}
+
+export function seedSystemUpdate(): SystemUpdateStatus {
+  return {
+    currentVersion: '0.1.0-alpha.2',
+    arch: 'aarch64-3.10',
+    channel: 'prerelease',
+    installMode: 'entware',
+    installRoot: '/opt',
+    canApply: true,
+    unsupportedReason: null,
+    state: 'available',
+    checkedAt: ago(18),
+    available: {
+      version: '0.1.0-alpha.3',
+      tag: 'v0.1.0-alpha.3',
+      channel: 'prerelease',
+      publishedAt: ago(120),
+      notes: '• Исправлена проверка TLS при переключении профиля.\n• Уменьшено потребление памяти коллектором.\n• Улучшена диагностика Zapret 2.',
+      filename: 'routehub-0.1.0-alpha.3-aarch64-3.10.ipk',
+      url: 'https://github.com/MuKeLaNGlo/keenetic-routehub/releases/download/v0.1.0-alpha.3/routehub-0.1.0-alpha.3-aarch64-3.10.ipk',
+      sha256: '4f9c2e8a71b03d5f1c9a0e6b4d2f8a1c3e5b7d9f0a2c4e6b8d0f1a3c5e7b9d01',
+      size: 12_845_056,
+      binarySha256: '8b1d4f6a9c2e0b3d5f7a9c1e3b5d7f9a0c2e4b6d8f0a1c3e5b7d9f1a3c5e7b9d',
+      binarySize: 24_117_248,
+      staged: false,
+    },
+    rollback: {
+      available: true,
+      version: '0.1.0-alpha.1',
+      backedUpAt: ago(60 * 24 * 3),
+    },
+    lastOperation: {
+      id: 'upd-0123456789abcdef',
+      action: 'apply',
+      fromVersion: '0.1.0-alpha.1',
+      toVersion: '0.1.0-alpha.2',
+      startedAt: ago(60 * 24 * 3),
+      finishedAt: ago(60 * 24 * 3),
+      status: 'succeeded',
+      stage: 'verified',
+      message: 'Обновление до 0.1.0-alpha.2 подтверждено',
+      error: null,
+    },
+    error: null,
+    history: [
+      {
+        at: ago(60 * 24 * 3),
+        action: 'apply',
+        from: '0.1.0-alpha.1',
+        to: '0.1.0-alpha.2',
+        result: 'ok',
+        detail: 'SIGUSR2 handoff verified',
+      },
+    ],
+  }
 }
 
 export function seedRevisions(): Revision[] {

@@ -65,14 +65,16 @@ impl Published {
 }
 
 pub(crate) struct App {
-    authority: String,
+    pub(crate) authority: String,
     allowed: IpNet,
     pub(crate) auth: Arc<Auth>,
     state: RwLock<Arc<Published>>,
-    status: Value,
+    pub(crate) status: Value,
     log: Option<Arc<Log>>,
     pub(crate) data_dir: PathBuf,
-    engine_path: PathBuf,
+    pub(crate) config_path: PathBuf,
+    pub(crate) helper_dir: PathBuf,
+    pub(crate) engine_path: PathBuf,
     updates: mpsc::Sender<WorkerMessage>,
     pub(crate) topology: crate::topology::TopologyCache,
     pub(crate) capture_active: bool,
@@ -82,6 +84,7 @@ pub(crate) struct App {
     pub(crate) subscriptions: crate::subscriptions_api::SubscriptionsState,
     pub(crate) core_runtime_dir: PathBuf,
     pub(crate) cores: crate::core_api::CoreState,
+    pub(crate) updater: crate::updater::UpdaterState,
     pub(crate) diagnostics: crate::diagnostics_api::Diagnostics,
     dns: crate::dns::DnsControl,
     managed_awg_ports: RwLock<std::collections::HashMap<String, u16>>,
@@ -360,6 +363,8 @@ struct HandoffState {
     selected: Option<Selected>,
     #[serde(default)]
     last_profile: String,
+    #[serde(default)]
+    sessions: Vec<crate::auth::HandoffSession>,
 }
 
 enum ShutdownAction {
@@ -873,6 +878,9 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         config.with_file_name("panel-password.json"),
         initial_key,
     ));
+    if let Some(state) = &handoff {
+        auth.restore_sessions(&state.sessions);
+    }
     let allowed = if address.ip().is_loopback() {
         "127.0.0.0/8".parse()?
     } else {
@@ -937,6 +945,8 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         status,
         log: log.clone(),
         data_dir,
+        config_path: config.clone(),
+        helper_dir,
         topology,
         capture_active: allow_lan,
         telemetry: telemetry.clone(),
@@ -947,6 +957,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         subscriptions: Default::default(),
         core_runtime_dir: runtime_dir.path().to_path_buf(),
         cores: Default::default(),
+        updater: Default::default(),
         diagnostics,
         dns,
         managed_awg_ports: RwLock::new(awg.ports()),
@@ -1046,6 +1057,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         .merge(crate::imports_api::router())
         .merge(crate::diagnostics_api::router())
         .merge(crate::core_api::router())
+        .merge(crate::updater::router())
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(
             app.clone(),
@@ -1074,6 +1086,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     let refresh = crate::subscriptions_api::schedule(app.clone());
     let geo_refresh = watch_geo(app.clone());
     let telemetry_run = telemetry.run();
+    let _startup_confirm = tokio::spawn(crate::updater::confirm_startup(app.clone()));
     let last_config = xray::private_copy(xray.config_file()).ok();
     let handoff_app = app.clone();
     let mut worker = Worker {
@@ -1166,6 +1179,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                 health_pass,
                 selected: Some(worker.selected.clone()),
                 last_profile: worker.settings.last_profile.clone(),
+                sessions: worker.app.auth.export_sessions(),
             };
             return Ok(TaskOutcome::Handoff(HandoffBundle {
                 state,
@@ -2479,10 +2493,9 @@ async fn boundary(
         return (StatusCode::FORBIDDEN, "Адрес клиента вне подсети панели\n").into_response();
     }
     let path = request.uri().path();
-    let mut response = if path.starts_with("/api/panel/")
-        && path != "/api/panel/session"
-        && !app.auth.authorized(request.headers())
-    {
+    let requires_auth = (path.starts_with("/api/panel/") && path != "/api/panel/session")
+        || path.starts_with("/api/system/");
+    let mut response = if requires_auth && !app.auth.authorized(request.headers()) {
         error(StatusCode::UNAUTHORIZED, "Войдите в панель")
     } else {
         next.run(request).await
@@ -3827,6 +3840,10 @@ mod tests {
                 ..Default::default()
             }),
             last_profile: "p2".into(),
+            sessions: vec![crate::auth::HandoffSession {
+                digest: "ab".repeat(32),
+                remaining_secs: 600,
+            }],
         };
         transaction::stage(&path, &state)
             .unwrap()
@@ -3838,6 +3855,8 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let loaded = read_validated_handoff(&path).expect("valid handoff");
         assert_eq!(loaded.pid, pid);
+        assert_eq!(loaded.sessions.len(), 1);
+        assert_eq!(loaded.sessions[0].remaining_secs, 600);
         assert!(!path.exists());
     }
 
@@ -3904,6 +3923,7 @@ mod tests {
                 discord_strategy: "variant-2".into(),
             }),
             last_profile: "p2".into(),
+            sessions: Vec::new(),
         };
 
         let (restored, zapret_before) =

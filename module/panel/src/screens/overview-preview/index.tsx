@@ -1,10 +1,10 @@
 import { ChevronDown, ChevronRight, Route } from 'lucide-react'
-import type { Config, Runtime, SubscriptionStatus, Topology, UpdateInfo } from '@/api/contract'
+import type { Config, Runtime, SubscriptionStatus, SystemUpdateStatus, Topology, UpdateInfo } from '@/api/contract'
 import { Page, Panel } from '@/components/rh/layout'
 import { StatusDot } from '@/components/rh/status'
 import { count } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { useCaps, useRuntime, useServerConfig, useSubscriptionStatus, useTopology, useUpdates } from '@/state/resource'
+import { useCaps, useRuntime, useServerConfig, useSubscriptionStatus, useSystemUpdate, useTopology, useUpdates } from '@/state/resource'
 import { href } from '@/state/router'
 import { ServicesWidget } from './ServicesWidget'
 import { RouterResourcesWidget } from './RouterResourcesWidget'
@@ -30,12 +30,14 @@ function getNotices({
   topology,
   subscriptions = [],
   updates = [],
+  systemUpdate,
 }: {
   runtime?: Runtime
   config?: Config
   topology?: Topology
   subscriptions?: SubscriptionStatus[]
   updates?: UpdateInfo[]
+  systemUpdate?: SystemUpdateStatus
 }): Notice[] {
   const notices: Notice[] = []
 
@@ -107,6 +109,13 @@ function getNotices({
       id: 'binding', tone: 'warn',
       title: `${count(unbound.length, ['устройство', 'устройства', 'устройств'])} без привязки`,
       to: href('/devices-preview', { status: 'attention' }),
+    })
+
+  if (systemUpdate?.state === 'available' && systemUpdate.available)
+    notices.push({
+      id: 'system-update', tone: 'info',
+      title: `Доступно обновление RouteHub ${systemUpdate.available.version}`,
+      to: href('/system-preview', { tab: 'updates' }),
     })
 
   const available = updates.filter(({ state }) => state === 'available')
@@ -203,6 +212,7 @@ export default function OverviewPreview() {
   const topology = useTopology()
   const subscriptions = useSubscriptionStatus()
   const updates = useUpdates()
+  const systemUpdate = useSystemUpdate()
   const resources = [runtime, config, topology, subscriptions, updates]
   const error = resources.find((resource) => resource.error)?.error ?? null
   const data = runtime.error ? undefined : runtime.data
@@ -212,6 +222,7 @@ export default function OverviewPreview() {
     topology: topology.error ? undefined : topology.data,
     subscriptions: subscriptions.error ? undefined : subscriptions.data,
     updates: updates.error ? undefined : updates.data,
+    systemUpdate: systemUpdate.error ? undefined : systemUpdate.data,
   })
 
   return (

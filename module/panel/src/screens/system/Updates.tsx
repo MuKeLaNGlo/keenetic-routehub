@@ -7,6 +7,7 @@ import { api } from '@/api'
 import { useTasks, useUpdates } from '@/state/resource'
 import { closeQuery, setQuery, useRoute } from '@/state/router'
 import { EmptyState, Gate, Notice, Panel, Section } from '@/components/rh/layout'
+import { SystemUpdateCard } from './SystemUpdateCard'
 import { StatusBadge, TaskStateBadge, type Tone } from '@/components/rh/status'
 import { Mono, TimeAgo, WriteButton } from '@/components/rh/controls'
 import { TaskSteps } from '@/components/rh/task'
@@ -28,36 +29,42 @@ export function Updates({ compact = false }: { compact?: boolean }) {
   const { query } = useRoute()
   if (compact) {
     return (
-      <Gate res={updates}>
-        {(list) => list.length > 0 ? (
-          <div className="space-y-3">
-            <div className="divide-y overflow-hidden rounded-xl border border-border bg-card">
-              {list.map((u) => <CompactUpdateCard key={u.component} u={u} selected={query.get('component') === u.component} />)}
+      <div className="space-y-4">
+        <SystemUpdateCard compact />
+        <Gate res={updates}>
+          {(list) => list.length > 0 ? (
+            <div className="space-y-3">
+              <div className="divide-y overflow-hidden rounded-xl border border-border bg-card">
+                {list.map((u) => <CompactUpdateCard key={u.component} u={u} selected={query.get('component') === u.component} />)}
+              </div>
+              {list.some(requiresReleaseChecksum) && <p className="text-xs leading-relaxed text-muted-foreground">
+                AmneziaWG обновляется с пакетом RouteHub, WireGuard ASC с KeeneticOS. sing-box не установлен.
+              </p>}
             </div>
-            {list.some(requiresReleaseChecksum) && <p className="text-xs leading-relaxed text-muted-foreground">
-              AmneziaWG обновляется с пакетом RouteHub, WireGuard ASC с KeeneticOS. sing-box не установлен.
-            </p>}
-          </div>
-        ) : <EmptyState title="Нет данных о компонентах" />}
-      </Gate>
+          ) : <EmptyState title="Нет данных о компонентах" />}
+        </Gate>
+      </div>
     )
   }
 
   return (
-    <Section
-      title="Обновления компонентов"
-      description="Текущие версии, доступные обновления и результаты проверки пакетов."
-    >
-      <Gate res={updates}>
-        {(list) => (
-          <div className="space-y-3">
-            {list.map((u) => (
-              <UpdateCard key={u.component} u={u} />
-            ))}
-          </div>
-        )}
-      </Gate>
-    </Section>
+    <div className="space-y-6">
+      <SystemUpdateCard />
+      <Section
+        title="Обновления компонентов"
+        description="Текущие версии, доступные обновления и результаты проверки пакетов."
+      >
+        <Gate res={updates}>
+          {(list) => (
+            <div className="space-y-3">
+              {list.map((u) => (
+                <UpdateCard key={u.component} u={u} />
+              ))}
+            </div>
+          )}
+        </Gate>
+      </Section>
+    </div>
   )
 }
 
