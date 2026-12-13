@@ -5,7 +5,7 @@ import { api } from '@/api'
 import { useDraft } from '@/state/draft'
 import { useSubscriptionStatus, useTasks } from '@/state/resource'
 import { forgetSubscriptionPreview, rememberSubscriptionPreview, useSuccessfulPreviews } from '@/state/subscription-previews'
-import { href } from '@/state/router'
+import { href, navigate } from '@/state/router'
 import { EmptyState, KV, Notice, Panel, Section } from '@/components/rh/layout'
 import { StatusBadge, StatusDot, type Tone } from '@/components/rh/status'
 import { Mono, TimeAgo, WriteButton } from '@/components/rh/controls'
@@ -14,7 +14,7 @@ import { Button, buttonVariants } from '@/components/ui/button'
 import { count } from '@/lib/format'
 import { xrayGroupDescription } from '@/lib/labels'
 import { hasPreviewDetails, hasSubscriptionChanges, subscriptionCatalogLabel, subscriptionPreviewFailure, subscriptionProfiles } from '@/lib/subscriptions'
-import { hasActiveProfileProbe, probeableProfiles, startOperation, TaskById } from './shared'
+import { hasActiveProfileProbe, isVisibleProfile, probeableProfiles, startOperation, TaskById } from './shared'
 import { SubscriptionEditor } from './subscription-editor'
 import { SubscriptionProbe, SubscriptionProbeBatch, useSubscriptionPreviewProbes } from './subscription-probe'
 import { SubscriptionAttemptError, SubscriptionPreviewError, SubscriptionPreviewTime } from './subscription-status'
@@ -29,7 +29,6 @@ export default function SubscriptionsTab({ compact = false }: { compact?: boolea
   const [busyId, setBusyId] = useState<string | null>(null)
   const [applying, setApplying] = useState(false)
   const [taskOf, setTaskOf] = useState<Record<string, string>>({})
-  const [probeTaskOf, setProbeTaskOf] = useState<Record<string, string>>({})
   const [unchanged, setUnchanged] = useState<{ subscriptionId: string } | null>(null)
   const [editor, setEditor] = useState<{ subscription?: Subscription; revision: number } | null>(null)
   const preview = review?.preview
@@ -127,18 +126,18 @@ export default function SubscriptionsTab({ compact = false }: { compact?: boolea
                 status={status(sub.id)}
                 lastPreview={successfulPreviews.get(sub.id)}
                 catalogLabel={subscriptionCatalogLabel(profiles)}
-                profileCount={profiles.filter((p) => !compact || p.lifecycle !== 'missing-upstream').length}
+                profileCount={profiles.filter(isVisibleProfile).length}
                 busy={busyId === sub.id || pending}
                 pending={pending}
                 disabled={!!busyId || pending}
                 compact={compact}
                 unchanged={unchanged?.subscriptionId === sub.id}
                 taskId={taskOf[sub.id] ?? null}
-                probeTaskId={probeTaskOf[sub.id] ?? null}
                 probing={probing}
                 onPreview={() => void openPreview(sub)}
-                onProbe={probeIds.length ? () => void startOperation(() => api.probeProfiles(probeIds), (id) =>
-                  setProbeTaskOf((previous) => ({ ...previous, [sub.id]: id }))) : undefined}
+                onProbe={probeIds.length ? () => void startOperation(() => api.probeProfiles(probeIds), () => {
+                  navigate(href(compact ? '/exits-preview' : '/exits', compact ? { sub: sub.id } : { tab: 'profiles', sub: sub.id }))
+                }) : undefined}
                 onEdit={canEdit && server?.subscriptions.some(({ id }) => id === sub.id)
                   ? () => setEditor({ subscription: sub, revision: server.revision })
                   : undefined}
@@ -210,7 +209,6 @@ function SubscriptionCard({
   compact,
   unchanged,
   taskId,
-  probeTaskId,
   probing,
   onPreview,
   onProbe,
@@ -227,7 +225,6 @@ function SubscriptionCard({
   compact: boolean
   unchanged: boolean
   taskId: string | null
-  probeTaskId: string | null
   probing: boolean
   onPreview: () => void
   onProbe?: () => void
@@ -252,7 +249,7 @@ function SubscriptionCard({
         </WriteButton>
       )}
       {profileCount > 0 && (
-        <a href={href('/exits-preview', { sub: sub.id })} className={buttonVariants({ variant: 'ghost', size: 'sm' })}>
+        <a href={href(compact ? '/exits-preview' : '/exits', compact ? { sub: sub.id } : { tab: 'profiles', sub: sub.id })} className={buttonVariants({ variant: 'ghost', size: 'sm' })}>
           Профили подписки
         </a>
       )}
@@ -301,7 +298,6 @@ function SubscriptionCard({
       </details>
       {(profileCount > 0 || onEdit || onProbe) && <div className="flex flex-wrap gap-1">{shortcuts}</div>}
       {taskId && <div className="mt-2"><TaskById id={taskId} /></div>}
-      {probeTaskId && <div className="mt-2"><TaskById id={probeTaskId} /></div>}
     </div>
   )
 
@@ -362,7 +358,6 @@ function SubscriptionCard({
       </div>
 
       {taskId && <TaskById id={taskId} />}
-      {probeTaskId && <TaskById id={probeTaskId} />}
     </Panel>
   )
 }
@@ -417,7 +412,7 @@ function PreviewBody({ preview: pv, status, applying, probes }: {
           )}
 
           {pv.missing.length > 0 && (
-            <PreviewBlock tone="warn" title={`Исчезнут · ${pv.missing.length}`} hint="Профиль останется в каталоге со статусом «исчез из подписки»; автоматической замены по совпадению имени нет.">
+            <PreviewBlock tone="warn" title={`Исчезнут · ${pv.missing.length}`} hint="Неиспользуемые профили, исчезнувшие из подписки, очищаются автоматически. Если на профиль есть ссылки, они останутся помеченными до замены вручную.">
               {pv.missing.map((m) => (
                 <div key={m.profileId} className="flex flex-wrap items-center gap-2 px-3 py-2">
                   <span className="font-medium">{profileName(m.profileId)}</span>
@@ -428,7 +423,7 @@ function PreviewBody({ preview: pv, status, applying, probes }: {
                       </StatusBadge>
                     ))
                   ) : (
-                    <span className="text-[12px] text-muted-foreground">нигде не используется</span>
+                    <span className="text-[12px] text-muted-foreground">будет удалён автоматически</span>
                   )}
                 </div>
               ))}

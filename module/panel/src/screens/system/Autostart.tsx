@@ -224,7 +224,15 @@ function RouterAutostart({ autostart: a, profiles, can, set, check }: {
                 className="w-full"
                 disabled={!can || !a.vpn || busy}
                 value={a.profileId ?? ''}
-                options={[{ value: '', label: 'Последний использованный профиль' }, ...profiles.map((p) => ({ value: p.id, label: p.alias || p.name }))]}
+                options={[
+                  { value: '', label: 'Последний использованный профиль' },
+                  ...profiles
+                    .filter((p) => p.lifecycle !== 'missing-upstream' || p.id === a.profileId)
+                    .map((p) => ({
+                      value: p.id,
+                      label: p.lifecycle === 'missing-upstream' ? `${p.alias || p.name} (исчез из подписки)` : (p.alias || p.name),
+                    })),
+                ]}
                 onChange={(profileId) => void set('профиль для запуска', (current) => { current.profileId = profileId })}
               />
             </div>

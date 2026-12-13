@@ -1,4 +1,4 @@
-import { useId, useState } from 'react'
+import { useId, useMemo, useState } from 'react'
 import { ArrowDownUp, ChevronDown, Pencil, Plus, Trash2 } from 'lucide-react'
 import type { Action, DnsPolicy, DnsServer } from '@/api/contract'
 import { isDemo } from '@/api/mode'
@@ -7,7 +7,7 @@ import { Mono, SimpleSelect } from '@/components/rh/controls'
 import { Panel } from '@/components/rh/layout'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { editableDnsAddress, serverHost, validDnsAddress } from '@/lib/dnsAddress'
+import { editableDnsAddress, sameDnsEndpoint, serverHost, validDnsAddress } from '@/lib/dnsAddress'
 import { useDraft } from '@/state/draft'
 
 type Role = 'primary' | 'fallback'
@@ -17,13 +17,14 @@ const slots: { role: Role; title: string }[] = [
 ]
 
 const protocols: Record<DnsServer['protocol'], { label: string; example: string; hint: string }> = {
-  doh: { label: 'DoH (HTTPS)', example: 'https://dns.example/dns-query', hint: 'Введите HTTPS-адрес резолвера.' },
-  dot: { label: 'DoT (TLS)', example: 'dns.example:853', hint: 'Введите имя или IP. Порт по умолчанию 853.' },
-  udp: { label: 'Обычный DNS (UDP)', example: '9.9.9.9', hint: 'Введите имя или IP. Порт по умолчанию 53.' },
+  doh: { label: 'DoH (HTTPS)', example: 'https://dns.example/dns-query', hint: 'Введите HTTPS-адрес с путём без параметров запроса, например https://dns.example/dns-query.' },
+  dot: { label: 'DoT (TLS)', example: 'dns.example:853', hint: 'Введите домен или IP (при необходимости :порт, по умолчанию 853).' },
+  udp: { label: 'Обычный DNS (UDP)', example: '9.9.9.9', hint: 'Введите IPv4 или IPv6 (при необходимости :порт, по умолчанию 53).' },
 }
 
-function ResolverForm({ server, defaultVia, title, disabled, saving, forcedProtocol, replaceFallback, onCancel, onSave }: {
+function ResolverForm({ server, otherAddress, defaultVia, title, disabled, saving, forcedProtocol, replaceFallback, onCancel, onSave }: {
   server?: DnsServer
+  otherAddress?: string
   defaultVia: Action
   title: string
   disabled: boolean
@@ -34,16 +35,18 @@ function ResolverForm({ server, defaultVia, title, disabled, saving, forcedProto
   onSave: (value: DnsServer, original: DnsServer | undefined, fallbackAddress?: string) => void
 }) {
   const id = useId()
-  const [original] = useState(server)
-  const [protocol, setProtocol] = useState<DnsServer['protocol']>(forcedProtocol ?? original?.protocol ?? 'doh')
-  const initialAddress = original ? editableDnsAddress(original.address) : ''
+  const [protocol, setProtocol] = useState<DnsServer['protocol']>(forcedProtocol ?? server?.protocol ?? 'doh')
+  const initialAddress = server ? editableDnsAddress(server.address) : ''
   const [address, setAddress] = useState(initialAddress)
-  const [via, setVia] = useState(original?.via ?? defaultVia)
+  const [via, setVia] = useState(server?.via ?? defaultVia)
   const [invalid, setInvalid] = useState(false)
+  const [duplicate, setDuplicate] = useState(false)
   const [fallbackAddress, setFallbackAddress] = useState('')
   const [invalidFallback, setInvalidFallback] = useState(false)
+  const [duplicateFallback, setDuplicateFallback] = useState(false)
+
   const meta = protocols[protocol]
-  const keepAddress = !!original && !initialAddress && !address.trim() && protocol === original.protocol
+  const keepAddress = !!server && !initialAddress && !address.trim() && protocol === server.protocol
   const needsFallbackUpdate = replaceFallback && protocol !== replaceFallback.protocol
 
   return (
@@ -53,15 +56,25 @@ function ResolverForm({ server, defaultVia, title, disabled, saving, forcedProto
       onSubmit={(event) => {
         event.preventDefault()
         if (disabled) return
+        const nextAddress = keepAddress ? server.address : address.trim()
         if (!keepAddress && !validDnsAddress(protocol, address)) {
           setInvalid(true)
           return
         }
-        if (needsFallbackUpdate && !validDnsAddress(protocol, fallbackAddress)) {
-          setInvalidFallback(true)
+        if (needsFallbackUpdate) {
+          if (!validDnsAddress(protocol, fallbackAddress)) {
+            setInvalidFallback(true)
+            return
+          }
+          if (sameDnsEndpoint(protocol, nextAddress, fallbackAddress)) {
+            setDuplicateFallback(true)
+            return
+          }
+        } else if (otherAddress && sameDnsEndpoint(protocol, nextAddress, otherAddress)) {
+          setDuplicate(true)
           return
         }
-        onSave({ protocol, address: keepAddress ? original.address : address.trim(), via }, original,
+        onSave({ protocol, address: nextAddress, via }, server,
           needsFallbackUpdate ? fallbackAddress.trim() : undefined)
       }}
     >
@@ -77,6 +90,9 @@ function ResolverForm({ server, defaultVia, title, disabled, saving, forcedProto
             onChange={(value) => {
               setProtocol(value as DnsServer['protocol'])
               setInvalid(false)
+              setDuplicate(false)
+              setInvalidFallback(false)
+              setDuplicateFallback(false)
             }}
           />
         </div>
@@ -90,12 +106,18 @@ function ResolverForm({ server, defaultVia, title, disabled, saving, forcedProto
             autoComplete="off"
             spellCheck={false}
             placeholder={meta.example}
-            aria-invalid={invalid || undefined}
+            aria-invalid={invalid || duplicate || undefined}
             aria-describedby={`${id}-hint`}
-            onChange={(event) => { setAddress(event.target.value); setInvalid(false) }}
+            onChange={(event) => { setAddress(event.target.value); setInvalid(false); setDuplicate(false); setDuplicateFallback(false) }}
           />
-          <span id={`${id}-hint`} className={invalid ? 'block font-normal text-bad' : 'block font-normal text-muted-foreground'}>
-            {invalid ? meta.hint : keepAddress ? 'Текущий адрес скрыт. Введите новый для замены.' : meta.hint}
+          <span id={`${id}-hint`} className={invalid || duplicate ? 'block font-normal text-bad' : 'block font-normal text-muted-foreground'}>
+            {duplicate
+              ? 'Основной и резервный серверы должны различаться.'
+              : invalid
+                ? meta.hint
+                : keepAddress
+                  ? 'Текущий адрес скрыт. Введите новый для замены.'
+                  : meta.hint}
           </span>
         </label>
       </div>
@@ -103,10 +125,12 @@ function ResolverForm({ server, defaultVia, title, disabled, saving, forcedProto
       {needsFallbackUpdate && (
         <label className="block space-y-1 text-xs font-medium">
           <span className="block">Адрес резервного сервера</span>
-          <Input value={fallbackAddress} disabled={disabled} placeholder={meta.example} aria-invalid={invalidFallback}
-            onChange={(event) => { setFallbackAddress(event.target.value); setInvalidFallback(false) }} />
-          <span className={invalidFallback ? 'text-bad' : 'font-normal text-muted-foreground'}>
-            Для обоих серверов используется один протокол. {invalidFallback ? meta.hint : 'Введите адрес резерва для выбранного протокола.'}
+          <Input value={fallbackAddress} disabled={disabled} placeholder={meta.example} aria-invalid={invalidFallback || duplicateFallback || undefined}
+            onChange={(event) => { setFallbackAddress(event.target.value); setInvalidFallback(false); setDuplicateFallback(false) }} />
+          <span className={invalidFallback || duplicateFallback ? 'block font-normal text-bad' : 'block font-normal text-muted-foreground'}>
+            {duplicateFallback
+              ? 'Основной и резервный серверы должны различаться.'
+              : `Для обоих серверов используется один протокол. ${invalidFallback ? meta.hint : 'Введите адрес резерва для выбранного протокола.'}`}
           </span>
         </label>
       )}
@@ -129,7 +153,10 @@ export function ResolverEditor({ policy, uplinkId, disabled }: { policy: DnsPoli
   const [editing, setEditing] = useState<Role | null>(null)
   const [saving, setSaving] = useState(false)
   const { edit } = useDraft()
-  const via = uplinkId ? { kind: 'direct', uplinkId } as const : policy.primary.via
+  const via = useMemo<Action>(
+    () => (uplinkId ? { kind: 'direct', uplinkId } : policy.primary.via),
+    [uplinkId, policy.primary.via],
+  )
 
   async function mutate(label: string, update: (target: DnsPolicy) => void) {
     if (disabled || saving) return false
@@ -219,7 +246,9 @@ export function ResolverEditor({ policy, uplinkId, disabled }: { policy: DnsPoli
 
               {editing === role && (
                 <ResolverForm
+                  key={`${role}-${resolver?.protocol ?? ''}-${resolver?.address ?? ''}`}
                   server={resolver ?? undefined}
+                  otherAddress={role === 'fallback' ? policy.primary.address : policy.fallback?.address}
                   defaultVia={via}
                   title={title}
                   disabled={disabled || saving}

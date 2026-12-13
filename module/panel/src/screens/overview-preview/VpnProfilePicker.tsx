@@ -15,7 +15,7 @@ import { hasSubscriptionChanges, subscriptionCatalogLabel, subscriptionProfiles 
 import { cn } from '@/lib/utils'
 import { useRuntime, useServerConfig } from '@/state/resource'
 import { closeQuery, href, setQuery, useRoute } from '@/state/router'
-import { effectiveProbe, profileLabel } from '@/screens/exits/shared'
+import { effectiveProbe, isVisibleProfile, ProbeProgressStrip, profileLabel } from '@/screens/exits/shared'
 import { SubscriptionProbe, SubscriptionProbeBatch, useSubscriptionPreviewProbes } from '@/screens/exits/subscription-probe'
 import { SubscriptionAttemptError, SubscriptionPreviewError, SubscriptionPreviewTime } from '@/screens/exits/subscription-status'
 import type { PrimaryProfileSwitch } from './usePrimaryProfileSwitch'
@@ -202,14 +202,15 @@ function ProfileCatalog({ catalog, onSelect }: { catalog: Catalog; onSelect: (pr
   const { data: server, error: serverError } = useServerConfig()
   const { data: runtime, error: runtimeError } = useRuntime()
   const [query, setQuery] = useState('')
+  const visibleProfiles = profiles.filter(isVisibleProfile)
   const active = server?.profiles.find((profile) => profile.id === catalog.activeId)
   const loaded = !!runtime && !!server && !serverError && !runtimeError && runtime.loadedRevision === server.revision
   const activeTitle = loaded && active ? 'Действующий профиль' : 'Сохранённый профиль'
-  const other = profiles.filter((profile) => profile.id !== catalog.activeId)
+  const other = visibleProfiles.filter((profile) => profile.id !== catalog.activeId)
   const manual = other.filter(({ origin }) => origin.type !== 'subscription')
   const subscriptionIds = new Set(subscriptions.map(({ id }) => id))
   const unknownSource = other.filter(({ origin }) => origin.type === 'subscription' && !subscriptionIds.has(origin.subscriptionId))
-  const emptyCatalog = profiles.length === 0 && subscriptions.length === 0
+  const emptyCatalog = visibleProfiles.length === 0 && subscriptions.length === 0
   const batchTask = catalog.batchTask()
   const needle = query.trim().toLocaleLowerCase('ru')
   const results = needle ? other.filter((profile) => {
@@ -229,13 +230,16 @@ function ProfileCatalog({ catalog, onSelect }: { catalog: Catalog; onSelect: (pr
         ) : (
           <p className="mt-0.5 text-[13px] text-muted-foreground">{loading ? 'Загрузка…' : 'Профиль не найден'}</p>
         )}
+        {active?.lifecycle === 'missing-upstream' && (
+          <p className="mt-1 text-[11.5px] text-warn">Профиль исчез из подписки. Выберите другой профиль ниже.</p>
+        )}
         {active && !loaded && (
           <p className="mt-1 text-[11.5px] text-warn">Сейчас на роутере не подтверждён</p>
         )}
       </section>
 
       {error && <Notice tone="warn" title="Часть данных недоступна">Не удалось обновить каталог или состояние проверок.</Notice>}
-      {batchTask && <TaskCard task={batchTask} />}
+      {batchTask && <ProbeProgressStrip task={batchTask} />}
 
       {(other.length > 0 || query) && (
         <div className="relative">
@@ -263,7 +267,7 @@ function ProfileCatalog({ catalog, onSelect }: { catalog: Catalog; onSelect: (pr
                 key={sub.id}
                 subscription={sub}
                 profiles={subscriptionProfiles(other, sub.id)}
-                includesActiveProfile={active?.origin.type === 'subscription' && active.origin.subscriptionId === sub.id}
+                includesActiveProfile={Boolean(active && isVisibleProfile(active) && active.origin.type === 'subscription' && active.origin.subscriptionId === sub.id)}
                 status={subscriptionStatuses.find((status) => status.subscriptionId === sub.id)}
                 catalog={catalog}
                 onSelect={onSelect}
@@ -337,7 +341,10 @@ function ProfileRow({ profile, catalog, onSelect, current = false }: { profile: 
         >
           <ChevronRight className={cn('size-3 shrink-0 text-muted-foreground', open && 'rotate-90')} aria-hidden="true" />
           <span className="min-w-0 [overflow-wrap:anywhere]">
-            <span className={cn('block leading-snug', current ? 'text-[14px] font-semibold' : 'text-[13px] font-medium')}>{label}</span>
+            <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+              <span className={cn('leading-snug', current ? 'text-[14px] font-semibold' : 'text-[13px] font-medium')}>{label}</span>
+              {profile.xrayGroup && <StatusBadge tone="info">Авто{profile.groupSize ? ` · ${profile.groupSize}` : ''}</StatusBadge>}
+            </span>
             <span className="block text-[11.5px] text-muted-foreground">{profileFormatLabel(profile)}</span>
           </span>
         </button>
@@ -474,7 +481,7 @@ function SubscriptionGroup({
               </div>
             </motion.div>
           )}
-          {batchTask && <div key="probe-batch" className="px-3 pb-2.5"><TaskCard task={batchTask} /></div>}
+          {batchTask && <div key="probe-batch" className="px-3 pb-2.5"><ProbeProgressStrip task={batchTask} /></div>}
         </AnimatePresence>
       }
     >
@@ -516,7 +523,7 @@ function UpdatePreview({ result, catalog, probes }: {
       items: result.missing.map((item) => ({
         key: item.profileId,
         label: name(item.profileId, item.name),
-        detail: [item.profileId === catalog.activeId ? 'Основной профиль' : '', ...item.usedBy].filter(Boolean).join(' · ') || 'В конфигурации нет ссылок на профиль',
+        detail: [item.profileId === catalog.activeId ? 'Основной профиль' : '', ...item.usedBy].filter(Boolean).join(' · ') || 'Неиспользуемый профиль очищается автоматически',
       })),
     },
     {

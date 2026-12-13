@@ -77,22 +77,25 @@ export function ActionPicker({
     inherit: { kind: 'inherit' },
   }
 
+  const selectedProfileId = value.kind === 'vpn' && value.target.type === 'profile' ? value.target.profileId : undefined
   const vpnOptions: SelectOption[] = [
     { value: 'primary', label: 'Основной профиль', hint: config.profiles.find((p) => p.id === config.primaryProfileId)?.name, group: '' },
     ...config.exitGroups.map((g) => ({ value: `group:${g.id}`, label: `Группа «${g.name}»`, text: `Группа «${g.name}»`, hint: `${g.memberIds.length} профиля · ${g.mode === 'failover' ? 'по порядку' : g.mode === 'best' ? 'лучший' : 'вручную'}`, group: 'Группы выходов' })),
-    ...config.profiles.map((p) => ({
-      value: `profile:${p.id}`,
-      label: (
-        <span className="inline-flex items-center gap-1.5">
-          <span>{COUNTRY_FLAG[p.country] ?? '🏳️'}</span>
-          {p.alias ?? p.name}
-        </span>
-      ),
-      text: p.alias ?? p.name,
-      disabled: p.lifecycle === 'missing-upstream',
-      hint: !p.enabled ? 'Отключён' : p.lifecycle === 'missing-upstream' ? 'Исчез из подписки' : `${p.protocol.toUpperCase()} · ${p.transport}`,
-      group: 'Профили',
-    })),
+    ...config.profiles
+      .filter((p) => p.lifecycle !== 'missing-upstream' || p.id === selectedProfileId)
+      .map((p) => ({
+        value: `profile:${p.id}`,
+        label: (
+          <span className="inline-flex items-center gap-1.5">
+            <span>{COUNTRY_FLAG[p.country] ?? '🏳️'}</span>
+            {p.alias ?? p.name}
+          </span>
+        ),
+        text: p.alias ?? p.name,
+        disabled: p.lifecycle === 'missing-upstream' && p.id !== selectedProfileId,
+        hint: p.lifecycle === 'missing-upstream' ? 'Исчез из подписки' : !p.enabled ? 'Отключён' : `${p.protocol.toUpperCase()} · ${p.transport}`,
+        group: 'Профили',
+      })),
   ]
   const vpnValue = value.kind === 'vpn' ? (value.target.type === 'primary' ? 'primary' : value.target.type === 'group' ? `group:${value.target.groupId}` : `profile:${value.target.profileId}`) : null
 

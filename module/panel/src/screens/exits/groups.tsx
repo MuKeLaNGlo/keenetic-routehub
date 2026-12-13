@@ -20,7 +20,7 @@ import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ExitDisclosure } from './disclosure'
 import { ExitSettingRow } from './setting-row'
-import { effectiveProbe, profileLabel, startOperation, TaskById } from './shared'
+import { effectiveProbe, ProbeProgressStrip, profileLabel, startOperation } from './shared'
 
 /* ═══════════════════════ вкладка ═══════════════════════ */
 
@@ -672,7 +672,7 @@ function GroupDetail({ group: g, compact }: { group: ExitGroup; compact: boolean
           </a>
         </div>
       </Panel>
-      {taskId && <TaskById id={taskId} />}
+      {measureTask && <ProbeProgressStrip task={measureTask} onDismiss={() => setTaskId(null)} />}
       <Tabs defaultValue="members" onValueChange={() => setOpenSetting(null)} className="min-w-0 gap-3">
         <div className="border-b border-border">
           <TabsList variant="line" aria-label="Настройки группы" className="h-9 max-w-full p-0">

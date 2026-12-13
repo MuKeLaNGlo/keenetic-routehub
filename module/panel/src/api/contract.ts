@@ -504,7 +504,7 @@ export interface Runtime {
   groups: Record<Id, ExitGroupRuntime>
   /** Per URL set: outcome of its downloads. Absent = never fetched yet. */
   sets: Record<Id, SetSourceStatus>
-  dns: Record<Id, { primary: ProbeResult; fallback: ProbeResult | null; active: 'primary' | 'fallback' | 'none' | 'unknown'; since?: IsoTime }>
+  dns: Record<Id, { primary: ProbeResult; fallback: ProbeResult | null; active: 'primary' | 'fallback' | 'none' | 'unknown'; since?: IsoTime; lanActive?: boolean; error?: string }>
   zapret: Record<ZapretServiceId, { engine: ServiceState; packetsSeen: boolean; payloadCheck: ProbeState; effective: string }>
   engines: EngineInfo[]
   trial: TrialState | null
@@ -879,6 +879,7 @@ export interface Revision {
   summary: string
   result: 'ok' | 'rolled-back' | 'failed' | 'trial-expired' | 'trial-confirmed' | 'trial-cancelled'
   changes: number
+  active?: boolean
 }
 
 export type UpdateComponent = 'routehub' | 'xray' | 'sing-box' | 'zapret' | 'geodata'
@@ -992,6 +993,7 @@ export interface RouteHubApi {
   zapretCheck(service: ZapretServiceId, strategyId: Id, phase: ZapretCheckResult['phase']): Promise<Task>
   zapretAutoSelect(service: ZapretServiceId, preferredStrategyId: Id): Promise<Task>
   dnsCheck(policyId: Id): Promise<Task>
+  saveDns?(policyId: Id): Promise<Config>
   checkUpdate(component: UpdateComponent): Promise<Task>
   runUpdate(component: UpdateComponent): Promise<Task>
   cancelTask(taskId: Id): Promise<void>

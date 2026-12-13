@@ -833,7 +833,7 @@ export class MockRouteHub implements RouteHubApi {
     await this.latency()
     const limit = 3
     const task = this.startTask('probe', ids.length === 1 ? 'Проверка профиля' : `Проверка ${ids.length} профилей`, `HTTPS через профиль · одновременно ≤ ${limit}`, ids.map((id) => this.s.config.profiles.find((p) => p.id === id)?.name ?? id))
-    ids.forEach((id) => (this.s.runtime.profiles[id] = { ...(this.s.runtime.profiles[id] ?? { method: 'https' }), state: 'probing' }))
+    ids.forEach((id, idx) => (this.s.runtime.profiles[id] = { ...(this.s.runtime.profiles[id] ?? { method: 'https' }), state: idx === 0 ? 'probing' : 'pending' }))
     this.emit('runtime')
     void this.runSteps(task, async (i) => {
       const id = ids[i]
@@ -845,10 +845,26 @@ export class MockRouteHub implements RouteHubApi {
       } else if (p?.lifecycle === 'missing-upstream') {
         this.s.runtime.profiles[id] = { state: 'missing', method: 'https', note: 'Исчез из подписки' }
         task.steps[i].detail = 'Исчез из подписки'
+      } else if (p?.xrayGroup) {
+        const med = Math.round((prev?.medianMs ?? 92) * (0.85 + Math.random() * 0.3))
+        const total = p.groupSize ?? 5
+        const alive = Math.max(1, total - (Math.random() < 0.35 ? 1 : 0))
+        const state = alive < total ? 'degraded' : 'ok'
+        this.s.runtime.profiles[id] = {
+          state, method: 'https', medianMs: med, jitterMs: Math.round(med * 0.08),
+          lossPct: state === 'degraded' ? Math.round(((total - alive) / total) * 100) : 0,
+          samples: 5, measuredAt: new Date().toISOString(),
+          note: `Доступно ${alive} из ${total} узлов · fi-02.example`,
+        }
+        task.steps[i].detail = `${med} мс · ${alive}/${total} узлов`
       } else {
         const med = Math.round((prev?.medianMs ?? 90) * (0.85 + Math.random() * 0.3))
         this.s.runtime.profiles[id] = { state: id === 'p-nl-rtm' ? 'degraded' : 'ok', method: 'https', medianMs: med, jitterMs: Math.round(med * 0.08), lossPct: id === 'p-nl-rtm' ? 20 : 0, samples: 5, measuredAt: new Date().toISOString() }
         task.steps[i].detail = `${med} мс`
+      }
+      if (i + 1 < ids.length) {
+        const nextId = ids[i + 1]
+        this.s.runtime.profiles[nextId] = { ...(this.s.runtime.profiles[nextId] ?? { method: 'https' }), state: 'probing' }
       }
       this.emit('runtime')
       return 'next'

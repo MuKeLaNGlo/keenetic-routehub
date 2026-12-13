@@ -271,6 +271,7 @@ export function seedConfig(): Config {
       prof('p-de-fra', 'DE Frankfurt', 'hysteria2', 'QUIC · salamander', 'de', null, '', 'sing-box',
         'Xray 25.9 не поддерживает obfs «salamander» для Hysteria2; sing-box 1.13 поддерживает', { tags: ['стриминг'] }),
       prof('p-fi-hel', 'FI Helsinki', 'trojan', 'TLS · WS', 'fi', null, '', 'xray', 'Совместим с действующим адаптером Xray'),
+      prof('p-fi-auto', '🇫🇮 LTE АВТО', 'vless', '', 'fi', 'sub-vpnbox', '🇫🇮 LTE АВТО', 'xray', 'Балансировщик Xray (5 узлов)', { xrayGroup: true, groupSize: 5, server: '' }),
       {
         id: 'p-awg-office', name: 'Офис AWG', protocol: 'awg', transport: 'AWG 2.0 · UDP', server: 'vpn.work-example.ru:51820', country: 'ru',
         origin: { type: 'file', fileName: 'office-awg2.conf', importedAt: atSeed(60 * 24 * 20) }, tags: ['работа'],
@@ -394,6 +395,7 @@ export function seedRuntime(): Runtime {
       'p-us-nyc': ok(161, 14, 9),
       'p-de-fra': ok(71, 4),
       'p-fi-hel': { state: 'stale', method: 'https', medianMs: 102, jitterMs: 11, lossPct: 0, samples: 5, measuredAt: ago(60 * 7), note: 'Последний замер 7 ч назад' },
+      'p-fi-auto': { state: 'ok', method: 'https', medianMs: 92, jitterMs: 7, lossPct: 0, samples: 5, measuredAt: ago(2), note: 'Доступно 4 из 5 узлов · fi-02.example' },
       'p-awg-office': ok(23, 2, 3),
       'p-awg-kn': { state: 'disabled', method: 'handshake' },
     },

@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { ChevronDown } from 'lucide-react'
+import { toast } from 'sonner'
+import { api } from '@/api'
 import type { Availability, DnsPolicy, Topology } from '@/api/contract'
 import { ReadOnlyHint } from '@/components/rh/coverage'
-import { Mono } from '@/components/rh/controls'
+import { Mono, WriteButton } from '@/components/rh/controls'
 import { EmptyState, Notice, Page, Panel, SkeletonBlock } from '@/components/rh/layout'
 import { PreviewHeader } from '@/components/rh/preview-header'
 import { StatusDot } from '@/components/rh/status'
@@ -17,6 +19,7 @@ import { ResolverEditor } from './ResolverEditor'
 import { resolverStatus } from './status'
 
 const path = '/dns-preview'
+let savedCheckSessions: Record<string, DnsCheckSession> = {}
 
 function DnsLimits({ perDevice }: { perDevice?: Availability }) {
   return (
@@ -24,7 +27,7 @@ function DnsLimits({ perDevice }: { perDevice?: Availability }) {
       <summary className="flex min-h-10 cursor-pointer list-none items-center justify-between gap-2 rounded-xl px-3.5 py-2 text-[13px] font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60 [&::-webkit-details-marker]:hidden">
         Ограничения DNS <ChevronDown className="size-3.5 shrink-0 group-open:rotate-180" aria-hidden="true" />
       </summary>
-      <dl className="grid gap-2.5 border-t border-border px-3.5 py-3 text-[12.5px] @min-[610px]:grid-cols-3 @min-[610px]:gap-4">
+      <dl className="grid gap-2.5 border-t border-border px-3.5 py-3 text-[12.5px] @min-[610px]:grid-cols-2 @min-[610px]:gap-4">
         <div>
           <dt className="font-medium">Локальные имена</dt>
           <dd className="mt-0.5 text-muted-foreground">Имена <Mono>home.arpa</Mono> и обратные запросы к частным адресам остаются у Keenetic.</dd>
@@ -32,6 +35,10 @@ function DnsLimits({ perDevice }: { perDevice?: Availability }) {
         <div>
           <dt className="font-medium">Приватный DNS клиента</dt>
           <dd className="mt-0.5 text-muted-foreground">Собственный DoH или DoT устройства обходит DNS-политику роутера.</dd>
+        </div>
+        <div>
+          <dt className="font-medium">IPv6 DNS (RDNSS / DHCPv6)</dt>
+          <dd className="mt-0.5 text-muted-foreground">Клиенты, получающие DNS по IPv6 (RDNSS или DHCPv6), обходят перехват IPv4 на порту 53.</dd>
         </div>
         {perDevice && (
           <div>
@@ -66,7 +73,8 @@ export default function DnsPreview() {
   const runtime = useRuntime()
   const serverConfig = useServerConfig()
   const server = serverConfig.data
-  const [checks, setChecks] = useState<Record<string, DnsCheckSession>>({})
+  const [checks, setChecks] = useState<Record<string, DnsCheckSession>>(() => savedCheckSessions)
+  const [recovering, setRecovering] = useState(false)
   const diagnostics = useRef<HTMLElement>(null)
   const readOnly = caps.data?.access === 'read'
   const canEdit = !!server && caps.data?.access === 'write'
@@ -79,14 +87,44 @@ export default function DnsPreview() {
   const selected = policies.find((policy) => policy.id === requestedId) ?? policies.find((policy) => policy.managed) ?? policies[0]
   const selectedId = selected?.id
   const checkLink = route.query.get('tab') === 'checks'
+  const dnsRt = selected ? runtime.data?.dns[selected.id] : undefined
+  const dnsError = dnsRt?.error || (runtime.data?.services.dns.state === 'failed' ? runtime.data.services.dns.detail : undefined)
+  const lanInactive = Boolean(selected?.lan && dnsRt?.lanActive === false)
 
   useEffect(() => {
     if (selectedId && checkLink) diagnostics.current?.scrollIntoView({ block: 'start' })
   }, [selectedId, checkLink])
 
+  function updateCheckSession(policyId: string, update: (session: DnsCheckSession) => DnsCheckSession) {
+    setChecks((sessions) => {
+      const next = { ...sessions, [policyId]: update(sessions[policyId] ?? {}) }
+      savedCheckSessions = next
+      return next
+    })
+  }
+
   function refresh() {
     void serverConfig.refetch()
     void runtime.refetch()
+  }
+
+  async function recoverDns() {
+    if (!selected || !canEdit || recovering) return
+    setRecovering(true)
+    try {
+      if (lanInactive && selected.managed && api.saveDns) {
+        await api.saveDns(selected.id)
+      }
+      await Promise.all([serverConfig.refetch(), runtime.refetch()])
+      if (selected.managed) {
+        const started = await api.dnsCheck(selected.id)
+        updateCheckSession(selected.id, (prev) => ({ ...prev, taskId: started.id, revision: runtime.data?.loadedRevision }))
+      }
+    } catch (error) {
+      toast.error(`Не удалось проверить DNS: ${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      setRecovering(false)
+    }
   }
 
   return (
@@ -97,6 +135,19 @@ export default function DnsPreview() {
         {staleReason && (
           <Notice tone="warn" title={server ? 'Текущий статус DNS недоступен' : 'Не удалось загрузить политики DNS'} action={<Button variant="outline" size="sm" onClick={refresh}>Обновить</Button>}>
             {staleReason}
+          </Notice>
+        )}
+        {!staleReason && selected && (dnsError || lanInactive) && (
+          <Notice
+            tone={dnsError ? 'bad' : 'warn'}
+            title={dnsError ? 'Ошибка службы DNS' : 'Перехват DNS для локальной сети не активен'}
+            action={
+              <WriteButton variant="outline" size="sm" disabled={recovering || !canEdit} onClick={() => void recoverDns()}>
+                {recovering ? 'Проверяем…' : 'Восстановить / Проверить'}
+              </WriteButton>
+            }
+          >
+            {dnsError || 'В настройках включён перехват DNS для LAN, но перенаправление сейчас не действует.'}
           </Notice>
         )}
 
@@ -172,7 +223,7 @@ export default function DnsPreview() {
                     disabled={!current}
                     revision={current?.loadedRevision}
                     session={checks[selected.id]}
-                    onSessionChange={(update) => setChecks((sessions) => ({ ...sessions, [selected.id]: update(sessions[selected.id] ?? {}) }))}
+                    onSessionChange={(update) => updateCheckSession(selected.id, update)}
                   />
                 </Panel>
               </>

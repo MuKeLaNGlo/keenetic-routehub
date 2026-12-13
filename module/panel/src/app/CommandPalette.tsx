@@ -100,7 +100,7 @@ export function CommandPalette() {
           )}
           {config && (
             <CommandGroup heading="Профили">
-              {config.profiles.map((p) => (
+              {config.profiles.filter((p) => p.lifecycle !== 'missing-upstream').map((p) => (
                 <CommandItem key={p.id} value={`профиль ${p.name} ${p.alias ?? ''} ${p.protocol}`} onSelect={() => go(href('/exits', { tab: 'profiles', p: p.id }))}>
                   <ShieldCheck /> <span>{COUNTRY_FLAG[p.country] ?? ''}</span> {p.alias ?? p.name}
                   <CommandShortcut>{p.protocol.toUpperCase()}</CommandShortcut>

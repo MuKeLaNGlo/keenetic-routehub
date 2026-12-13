@@ -9,7 +9,7 @@ import type {
 } from './contract'
 import {
   dateUnknown, DNS_ID, encodeDNS, encodePlan, fromProfile, fromRule, fromTarget, GLOBAL_ID, knownSegment,
-  makeTopology, noCapability, projectConfig, revisionKey, same, toTarget, untestedCoverage, WAN_ID, zapretIds,
+  makeTopology, noCapability, projectConfig, same, toTarget, untestedCoverage, WAN_ID, zapretIds,
   type LegacyDNS, type LegacyInventory, type LegacyPlan, type LegacyPlanUpdate, type LegacyProfile, type LegacyRule, type LegacyRuntime,
 } from './legacy'
 
@@ -75,13 +75,20 @@ interface CheckResponse {
   status: string
   message: string
   latencyMs?: number
+  aliveMembers?: number
+  totalMembers?: number
+  selectedMember?: string
 }
 
 interface LegacyRevision {
   revision: string
+  revisionNumber?: number
   createdAt: string
   by: string
   note: string
+  changes?: number
+  result?: Revision['result']
+  active?: boolean
 }
 
 type PlanWrite = LegacyPlanUpdate
@@ -111,10 +118,65 @@ function waitForProbeSlot(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+const dnsProbeStates = new Set<ProbeResult['state']>(['ok', 'degraded', 'down', 'probing', 'pending', 'untested'])
+
+function normalizeDnsState(raw: unknown): ProbeResult['state'] {
+  if (typeof raw !== 'string') return 'untested'
+  if (raw === 'ok' || raw === 'verified') return 'ok'
+  if (raw === 'degraded' || raw === 'unverified') return 'degraded'
+  if (['failed', 'cooldown', 'timeout', 'unavailable', 'down', 'error'].includes(raw)) return 'down'
+  if (raw === 'unknown') return 'untested'
+  return dnsProbeStates.has(raw as ProbeResult['state']) ? (raw as ProbeResult['state']) : 'untested'
+}
+
 function toProbe(reply: CheckResponse): ProbeResult {
   const state = reply.status === 'ok' || reply.status === 'verified' ? 'ok'
+    : reply.status === 'degraded' || reply.status === 'unverified' ? 'degraded'
     : ['failed', 'timeout', 'unavailable'].includes(reply.status) ? 'down' : 'untested'
-  return { state, method: 'https', medianMs: reply.latencyMs, measuredAt: now(), samples: 1, note: reply.message }
+  const message = reply.message?.trim()
+  const memberSummary = reply.aliveMembers != null && reply.totalMembers != null
+    ? `Доступно ${reply.aliveMembers} из ${reply.totalMembers} узлов`
+    : undefined
+  if (message && (message.startsWith('Доступно ') || (memberSummary && message.includes(memberSummary)))) {
+    return { state, method: 'https', medianMs: reply.latencyMs, measuredAt: now(), samples: 1, note: message }
+  }
+  const parts: string[] = []
+  if (memberSummary) parts.push(memberSummary)
+  if (reply.selectedMember && !message?.includes(reply.selectedMember)) parts.push(reply.selectedMember)
+  if (message) parts.push(message)
+  return { state, method: 'https', medianMs: reply.latencyMs, measuredAt: now(), samples: 1, note: parts.join(' · ') || undefined }
+}
+
+function dnsFingerprint(dns: LegacyDNS): string {
+  return JSON.stringify([dns.protocol, dns.primary, dns.secondary ?? '', Boolean(dns.lan), Boolean(dns.adblock)])
+}
+
+function parseDnsStatus(raw: unknown, protocol: LegacyDNS['protocol']): ProbeResult | null {
+  if (!raw) return null
+  const method = protocol === 'doh' ? 'https' as const : 'tcp' as const
+  if (typeof raw === 'string') {
+    return { state: normalizeDnsState(raw), method }
+  }
+  if (typeof raw === 'object') {
+    if ('status' in raw) return { ...toProbe(raw as CheckResponse), method }
+    if ('state' in raw) {
+      const obj = raw as Partial<ProbeResult> & { state?: unknown; latencyMs?: unknown; error?: unknown }
+      const medianMs = typeof obj.latencyMs === 'number' ? obj.latencyMs : obj.medianMs
+      const note = typeof obj.error === 'string' && obj.error ? obj.error : obj.note
+      return {
+        state: normalizeDnsState(obj.state),
+        method,
+        ...(medianMs != null ? { medianMs } : {}),
+        ...(obj.jitterMs != null ? { jitterMs: obj.jitterMs } : {}),
+        ...(obj.lossPct != null ? { lossPct: obj.lossPct } : {}),
+        ...(obj.samples != null ? { samples: obj.samples } : {}),
+        ...(obj.measuredAt ? { measuredAt: obj.measuredAt } : {}),
+        ...(obj.failStage ? { failStage: obj.failStage } : {}),
+        ...(note ? { note } : {}),
+      }
+    }
+  }
+  return null
 }
 
 function checkItem(reply: CheckResponse, id: string, label: string, proto: string): ServiceCheckItem {
@@ -166,7 +228,7 @@ export class HttpRouteHub implements RouteHubApi {
   private freshRead: Promise<Snapshot> | null = null
   private snapshot: Snapshot | null = null
   private cacheUntil = 0
-  private recent = new Map<number, Config>()
+  private recent = new Map<number, { config: Config; planRevision: string }>()
   private revisions = new Map<number, string>()
   private localTasks = new Map<string, Task>()
   private localEvents = new Map<string, JournalEvent>()
@@ -176,7 +238,7 @@ export class HttpRouteHub implements RouteHubApi {
   private previews = new Map<string, LegacyProfile>()
   private imported = new Map<string, LegacyProfile>()
   private probes: Runtime['profiles'] = {}
-  private dnsProbe: { revision: number; result: Runtime['dns'][string] } | undefined
+  private dnsProbe: { fingerprint: string; result: Runtime['dns'][string] } | undefined
   private zapretProbe = new Map<ZapretServiceId, { enabled: boolean; strategy: string; reply: CheckResponse }>()
 
   private publish(...topics: ChangeTopic[]) {
@@ -200,24 +262,43 @@ export class HttpRouteHub implements RouteHubApi {
     }
   }
 
-  private remember(snapshot: Snapshot) {
+  private setRecent(snapshot: Snapshot) {
+    this.recent.set(snapshot.config.revision, { config: snapshot.config, planRevision: snapshot.plan.revision })
+    while (this.recent.size > 10) this.recent.delete(this.recent.keys().next().value!)
+  }
+
+  private remember(snapshot: Snapshot, overwrite = true) {
     this.snapshot = snapshot
     this.cacheUntil = Date.now() + 800
-    this.recent.set(snapshot.config.revision, snapshot.config)
-    while (this.recent.size > 10) this.recent.delete(this.recent.keys().next().value!)
+    if (overwrite || !this.recent.has(snapshot.config.revision)) {
+      this.setRecent(snapshot)
+    }
     return snapshot
   }
 
-  private async readConfig(force = false): Promise<Snapshot> {
-    if (!force && this.snapshot && Date.now() < this.cacheUntil) return this.snapshot
+  private hasConcurrentChange(prev: { config: Config; planRevision: string } | undefined, baseRevision: number, active: Snapshot): boolean {
+    if (active.config.revision !== baseRevision) return true
+    if (!prev) return false
+    return prev.planRevision !== active.plan.revision || diffConfig(prev.config, active.config).length > 0
+  }
+
+  private async readConfig(force = false, overwrite = true): Promise<Snapshot> {
+    if (!force && this.snapshot && Date.now() < this.cacheUntil) {
+      if (overwrite) this.setRecent(this.snapshot)
+      return this.snapshot
+    }
     if (this.freshRead) {
-      if (!force) return this.freshRead
+      if (!force) {
+        const snapshot = await this.freshRead
+        if (overwrite) this.setRecent(snapshot)
+        return snapshot
+      }
       await this.freshRead
-      return this.readConfig(true)
+      return this.readConfig(true, overwrite)
     }
     const promise = Promise.all([
       json<LegacyPlan>('/api/plan'), optional<LegacyRuntime>('/api/runtime'), optional<LegacyDNS>('/api/dns'),
-    ]).then(([plan, runtime, dns]) => this.remember({ plan, runtime, dns, config: projectConfig(plan, runtime, dns) }))
+    ]).then(([plan, runtime, dns]) => this.remember({ plan, runtime, dns, config: projectConfig(plan, runtime, dns) }, overwrite))
     this.freshRead = promise
     try {
       return await promise
@@ -259,26 +340,58 @@ export class HttpRouteHub implements RouteHubApi {
   async getRuntime(): Promise<Runtime> {
     const started = performance.now()
     const [snapshot, traffic, status] = await Promise.all([
-      this.readConfig(),
+      this.readConfig(false, false),
       this.getTraffic('5m').catch(() => ({ state: 'error' as const, object: 'Счётчики WAN недоступны' })),
       json<{ version: string; startedAt?: string }>('/api/status'),
     ])
     const { config, runtime, dns } = snapshot
-    const activeDNS = this.dnsProbe?.revision === config.revision ? this.dnsProbe.result : undefined
     const state = (enabled?: boolean) => enabled ? 'running' as const : 'stopped' as const
-    const awgProfiles = config.profiles.filter(({ protocol }) => protocol === 'awg')
+    const activeProfiles = config.profiles.filter((p) => p.lifecycle !== 'missing-upstream')
+    const awgProfiles = activeProfiles.filter(({ protocol }) => protocol === 'awg')
     const engine = (id: EngineInfo['id'], name: string, installed: string | null, usedBy: number, running = false, capabilities: string[] = [], source = 'RouteHub'): EngineInfo => ({
       id, name, installed, available: null, source, ramMb: 0, diskMb: 0,
       status: installed ? state(running) : 'not-installed', usedBy, capabilities,
     })
     const profiles = Object.fromEntries(config.profiles.filter(({ id }) => this.probes[id]).map(({ id }) => [id, this.probes[id]]))
+    const dnsError = dns?.error?.trim() || undefined
+    const lanBroken = Boolean(dns?.lan && !dns.lanActive)
+    const dnsDetail = dnsError ?? (lanBroken ? 'Перехват DNS для локальной сети не активен.' : undefined)
+    const dnsRuntime = ((): Runtime['dns'] => {
+      if (!dns) return {}
+      const fp = dnsFingerprint(dns)
+      const cached = this.dnsProbe?.fingerprint === fp ? this.dnsProbe.result : undefined
+      const apiPrimary = parseDnsStatus(dns.primaryStatus, dns.protocol)
+      const apiFallback = dns.secondary ? parseDnsStatus(dns.secondaryStatus, dns.protocol) : null
+      const hasConfirmedProbe = (probe: ProbeResult | null) => probe?.state === 'ok' || probe?.state === 'down'
+      const apiActive: Runtime['dns'][string]['active'] | undefined =
+        dns.active === 'primary' || dns.active === 'fallback' ? dns.active
+        : dns.active === 'none' ? (hasConfirmedProbe(apiPrimary) || hasConfirmedProbe(apiFallback) ? 'none' : 'unknown')
+        : dns.active === 'unknown' ? 'unknown'
+        : undefined
+      const method = dns.protocol === 'doh' ? 'https' as const : 'tcp' as const
+      const primary = cached?.primary ?? apiPrimary ?? { state: 'untested' as const, method }
+      const fallback = dns.secondary ? (cached?.fallback ?? apiFallback ?? { state: 'untested' as const, method }) : null
+      const active: Runtime['dns'][string]['active'] =
+        (cached && cached.active !== 'unknown' ? cached.active : undefined)
+        ?? apiActive
+        ?? (primary.state === 'ok' ? 'primary' : fallback?.state === 'ok' ? 'fallback' : (hasConfirmedProbe(apiPrimary) || hasConfirmedProbe(apiFallback) ? 'none' : 'unknown'))
+      return { [DNS_ID]: { primary, fallback, active, lanActive: dns.lanActive, error: dnsError } }
+    })()
+    const activeZapret = runtime?.zapret
+    const expectedZapret = activeZapret?.youtube.enabled || activeZapret?.discord.enabled
+    const queueStatus = activeZapret?.engineStatus
+    const installedZapret = Boolean(activeZapret?.engineVersion || activeZapret?.available)
+    const zapretState: Runtime['services']['zapret']['state'] =
+      queueStatus === 'running' || queueStatus === 'degraded' ? queueStatus
+        : expectedZapret || (installedZapret && queueStatus === 'unknown') ? 'degraded'
+        : installedZapret ? 'stopped' : 'not-installed'
     const zapret = Object.fromEntries(zapretIds.map((id) => {
-      const service = runtime?.zapret[id]
+      const service = activeZapret?.[id]
       const it = this.zapretProbe.get(id)
       const previous = it?.strategy === service?.strategy && it?.enabled === service?.enabled ? it : undefined
       const packetsSeen = previous?.reply.status === 'verified'
       return [id, {
-        engine: state(service?.enabled), packetsSeen,
+        engine: service?.enabled ? zapretState : 'stopped', packetsSeen,
         payloadCheck: previous ? toProbe(previous.reply).state : 'untested',
         effective: service?.enabled ? 'Назначен Zapret' : 'По обычным правилам',
       }]
@@ -294,14 +407,18 @@ export class HttpRouteHub implements RouteHubApi {
       networkChecks: { passed: 0, failed: 0, untested: 0, at: dateUnknown },
       services: {
         core: { state: 'running', label: 'Ядро RouteHub', detail: runtime?.vpn.enabled ? 'VPN включён' : 'VPN выключен' },
-        zapret: { state: runtime ? state(runtime.zapret.youtube.enabled || runtime.zapret.discord.enabled) : 'not-installed', label: 'Zapret' },
-        dns: { state: dns?.error ? 'degraded' : dns ? state(dns.enabled) : 'not-installed', label: 'Резолвер RouteHub', detail: dns?.error },
+        zapret: {
+          state: zapretState,
+          label: 'Zapret 2',
+          detail: activeZapret?.engineVersion ? `nfqws2 ${activeZapret.engineVersion}` : undefined,
+        },
+        dns: { state: dnsError || lanBroken ? 'degraded' : dns ? state(dns.enabled) : 'not-installed', label: 'Резолвер RouteHub', detail: dnsDetail },
         collector: { state: traffic.state === 'error' ? 'failed' : traffic.state === 'stale' ? 'degraded' : 'running', label: traffic.object },
       },
       profiles,
-      groups: {}, sets: {}, dns: dns?.enabled ? { [DNS_ID]: activeDNS ?? { primary: { state: 'untested', method: 'tcp' }, fallback: null, active: 'unknown' } } : {}, zapret,
+      groups: {}, sets: {}, dns: dnsRuntime, zapret,
       engines: [
-        engine('xray', 'Xray', runtime?.xrayVersion?.trim() || 'версия не сообщена', config.profiles.length - awgProfiles.length, true,
+        engine('xray', 'Xray', runtime?.xrayVersion?.trim() || 'версия не сообщена', activeProfiles.length - awgProfiles.length, true,
           ['VLESS', 'Hysteria2', 'Trojan'], 'Пакет RouteHub или GitHub Releases'),
         engine('sing-box', 'sing-box', null, 0, false),
         engine('awg-routehub', 'AmneziaWG RouteHub', `пакет RouteHub ${status.version}`,
@@ -397,17 +514,28 @@ export class HttpRouteHub implements RouteHubApi {
 
   async getRevisions(): Promise<Revision[]> {
     const revisions = await json<LegacyRevision[]>('/api/panel/revisions')
-    const active = await this.readConfig()
+    const active = await this.readConfig(false, false)
     this.revisions.clear()
-    return (revisions ?? []).map((item) => {
-      const revision = item.revision === active.plan.revision ? active.config.revision : revisionKey(item.revision)
+    const list = revisions ?? []
+    return list.map((item, index) => {
+      const revision = typeof item.revisionNumber === 'number' && Number.isInteger(item.revisionNumber) && item.revisionNumber > 0
+        ? item.revisionNumber
+        : list.length - index
       this.revisions.set(revision, item.revision)
-      return { revision, at: item.createdAt, by: item.by, summary: item.note, result: 'ok', changes: 0 }
+      return {
+        revision,
+        at: item.createdAt,
+        by: item.by || 'RouteHub',
+        summary: item.note || 'Без описания',
+        result: item.result ?? 'ok',
+        changes: typeof item.changes === 'number' ? item.changes : 0,
+        active: item.active ?? item.revision === active.plan.revision,
+      }
     })
   }
 
   async getGeoSources(): Promise<GeoSource[]> {
-    const { plan } = await this.readConfig()
+    const { plan } = await this.readConfig(false, false)
     const { sources } = await json<{ sources: { id: string; status: string; version?: string; updatedAt?: string; countries?: string[]; sites?: string[] }[] }>('/api/geoip')
     return (sources ?? []).map((item) => {
       const source = plan.geoSources?.find(({ id }) => id === item.id)
@@ -490,30 +618,35 @@ export class HttpRouteHub implements RouteHubApi {
   }
 
   async saveSubscription(input: SubscriptionInput, baseRevision: number): Promise<void> {
-    const active = await this.readConfig(true)
-    if (active.config.revision !== baseRevision) throw new Error('Настройки изменились. Откройте форму заново.')
+    const prev = this.recent.get(baseRevision)
+    const active = await this.readConfig(true, false)
+    if (this.hasConcurrentChange(prev, baseRevision, active)) throw new Error('Настройки изменились. Откройте форму заново.')
     await json('/api/panel/subscriptions', 'PUT', { ...input, revision: active.plan.revision })
     this.cacheUntil = 0
+    this.lastApply = undefined
     this.publish('config', 'events')
   }
 
   async deleteSubscription(id: string, baseRevision: number): Promise<void> {
-    const active = await this.readConfig(true)
-    if (active.config.revision !== baseRevision) throw new Error('Настройки изменились. Откройте форму заново.')
+    const prev = this.recent.get(baseRevision)
+    const active = await this.readConfig(true, false)
+    if (this.hasConcurrentChange(prev, baseRevision, active)) throw new Error('Настройки изменились. Откройте форму заново.')
     await json('/api/panel/subscriptions', 'DELETE', { id, revision: active.plan.revision })
     this.cacheUntil = 0
+    this.lastApply = undefined
     this.publish('config', 'events')
   }
 
   async refreshSubscription(id: string, token?: string): Promise<Task> {
     if (!token) throw new Error('Сначала загрузите предпросмотр подписки.')
-    const active = await this.readConfig()
+    const active = await this.readConfig(false, false)
     const name = active.config.subscriptions.find((item) => item.id === id)?.name ?? 'Подписка'
     return this.runTask('subscription-refresh', 'Обновление подписки', name, async () => {
       try {
         return await json('/api/panel/subscriptions/refresh', 'POST', { id, token })
       } finally {
         this.cacheUntil = 0
+        this.lastApply = undefined
         this.publish('config', 'events')
       }
     })
@@ -553,7 +686,7 @@ export class HttpRouteHub implements RouteHubApi {
     if (collections.has('dns')) {
       if (base.dns.length !== 1 || config.dns.length !== 1) throw new Error('Настраивается единственный резолвер этого роутера.')
       const body = encodeDNS(config.dns[0], base.dns[0])
-      if (body.lan && !active.dns?.lanAvailable) throw new Error('Перехват DNS в локальной сети недоступен на этой установке.')
+      if (body.lan && !active.dns?.lan && !active.dns?.lanAvailable) throw new Error('Перехват DNS в локальной сети недоступен на этой установке.')
       return { path: '/api/dns', method: 'PUT', body }
     }
 
@@ -612,9 +745,10 @@ export class HttpRouteHub implements RouteHubApi {
   }
 
   async previewApply(draft: Config, baseRevision: number): Promise<ApplyPlan> {
-    const active = await this.readConfig(true)
+    const prev = this.recent.get(baseRevision)
+    const active = await this.readConfig(true, false)
     const details = this.applyDetails(draft, active, baseRevision)
-    if (active.config.revision !== baseRevision) {
+    if (this.hasConcurrentChange(prev, baseRevision, active)) {
       details.errors = ['Настройки изменились. Загрузите текущую конфигурацию и повторите проверку.']
       return details
     }
@@ -657,22 +791,24 @@ export class HttpRouteHub implements RouteHubApi {
   }
 
   async saveSettings(config: Config, baseRevision: number): Promise<Config> {
-    const active = await this.readConfig(true)
-    if (active.config.revision !== baseRevision) throw new Error('Настройки уже изменились. Повторите редактирование с новой ревизии.')
+    const prev = this.recent.get(baseRevision)
+    const active = await this.readConfig(true, false)
+    if (this.hasConcurrentChange(prev, baseRevision, active)) throw new Error('Настройки уже изменились. Повторите редактирование с новой ревизии.')
     return this.writeConfig(config, active)
   }
 
   async apply(draft: Config, baseRevision: number, opts: { mode: 'full' } | { mode: 'trial'; deviceId: string; seconds: number }): Promise<ApplyResult> {
     if (opts.mode === 'trial') return unsupported()
-    const active = await this.readConfig(true)
+    const prev = this.recent.get(baseRevision)
+    const active = await this.readConfig(true, false)
     const conflict = (current: Config): ApplyResult => ({
       ok: false, conflict: {
         serverRevision: current.revision,
-        theirChanges: this.recent.has(baseRevision) ? diffConfig(this.recent.get(baseRevision)!, current) : [],
+        theirChanges: prev ? diffConfig(prev.config, current) : [],
         by: 'RouteHub', at: now(),
       },
     })
-    if (active.config.revision !== baseRevision) return conflict(active.config)
+    if (this.hasConcurrentChange(prev, baseRevision, active)) return conflict(active.config)
     const task = newTask('apply', 'Применить настройки', 'Роутер')
     try {
       await this.writeConfig(draft, active)
@@ -681,9 +817,9 @@ export class HttpRouteHub implements RouteHubApi {
       this.publish('config')
       return { ok: true, task: complete }
     } catch (error) {
-      if (error instanceof RequestError && error.status === 409 && this.recent.has(baseRevision)) {
+      if (error instanceof RequestError && error.status === 409 && prev) {
         const current = (await this.readConfig(true)).config
-        if (current.revision !== baseRevision) return conflict(current)
+        if (current.revision !== baseRevision || prev.planRevision !== this.snapshot?.plan.revision) return conflict(current)
       }
       const failed = finalize(task, undefined, error)
       this.storeTask(failed)
@@ -698,6 +834,7 @@ export class HttpRouteHub implements RouteHubApi {
       const active = await this.readConfig(true)
       await json<LegacyPlan>('/api/panel/revisions/restore', 'POST', { revision: target, baseRevision: active.plan.revision })
       this.cacheUntil = 0
+      this.lastApply = undefined
       this.publish('config', 'topology', 'capabilities')
     })
   }
@@ -711,7 +848,7 @@ export class HttpRouteHub implements RouteHubApi {
   }
 
   async evaluate(query: TraceQuery, config?: Config): Promise<TraceResult> {
-    const active = await this.readConfig()
+    const active = await this.readConfig(false, false)
     if (config && !same(config, active.config)) throw new Error('Трассировка доступна для применённых правил.')
     const [topology, caps] = await Promise.all([this.getTopology(), this.getCapabilities()])
     const source = query.source
@@ -881,7 +1018,10 @@ export class HttpRouteHub implements RouteHubApi {
       throw new Error('Для проверки до добавления нужен профиль VLESS.')
     }
     return this.withProfileProbe(() =>
-      this.requestProfileProbe('/api/panel/profiles/import/probe', { uri: entry.uri, outbound: entry.outbound }))
+      this.requestProfileProbe('/api/panel/profiles/import/probe', {
+        uri: entry.uri,
+        outbound: entry.outbound,
+      }))
   }
 
   async replaceProfileConnection(profileId: string, key: string): Promise<Config> {
@@ -912,10 +1052,29 @@ export class HttpRouteHub implements RouteHubApi {
     const task = newTask('probe', 'Проверка профилей VPN', 'HTTPS через профиль')
     task.steps = profiles.map((id) => ({ label: labels.get(id) ?? id, state: 'pending' }))
     this.acquireProfileProbe()
+    for (const id of profiles) {
+      this.probes[id] = { state: 'pending', method: 'https' }
+    }
     this.storeTask(task)
     void this.runProfileProbes(task, profiles).catch((error: unknown) => {
-      this.storeTask(finalize(task, undefined, error instanceof Error ? error : new Error(String(error))))
-    }).finally(() => { this.profileProbeBusy = false })
+      const err = error instanceof Error ? error : new Error(String(error))
+      for (const id of profiles) {
+        if (this.probes[id]?.state === 'pending' || this.probes[id]?.state === 'probing') {
+          this.probes[id] = { state: 'untested', method: 'https', note: err.message }
+        }
+      }
+      this.storeTask(finalize(task, undefined, err))
+    }).finally(() => {
+      let reset = false
+      for (const id of profiles) {
+        if (this.probes[id]?.state === 'pending' || this.probes[id]?.state === 'probing') {
+          this.probes[id] = { state: 'untested', method: 'https' }
+          reset = true
+        }
+      }
+      this.profileProbeBusy = false
+      if (reset) this.publish('runtime')
+    })
     return task
   }
 
@@ -992,22 +1151,33 @@ export class HttpRouteHub implements RouteHubApi {
         steps[index] = { label, state }
       } else if (state === 'skipped') {
         skipped++
+        this.probes[profileId] = { state: 'untested', method: 'https', note: update.error }
         steps[index] = { label, state }
       } else {
-        const probe: ProbeResult = state === 'done' ? update.result : { state: 'untested', method: 'https', note: update.error }
+        const probe: ProbeResult = state === 'done' ? update.result : { state: 'down', method: 'https', note: update.error }
         this.probes[profileId] = probe
         results.set(profileId, probe)
-        if (probe.state === 'ok') passed++
+        const ok = probe.state === 'ok' || (probe.state === 'degraded' && probe.medianMs != null)
+        if (ok) passed++
+        const members = probe.note?.match(/Доступно (\d+) из (\d+) узлов/)
+        const latencyDetail = probe.medianMs == null
+          ? probe.note
+          : members ? `${probe.medianMs} мс · ${members[1]}/${members[2]} узлов` : `${probe.medianMs} мс`
         steps[index] = {
           label,
-          state: probe.state === 'ok' ? 'done' : 'error',
-          detail: probe.medianMs == null ? probe.note : `${probe.medianMs} мс`,
+          state: ok ? 'done' : 'error',
+          detail: latencyDetail,
         }
       }
       const running = steps.filter(({ state }) => state === 'running').length
       this.storeTask({ ...task, steps: [...steps], summary: `Проверено ${results.size} из ${profiles.length}. Одновременно проверяется: ${running}.` })
     })
 
+    for (const id of profiles) {
+      if (this.probes[id]?.state === 'pending' || this.probes[id]?.state === 'probing') {
+        this.probes[id] = { state: 'untested', method: 'https' }
+      }
+    }
     const ordered = profiles.flatMap((profileId) => {
       const result = results.get(profileId)
       return result ? [{ profileId, ...result }] : []
@@ -1020,7 +1190,7 @@ export class HttpRouteHub implements RouteHubApi {
   }
 
   async zapretCheck(service: ZapretServiceId, strategyId: string, phase: ZapretCheckResult['phase']): Promise<Task> {
-    const active = await this.readConfig(true)
+    const active = await this.readConfig(true, false)
     const selected = active.runtime?.zapret[service]
     if (!selected?.enabled || selected.strategy !== strategyId) throw new Error('Проверка применяется только к активной стратегии этого сервиса.')
     return this.runTask('zapret-check', `Проверить ${zapretName(service)}`, 'Zapret', async (): Promise<ZapretCheckResult> => {
@@ -1044,25 +1214,65 @@ export class HttpRouteHub implements RouteHubApi {
     })
   }
 
+  async saveDns(policyId: string): Promise<Config> {
+    const active = await this.readConfig(true, false)
+    const policy = active.config.dns.find(({ id }) => id === policyId)
+    if (!policy || !policy.managed) throw new Error('Этот резолвер недоступен.')
+    const body = encodeDNS({ ...policy, lan: true }, policy)
+    if (!active.dns?.lan && !active.dns?.lanAvailable) throw new Error('Перехват DNS в локальной сети недоступен на этой установке.')
+    const dns = await json<LegacyDNS>('/api/dns', 'PUT', body)
+    const next: Snapshot = { ...active, dns, config: projectConfig(active.plan, active.runtime, dns) }
+    const applied = this.remember(next).config
+    this.lastApply = { revision: applied.revision, at: now(), result: 'ok' }
+    this.publish('config', 'runtime', 'capabilities', 'events')
+    return applied
+  }
+
   async dnsCheck(policyId: string): Promise<Task> {
-    const { config, dns } = await this.readConfig(true)
+    const { dns } = await this.readConfig(true, false)
     if (!dns || policyId !== DNS_ID) throw new Error('Этот резолвер недоступен.')
+    const fingerprint = dnsFingerprint(dns)
     return this.runTask('dns-check', 'Проверить DNS', 'Резолвер RouteHub', async (): Promise<DnsCheckResult> => {
       const { servers } = await json<{ servers: CheckResponse[] }>('/api/dns/test', 'POST', {
         protocol: dns.protocol, primary: dns.primary, secondary: dns.secondary ?? '',
       })
       const primary = servers.find(({ role }) => role === 'primary')
       const fallback = servers.find(({ role }) => role === 'secondary')
+      const lan = servers.find(({ role }) => role === 'lan')
+      const lanActive = lan
+        ? (lan.status === 'ok' || lan.status === 'verified' ? true
+          : lan.status === 'unverified' || lan.status === 'canceled' ? dns.lanActive
+          : false)
+        : dns.lanActive
       const dnsProbe = (reply: CheckResponse): ProbeResult => ({ ...toProbe(reply), method: dns.protocol === 'doh' ? 'https' : 'tcp' })
       if (primary) {
+        const primaryProbe = dnsProbe(primary)
+        const fallbackProbe = fallback ? dnsProbe(fallback) : null
+        const active: Runtime['dns'][string]['active'] =
+          primaryProbe.state === 'ok' ? 'primary' : fallbackProbe?.state === 'ok' ? 'fallback' : 'none'
         this.dnsProbe = {
-          revision: config.revision,
-          result: { primary: dnsProbe(primary), fallback: fallback ? dnsProbe(fallback) : null, active: 'unknown' },
+          fingerprint,
+          result: { primary: primaryProbe, fallback: fallbackProbe, active, lanActive, error: dns.error },
+        }
+      }
+      this.cacheUntil = 0
+      const upstreamProto = dns.protocol === 'plain' ? 'UDP' : dns.protocol.toUpperCase()
+      const roleMeta = (role?: string): { label: string; proto: string } => {
+        switch (role) {
+          case 'primary': return { label: 'Основной сервер DNS', proto: upstreamProto }
+          case 'secondary': return { label: 'Резервный сервер DNS', proto: upstreamProto }
+          case 'listener': return { label: 'Локальный DNS-слушатель', proto: 'UDP' }
+          case 'lan': return { label: 'Перехват DNS для LAN', proto: 'LAN' }
+          case 'adblock': return { label: 'Фильтрация рекламы', proto: 'DNS' }
+          default: return { label: role || 'Проверка DNS', proto: upstreamProto }
         }
       }
       return {
         policyId, at: now(),
-        items: servers.map((server, index) => checkItem(server, server.role ?? String(index), server.role === 'primary' ? 'Основной сервер DNS' : 'Резервный сервер DNS', dns.protocol === 'plain' ? 'UDP' : dns.protocol.toUpperCase())),
+        items: servers.map((server, index) => {
+          const { label, proto } = roleMeta(server.role)
+          return checkItem(server, server.role ?? String(index), label, proto)
+        }),
       }
     })
   }

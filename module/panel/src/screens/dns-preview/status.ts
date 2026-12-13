@@ -23,6 +23,17 @@ export function resolverStatus(applied: DnsPolicy | undefined, runtime: Runtime 
   if (service === 'not-installed') return { tone: 'muted', label: 'Служба DNS не установлена' }
 
   const current = runtime.dns[applied.id]
+  if (service === 'degraded') {
+    if (current?.active === 'none' && failed(current.primary)) {
+      return { tone: 'bad', label: applied.fallback ? 'Основной недоступен, резерв не выбран' : 'Основной недоступен, резерва нет' }
+    }
+    const activeServer = current?.active === 'primary' ? applied.primary : current?.active === 'fallback' ? applied.fallback : undefined
+    return {
+      tone: 'warn',
+      label: 'DNS работает с ограничениями',
+      address: activeServer ? serverHost(activeServer.address) : undefined,
+    }
+  }
   if (!current) return { tone: 'muted', label: 'Нет проверки' }
   if (current.active === 'unknown') return { tone: 'muted', label: 'Активный DNS не подтверждён' }
   if (current.active === 'none') {

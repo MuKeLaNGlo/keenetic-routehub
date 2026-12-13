@@ -53,6 +53,7 @@ type LegacyNamedSet = Omit<NamedSet, 'source'>
 
 export interface LegacyPlan {
   revision: string
+  revisionNumber?: number
   panelHost?: string
   panelNetwork?: string
   defaultTarget?: string
@@ -84,6 +85,8 @@ export interface LegacyRuntime {
   xrayVersion?: string
   zapret: {
     available: boolean
+    engineStatus?: 'inactive' | 'running' | 'degraded' | 'unknown'
+    engineVersion?: string | null
     youtube: { enabled: boolean; strategy: string }
     discord: { enabled: boolean; strategy: string }
     strategies: { id: string; label: string; services: ZapretServiceId[] }[]
@@ -105,6 +108,9 @@ export interface LegacyDNS {
   lanAvailable: boolean
   lanActive: boolean
   error?: string
+  active?: 'primary' | 'fallback' | 'none' | 'unknown'
+  primaryStatus?: unknown
+  secondaryStatus?: unknown
 }
 
 export interface LegacyInventory {
@@ -378,7 +384,7 @@ export function projectConfig(plan: LegacyPlan, runtime: LegacyRuntime | null, d
       devicePolicies.push({ deviceId: id, alias, ipv4Bindings, mode: independent ? 'independent' : 'local-overrides', policyId: devicePolicyId })
     }
   }
-  const resolver = dns && (dns.enabled || dns.primary) ? {
+  const resolver = dns && (dns.enabled || dns.primary || dns.error || dns.lan) ? {
     id: DNS_ID,
     name: 'Резолвер RouteHub',
     segmentIds: segment ? [segment.id] : [],
@@ -406,7 +412,9 @@ export function projectConfig(plan: LegacyPlan, runtime: LegacyRuntime | null, d
     id, enabled: runtime.zapret[id].enabled, strategyId: runtime.zapret[id].strategy,
     segmentIds: [], failAction: inherit,
   })) : []
-  const revision = revisionKey(JSON.stringify([plan.revision, primaryProfileId, autostart, resolver, zapret, runtime?.boot]))
+  const revision = typeof plan.revisionNumber === 'number' && Number.isInteger(plan.revisionNumber) && plan.revisionNumber > 0
+    ? plan.revisionNumber
+    : 1
   return {
     revision, policies,
     segmentPolicies: segment ? [{ segmentId: segment.id, mode: 'managed', policyId: GLOBAL_ID }] : [],

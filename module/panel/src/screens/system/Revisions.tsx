@@ -120,8 +120,8 @@ export function Revisions({ compact = false }: { compact?: boolean }) {
                       <div className="min-w-0 flex-1 basis-50">
                         <div className="flex flex-wrap items-center gap-2">
                           <Mono className="text-[13px] font-semibold">r{r.revision}</Mono>
-                          {loaded === r.revision && <span className="text-[11.5px] font-medium text-ok">Действует</span>}
-                          {saved === r.revision && differs && <span className="text-[11.5px] font-medium text-muted-foreground">Сохранена</span>}
+                          {(r.active || loaded === r.revision) && <span className="text-[11.5px] font-medium text-ok">Действует</span>}
+                          {saved === r.revision && differs && !r.active && <span className="text-[11.5px] font-medium text-muted-foreground">Сохранена</span>}
                         </div>
                         <div className="mt-0.5 text-[12.5px] leading-snug [overflow-wrap:anywhere]">{r.summary}</div>
                       </div>
@@ -144,7 +144,7 @@ export function Revisions({ compact = false }: { compact?: boolean }) {
             if (!launching) closeQuery('rev')
           }}
           title={selected ? `Ревизия r${selected.revision}` : 'Ревизия не найдена'}
-          footer={selected && selected.revision !== saved && (
+          footer={selected && !selected.active && selected.revision !== saved && (
             <div className="flex flex-wrap items-center justify-end gap-2">
               {confirming ? (
                 <>
@@ -168,7 +168,7 @@ export function Revisions({ compact = false }: { compact?: boolean }) {
             <div className="space-y-3">
               <div className="flex flex-wrap gap-2">
                 <StatusBadge tone={REVISION_RESULT[selected.result].tone} icon={REVISION_RESULT[selected.result].icon}>{REVISION_RESULT[selected.result].label}</StatusBadge>
-                {selected.revision === loaded && <StatusBadge tone="ok">Действует</StatusBadge>}
+                {(selected.active || selected.revision === loaded) && <StatusBadge tone="ok">Действует</StatusBadge>}
               </div>
               <p className="text-sm font-medium [overflow-wrap:anywhere]">{selected.summary}</p>
               <div className="flex flex-wrap gap-x-3 gap-y-1 text-[12.5px] text-muted-foreground">
@@ -226,8 +226,8 @@ export function Revisions({ compact = false }: { compact?: boolean }) {
                   <RevisionRow
                     key={r.revision}
                     r={r}
-                    current={server?.revision === r.revision}
-                    loaded={runtime.data?.loadedRevision === r.revision}
+                    current={r.active ?? server?.revision === r.revision}
+                    loaded={r.active ?? runtime.data?.loadedRevision === r.revision}
                     onRollback={() => open(r.revision)}
                   />
                 ))}

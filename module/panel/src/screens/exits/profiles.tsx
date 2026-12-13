@@ -1,6 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { AnimatePresence, motion } from 'motion/react'
-import { AlertTriangle, ArrowRight, ChevronRight, Ghost, PauseCircle, Play, RefreshCw, Route, Search, Star } from 'lucide-react'
+import { Activity, AlertTriangle, ArrowRight, ChevronRight, Ghost, PauseCircle, Play, RefreshCw, Route, Search, Star } from 'lucide-react'
 import type { EngineId, Profile } from '@/api/contract'
 import { api } from '@/api'
 import { useCaps, useCanWrite, useRuntime, useTask, useTasks } from '@/state/resource'
@@ -12,7 +11,6 @@ import { TruthLadder, DraftMark } from '@/components/rh/truth'
 import { Mono, Segmented, SimpleSelect, TimeAgo, WriteButton } from '@/components/rh/controls'
 import { Coverage, CoverageLegend, CapabilityNote } from '@/components/rh/coverage'
 import { DetailSheet } from '@/components/rh/sheet'
-import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { ENGINE_LABEL, COUNTRY_FLAG, profileFormatLabel, profileFormatSummary } from '@/lib/labels'
@@ -25,15 +23,17 @@ import { ExitDisclosure } from './disclosure'
 import { ExitSettingRow } from './setting-row'
 import {
   LIFECYCLE_META,
-  TaskById,
+  ProbeProgressStrip,
   effectiveProbe,
   engineName,
   hasActiveProfileProbe,
   isPaused,
+  isVisibleProfile,
   originLabel,
   probeVerified,
   probeableProfiles,
   profileLabel,
+  referencedMissingProfiles,
   startOperation,
 } from './shared'
 
@@ -49,8 +49,11 @@ export default function ProfilesTab({ compact = false }: { compact?: boolean }) 
   const [q, setQ] = useState('')
   const [localScope, setScope] = useState<Scope>('all')
   const [subId, setSubId] = useState<string>('')
-  const [selected, setSelected] = useState<string[]>([])
   const [taskId, setTaskId] = useState<string | null>(null)
+  const [dismissedTaskId, setDismissedTaskId] = useState<string | null>(null)
+  const localTask = useTask(taskId)
+  const activeProbeTask = tasks?.find((t) => t.kind === 'probe' && (t.state === 'pending' || t.state === 'running'))
+  const progressTask = localTask ?? activeProbeTask
 
   if (!config) return null
   const needle = q.trim().toLowerCase()
@@ -58,13 +61,15 @@ export default function ProfilesTab({ compact = false }: { compact?: boolean }) 
   const scope = linkedSub ? 'subscription' : localScope
   const effSub = linkedSub || subId || config.subscriptions[0]?.id || ''
 
+  const visibleProfiles = config.profiles.filter(isVisibleProfile)
+  const missingRefs = referencedMissingProfiles(config)
   const groupsOf = (id: string) => config.exitGroups.filter((g) => g.memberIds.includes(id))
   const problems = (p: Profile) => {
     const s = effectiveProbe(p, rt).state
     return p.lifecycle !== 'active' || isPaused(p) || s === 'down' || s === 'degraded' || s === 'stale' || s === 'missing' || s === 'incompatible'
   }
 
-  const list = config.profiles.filter((p) => {
+  const list = visibleProfiles.filter((p) => {
     if (scope === 'problems' && !problems(p)) return false
     if (scope === 'subscription' && !(p.origin.type === 'subscription' && p.origin.subscriptionId === effSub)) return false
     if (!needle) return true
@@ -77,36 +82,27 @@ export default function ProfilesTab({ compact = false }: { compact?: boolean }) 
     if (primaryIndex > 0) list.unshift(...list.splice(primaryIndex, 1))
   }
 
-  const problemCount = config.profiles.filter(problems).length
+  const problemCount = visibleProfiles.filter(problems).length
   const readyProfiles = probeableProfiles(server?.profiles)
+  const readyIds = new Set(readyProfiles.map(({ id }) => id))
   const batchIds = readyProfiles.filter(({ origin }) => scope !== 'subscription' ||
     (origin.type === 'subscription' && origin.subscriptionId === effSub)).map(({ id }) => id)
-  const readyIds = new Set(readyProfiles.map(({ id }) => id))
-  const selectedIds = selected.filter((id) => readyIds.has(id))
   const probing = hasActiveProfileProbe(tasks)
-  const allSelected = list.length > 0 && list.every((p) => selected.includes(p.id))
-  const toggle = (id: string, on: boolean) => setSelected((prev) => (on ? [...new Set([...prev, id])] : prev.filter((x) => x !== id)))
 
   const probe = (ids: string[]) => {
     if (!ids.length) return
+    setDismissedTaskId(null)
     void startOperation(() => api.probeProfiles(ids), setTaskId)
   }
   const selectionActions = (
-    <div className="flex flex-wrap items-center gap-2">
-      <WriteButton
-        variant="outline" size="sm" disabled={probing || !batchIds.length}
-        reason={probing ? 'Уже идёт проверка профилей' : 'Нет сохранённых активных профилей для проверки'}
-        onClick={() => probe(batchIds)}
-      >
-        <RefreshCw aria-hidden="true" /> {scope === 'subscription' ? 'Проверить профили подписки' : 'Проверить все профили'}
-      </WriteButton>
-      <Button variant="ghost" size="sm" disabled={!list.length} onClick={() => setSelected(allSelected ? [] : list.map((p) => p.id))}>
-        {allSelected ? 'Снять выбор' : 'Выбрать все'}
-      </Button>
-      <WriteButton variant="outline" size="sm" disabled={probing || !selectedIds.length} onClick={() => probe(selectedIds)}>
-        <RefreshCw aria-hidden="true" /> Проверить выбранные{selectedIds.length ? ` (${selectedIds.length})` : ''}
-      </WriteButton>
-    </div>
+    <WriteButton
+      variant="outline" size="sm" disabled={probing || !batchIds.length}
+      reason={probing ? 'Уже идёт проверка профилей' : 'Нет сохранённых активных профилей для проверки'}
+      onClick={() => probe(batchIds)}
+    >
+      <RefreshCw className={probing ? 'motion-safe:animate-spin' : undefined} aria-hidden="true" />
+      {scope === 'subscription' ? 'Проверить подписку' : 'Проверить все'}
+    </WriteButton>
   )
 
   return (
@@ -127,7 +123,6 @@ export default function ProfilesTab({ compact = false }: { compact?: boolean }) 
               onChange={(v) => {
                 setScope(v)
                 if (linkedSub && v !== 'subscription') setQuery({ sub: null })
-                setSelected([])
               }}
               options={[
                 { value: 'all', label: 'Все' },
@@ -142,11 +137,10 @@ export default function ProfilesTab({ compact = false }: { compact?: boolean }) 
               size="sm"
               className={cn('min-w-44', compact && 'max-w-full')}
               value={effSub || null}
-              options={config.subscriptions.map((s) => ({ value: s.id, label: s.name, hint: `${count(config.profiles.filter((p) => p.origin.type === 'subscription' && p.origin.subscriptionId === s.id).length, ['профиль', 'профиля', 'профилей'])}` }))}
+              options={config.subscriptions.map((s) => ({ value: s.id, label: s.name, hint: `${count(visibleProfiles.filter((p) => p.origin.type === 'subscription' && p.origin.subscriptionId === s.id).length, ['профиль', 'профиля', 'профилей'])}` }))}
               onChange={(v) => {
                 if (linkedSub) setQuery({ sub: v })
                 setSubId(v)
-                setSelected([])
               }}
               aria-label="Подписка профилей"
             />
@@ -160,6 +154,32 @@ export default function ProfilesTab({ compact = false }: { compact?: boolean }) 
           </div>
         )}
 
+        {missingRefs.length > 0 && (
+          <Notice tone="warn" title="Есть ссылки на профили, исчезнувшие из подписки" className="mb-3">
+            <ul className="space-y-1">
+              {missingRefs.map(({ profile, usedBy }) => (
+                <li key={profile.id}>
+                  <button type="button" className="font-medium underline underline-offset-2" onClick={() => setQuery({ p: profile.id })}>
+                    {profileLabel(profile)}
+                  </button>{' '}
+                  <span className="text-muted-foreground">({usedBy.join(', ')})</span>
+                </li>
+              ))}
+            </ul>
+          </Notice>
+        )}
+
+        {progressTask && progressTask.id !== dismissedTaskId && (
+          <ProbeProgressStrip
+            task={progressTask}
+            onDismiss={() => {
+              setDismissedTaskId(progressTask.id)
+              setTaskId(null)
+            }}
+            className="mb-3"
+          />
+        )}
+
         {list.length === 0 ? (
           <EmptyState icon={<Search />} title="Ничего не найдено">
             {scope === 'problems' ? 'Среди профилей нет ни проблемных проверок, ни изменений жизненного цикла.' : 'Измените запрос, подписку или фильтр.'}
@@ -171,8 +191,8 @@ export default function ProfilesTab({ compact = false }: { compact?: boolean }) 
                 key={p.id}
                 profile={p}
                 groups={groupsOf(p.id).map((g) => g.name)}
-                selected={selected.includes(p.id)}
-                onSelect={(on) => toggle(p.id, on)}
+                canProbe={readyIds.has(p.id) && !probing}
+                onProbe={() => probe([p.id])}
                 onOpen={() => setQuery({ p: p.id })}
                 compact={compact}
               />
@@ -181,16 +201,8 @@ export default function ProfilesTab({ compact = false }: { compact?: boolean }) 
         )}
 
         {!compact && <p className="mt-2 text-[12px] text-muted-foreground">
-          {count(list.length, ['профиль', 'профиля', 'профилей'])} показано из {config.profiles.length}. «Не проверен» — это не «работает»: результат появляется только после проверки.
+          {count(list.length, ['профиль', 'профиля', 'профилей'])} показано из {visibleProfiles.length}. «Не проверен» — это не «работает»: результат появляется только после проверки.
         </p>}
-
-        <AnimatePresence>
-          {taskId && (
-            <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ type: 'spring', bounce: 0, duration: 0.35 }} className="mt-4">
-              <TaskById id={taskId} />
-            </motion.div>
-          )}
-        </AnimatePresence>
 
         {!compact && <p className="mt-4 text-[12.5px] leading-relaxed text-muted-foreground">
           Импорт ссылки или текста: <a className="text-foreground underline-offset-2 hover:underline" href={href('/exits', { import: '1' })}>добавить профиль вручную</a>{' '}
@@ -206,7 +218,7 @@ export default function ProfilesTab({ compact = false }: { compact?: boolean }) 
 
 /* ═══════════════════════ строка списка ═══════════════════════ */
 
-function ProfileRow({ profile: p, groups, selected, onSelect, onOpen, compact }: { profile: Profile; groups: string[]; selected: boolean; onSelect: (on: boolean) => void; onOpen: () => void; compact: boolean }) {
+function ProfileRow({ profile: p, groups, canProbe, onProbe, onOpen, compact }: { profile: Profile; groups: string[]; canProbe: boolean; onProbe: () => void; onOpen: () => void; compact: boolean }) {
   const { config, server } = useDraft()
   const { data: rt } = useRuntime()
   const change = useDrafted('profiles', p.id)
@@ -216,13 +228,31 @@ function ProfileRow({ profile: p, groups, selected, onSelect, onOpen, compact }:
   const paused = isPaused(p)
   const isPrimary = config.primaryProfileId === p.id
   const primarySaved = server?.primaryProfileId === p.id
+  const rowProbing = probe.state === 'probing' || probe.state === 'pending'
+  const probeBtn = (
+    <WriteButton
+      size="icon-sm"
+      variant="ghost"
+      className="size-8 shrink-0"
+      disabled={!canProbe || rowProbing}
+      reason={rowProbing ? 'Проверка выполняется' : 'Профиль нельзя проверить сейчас'}
+      aria-label={`Проверить «${profileLabel(p)}»`}
+      title={probe.note ?? `Проверить «${profileLabel(p)}»`}
+      onClick={(e) => {
+        e.stopPropagation()
+        onProbe()
+      }}
+    >
+      {rowProbing ? <RefreshCw className="size-3.5 motion-safe:animate-spin" aria-hidden="true" /> : <Activity className="size-3.5" aria-hidden="true" />}
+    </WriteButton>
+  )
   if (compact) return (
-    <div className={cn('flex min-w-0 items-center gap-1.5 px-3', selected ? 'bg-draft/4' : 'bg-card')}>
-      <Checkbox className="shrink-0" checked={selected} onCheckedChange={(value) => onSelect(value === true)} aria-label={`Выбрать профиль «${profileLabel(p)}» для проверки`} />
+    <div className="flex min-w-0 items-center gap-1 bg-card px-2 py-0.5">
       <button type="button" aria-haspopup="dialog" onClick={onOpen} className="flex min-h-13 min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-ring">
         <span className="min-w-0 flex-1">
           <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
             <span className="min-w-0 text-[13px] font-medium [overflow-wrap:anywhere]">{profileLabel(p)}</span>
+            {p.xrayGroup && <StatusBadge tone="info">Авто{p.groupSize ? ` · ${p.groupSize}` : ''}</StatusBadge>}
             {primarySaved && <StatusBadge tone="ok">Основной</StatusBadge>}
             {isPrimary && !primarySaved && <StatusBadge tone="draft">Основной в черновике</StatusBadge>}
             <DraftMark change={change} />
@@ -231,19 +261,14 @@ function ProfileRow({ profile: p, groups, selected, onSelect, onOpen, compact }:
             {profileFormatSummary(p)}{paused ? ' · На паузе' : ''}
           </span>
         </span>
-        <span className="shrink-0 text-[12px]"><ProbeBadge probe={probe} compact /></span>
+        <span className="shrink-0 text-[12px]" title={probe.note}><ProbeBadge probe={probe} compact /></span>
         <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
       </button>
+      {probeBtn}
     </div>
   )
   return (
-    <div className={cn('flex items-center gap-2 px-3 py-2.5', selected ? 'bg-draft/4' : 'bg-card')}>
-      <Checkbox
-        className="shrink-0"
-        checked={selected}
-        onCheckedChange={(v) => onSelect(v === true)}
-        aria-label={`Выбрать профиль «${profileLabel(p)}» для проверки`}
-      />
+    <div className="flex items-center gap-2 bg-card px-3 py-2.5">
       <button type="button" onClick={onOpen} className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1.5 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/50 sm:flex-nowrap">
         <span className="w-5 shrink-0 text-center text-[16px] leading-none" aria-hidden>
           {COUNTRY_FLAG[p.country] ?? '🏳️'}
@@ -251,6 +276,7 @@ function ProfileRow({ profile: p, groups, selected, onSelect, onOpen, compact }:
         <div className="min-w-0 flex-1 max-sm:basis-[calc(100%-2rem)]">
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
             <span className="truncate text-[14px] font-medium">{profileLabel(p)}</span>
+            {p.xrayGroup && <StatusBadge tone="info">Авто{p.groupSize ? ` · ${p.groupSize}` : ''}</StatusBadge>}
             <DraftMark change={change} />
             {isPrimary && (
               <StatusBadge tone="ok" icon={<Star />}>
@@ -292,10 +318,11 @@ function ProfileRow({ profile: p, groups, selected, onSelect, onOpen, compact }:
             </div>
           )}
         </div>
-        <div className="shrink-0 max-sm:basis-full max-sm:pl-8">
-          <ProbeBadge probe={probe} />
+        <div className="shrink-0 max-sm:basis-full max-sm:pl-8" title={probe.note}>
+          <ProbeBadge probe={probe} compact />
         </div>
       </button>
+      {probeBtn}
     </div>
   )
 }
@@ -430,7 +457,7 @@ function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boo
             ['Движок', <EngineChip profile={p} />],
             ...(compact ? [['Причина выбора', p.adapter.reason] as [string, string]] : []),
             ['Происхождение', originLabel(p, config)],
-            ['Проверка', <ProbeBadge probe={probe} />],
+            ['Проверка', <span className="inline-flex flex-wrap items-center gap-2"><ProbeBadge probe={probe} />{probe.note && <span className="text-xs text-muted-foreground">{probe.note}</span>}</span>],
             ['Теги', p.tags.length ? p.tags.join(', ') : '—'],
           ]}
         />
@@ -440,12 +467,24 @@ function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boo
 
   const host = (
     <>
-      <Section title="Сервер" description="Адрес показан в маскированном виде: ключи, UUID и параметры обфускации не передаются в панель.">
+      <Section
+        title="Сервер"
+        description={p.xrayGroup
+          ? 'Автоматический балансировщик Xray по узлам подписки.'
+          : 'Адрес показан в маскированном виде: ключи, UUID и параметры обфускации не передаются в панель.'}
+      >
         <Panel className="px-3.5 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <Mono>{p.server}</Mono>
-            <StatusBadge tone="muted">секрет скрыт</StatusBadge>
-          </div>
+          {p.xrayGroup ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
+              <span className="font-medium">Балансировщик Xray{p.groupSize ? ` · ${p.groupSize} узлов` : ''}</span>
+              <StatusBadge tone="info">Авто · {p.groupSize ?? '—'}</StatusBadge>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Mono>{p.server}</Mono>
+              <StatusBadge tone="muted">секрет скрыт</StatusBadge>
+            </div>
+          )}
           {p.origin.type === 'subscription' && (
             <div className="mt-1.5 text-[12px] text-muted-foreground">
               Устойчивый ключ источника: <Mono>{p.origin.upstreamKey.replace(/[^:]+$/, '••••')}</Mono> — по нему сопоставляются переименования.
@@ -690,6 +729,7 @@ function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boo
           {primaryInDraft && <StatusBadge tone="draft">Основной в черновике</StatusBadge>}
           {!!change && <StatusBadge tone="draft">Черновик</StatusBadge>}
         </div>
+        {probe.note && <p className="text-xs text-muted-foreground">{probe.note}</p>}
         {availability && <p className="text-xs text-muted-foreground">{availability}{paused && <> до <TimeAgo at={p.pausedUntil} /></>}</p>}
         {p.lifecycle === 'ambiguous-replacement' && <p className="text-xs text-warn">Выберите замену в предпросмотре подписки.</p>}
         <div className="flex flex-wrap items-center gap-2">
@@ -704,7 +744,7 @@ function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boo
         </div>
         {!persisted && <p className="text-xs text-muted-foreground">Измерение доступно после применения профиля.</p>}
       </Panel>
-      {taskId && <TaskById id={taskId} />}
+      {measureTask && <ProbeProgressStrip task={measureTask} onDismiss={() => setTaskId(null)} />}
       <Panel className="divide-y divide-border">
         <ExitSettingRow label="Псевдоним" value={p.alias || 'Не задан'} open={can && openSetting === 'alias'} onToggle={() => toggleSetting('alias')}>
           {name}

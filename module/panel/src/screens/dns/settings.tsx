@@ -7,6 +7,7 @@ import { SavingSwitch } from '@/components/ui/switch'
 import { Button } from '@/components/ui/button'
 import { Mono, SimpleSelect } from '@/components/rh/controls'
 import { Rows } from '@/components/rh/layout'
+import { isValidDomain } from '@/lib/dnsAddress'
 import { useDraft } from '@/state/draft'
 import { useCanWrite, useCaps } from '@/state/resource'
 import { cn } from '@/lib/utils'
@@ -48,6 +49,8 @@ export function ListEditor({
   items,
   placeholder,
   disabled,
+  normalize,
+  validate,
   onAdd,
   onRemove,
   compact = false,
@@ -57,17 +60,49 @@ export function ListEditor({
   items: string[]
   placeholder: string
   disabled: boolean
-  onAdd: (value: string) => void
-  onRemove: (value: string) => void
+  normalize?: (value: string) => string
+  validate?: (value: string) => string | null
+  onAdd: (value: string) => Promise<boolean> | boolean | void
+  onRemove: (value: string) => Promise<boolean> | boolean | void
   compact?: boolean
 }) {
   const [value, setValue] = useState('')
-  const add = () => {
-    const v = value.trim()
-    if (!v) return
-    onAdd(v)
-    setValue('')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const add = async () => {
+    const trimmed = value.trim()
+    if (!trimmed || saving || disabled) return
+    const next = normalize ? normalize(trimmed) : trimmed
+    const validationError = validate?.(next)
+    if (validationError) {
+      setError(validationError)
+      return
+    }
+    if (items.some((item) => item.toLowerCase() === next.toLowerCase())) {
+      setError('Уже есть в списке')
+      return
+    }
+    setSaving(true)
+    setError(null)
+    try {
+      const ok = await onAdd(next)
+      if (ok !== false) setValue('')
+    } finally {
+      setSaving(false)
+    }
   }
+
+  const remove = async (item: string) => {
+    if (saving || disabled) return
+    setSaving(true)
+    try {
+      await onRemove(item)
+    } finally {
+      setSaving(false)
+    }
+  }
+
   return (
     <div className={cn('space-y-2 bg-card', compact ? 'px-3.5 py-2.5' : 'px-4 py-3')}>
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
@@ -83,8 +118,8 @@ export function ListEditor({
                 <Mono className={cn('text-[12px]', compact && 'min-w-0 [overflow-wrap:anywhere]')}>{item}</Mono>
                 <button
                   type="button"
-                  disabled={disabled}
-                  onClick={() => onRemove(item)}
+                  disabled={disabled || saving}
+                  onClick={() => void remove(item)}
                   aria-label={`Убрать «${item}»`}
                   className={cn('pressable inline-flex size-5 items-center justify-center rounded-full text-muted-foreground outline-none hover:bg-background hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-40', compact && 'shrink-0')}
                 >
@@ -99,14 +134,26 @@ export function ListEditor({
         className="flex gap-2"
         onSubmit={(e) => {
           e.preventDefault()
-          add()
+          void add()
         }}
       >
-        <Input value={value} onChange={(e) => setValue(e.target.value)} placeholder={placeholder} disabled={disabled} aria-label={`Добавить в «${label}»`} className="h-8 max-w-72" />
-        <Button type="submit" variant="outline" size="sm" disabled={disabled || !value.trim()}>
-          Добавить
+        <Input
+          value={value}
+          onChange={(e) => {
+            setValue(e.target.value)
+            if (error) setError(null)
+          }}
+          placeholder={placeholder}
+          disabled={disabled || saving}
+          aria-invalid={error ? true : undefined}
+          aria-label={`Добавить в «${label}»`}
+          className="h-8 max-w-72"
+        />
+        <Button type="submit" variant="outline" size="sm" disabled={disabled || saving || !value.trim()}>
+          {saving ? 'Сохраняем…' : 'Добавить'}
         </Button>
       </form>
+      {error && <p role="alert" className="text-[12px] text-bad">{error}</p>}
     </div>
   )
 }
@@ -115,8 +162,11 @@ export function PolicySettings({ policy, compact = false, disabled = false }: { 
   const { edit } = useDraft()
   const canWrite = useCanWrite()
   const { data: caps } = useCaps()
+  const [savingList, setSavingList] = useState(false)
   const editable = canWrite && policy.managed && !disabled
   const dnsLAN = caps?.features?.dnsLAN
+  const lanChecked = policy.lan ?? false
+  const filteringEnabled = policy.filteringEnabled ?? policy.blocklists.length > 0
 
   const mutate = (label: string, update: (target: DnsPolicy) => void) =>
     edit(`DNS «${policy.name}»: ${label}`, (draft) => {
@@ -139,15 +189,15 @@ export function PolicySettings({ policy, compact = false, disabled = false }: { 
         compact={compact}
         label="Подключить домашнюю сеть"
         hint="Использовать резолвер RouteHub для DNS-запросов клиентов в управляемой сети."
-        disabled={!editable || !dnsLAN?.available}
-        disabledReason={dnsLAN?.reason}
-        checked={policy.lan ?? false}
+        disabled={!editable || (!dnsLAN?.available && !lanChecked)}
+        disabledReason={!dnsLAN?.available && !lanChecked ? dnsLAN?.reason : undefined}
+        checked={lanChecked}
         onChange={(on) => mutate(on ? 'резолвер подключён к LAN' : 'резолвер отключён от LAN', (target) => { target.lan = on })}
       />}
       <ToggleRow
         compact={compact}
         label="Кэш DNS"
-        hint={compact ? undefined : 'Повторные запросы берутся из кэша роутера. Отключение сбрасывает кэш и увеличивает время ответа.'}
+        hint={compact ? 'Ускоряет повторные запросы. Отключение сбрасывает кэш.' : 'Повторные запросы берутся из кэша роутера. Отключение сбрасывает кэш и увеличивает время ответа.'}
         disabled={!editable}
         checked={policy.cache}
         onChange={(on) => mutate(on ? 'кэш включён' : 'кэш выключен', (target) => { target.cache = on })}
@@ -157,7 +207,7 @@ export function PolicySettings({ policy, compact = false, disabled = false }: { 
           compact
           label="Блокировка рекламы через DNS"
           hint="Фильтрация доменов по спискам с учётом исключений."
-          checked={policy.filteringEnabled ?? policy.blocklists.length > 0}
+          checked={filteringEnabled}
           disabled={!editable}
           onChange={(on) => mutate(on ? 'DNS-фильтрация включена' : 'DNS-фильтрация выключена', (target) => { target.filteringEnabled = on })}
         />
@@ -170,32 +220,47 @@ export function PolicySettings({ policy, compact = false, disabled = false }: { 
         placeholder="Название списка"
         disabled={!editable}
         onAdd={(value) => mutate(`добавлен список «${value}»`, (target) => {
-          if (!target.blocklists.includes(value)) target.blocklists.push(value)
+          if (!target.blocklists.some((item) => item.toLowerCase() === value.toLowerCase())) target.blocklists.push(value)
         })}
         onRemove={(value) => mutate(`удалён список «${value}»`, (target) => { target.blocklists = target.blocklists.filter((item) => item !== value) })}
       /> : <div className={cn('space-y-2 bg-card', compact ? 'px-3.5 py-2.5' : 'px-4 py-3')}>
-        <div className="text-[13px] font-medium">Список блокировки</div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-[13px] font-medium">Список блокировки</div>
+          {savingList && <span role="status" className="text-xs text-muted-foreground">Сохраняем…</span>}
+        </div>
         <SimpleSelect
           aria-label="Список блокировки"
           value={policy.blocklists[0] ?? 'normal'}
-          disabled={!editable}
+          disabled={!editable || !filteringEnabled || savingList}
           options={[
             { value: 'normal', label: 'HaGeZi Multi Normal' },
             { value: 'pro', label: 'HaGeZi Multi Pro mini' },
             { value: 'proplus', label: 'HaGeZi Multi Pro++ mini' },
           ]}
-          onChange={(value) => mutate('выбран список блокировок', (target) => { target.blocklists = [value] })}
+          onChange={async (value) => {
+            setSavingList(true)
+            try {
+              await mutate('выбран список блокировок', (target) => { target.blocklists = [value] })
+            } finally {
+              setSavingList(false)
+            }
+          }}
         />
+        {!filteringEnabled && (
+          <p className="text-[12px] text-muted-foreground">Включите блокировку рекламы выше, чтобы выбрать список.</p>
+        )}
       </div>}
       <ListEditor
         compact={compact}
         label="Исключения"
-        hint={compact ? undefined : 'Имена, которые не блокируются и не перехватываются даже при включённых списках. Нужны для банков и госуслуг — иначе DNS блокирует сам себя.'}
+        hint={compact ? 'Домены без фильтрации (например, банки и госуслуги).' : 'Имена, которые не блокируются и не перехватываются даже при включённых списках. Нужны для банков и госуслуг — иначе DNS блокирует сам себя.'}
         items={policy.exceptions}
         placeholder="example.ru"
         disabled={!editable}
+        normalize={(v) => v.trim().replace(/\.$/, '').toLowerCase()}
+        validate={(v) => isValidDomain(v) ? null : 'Укажите домен без схемы, звёздочки и пути, например example.ru'}
         onAdd={(value) => mutate(`добавлено исключение «${value}»`, (target) => {
-          if (!target.exceptions.includes(value)) target.exceptions.push(value)
+          if (!target.exceptions.some((item) => item.toLowerCase() === value.toLowerCase())) target.exceptions.push(value)
         })}
         onRemove={(value) => mutate(`удалено исключение «${value}»`, (target) => { target.exceptions = target.exceptions.filter((item) => item !== value) })}
       />

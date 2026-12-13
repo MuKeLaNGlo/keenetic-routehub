@@ -9,7 +9,7 @@ import { EmptyState, Notice, Page, Panel, SkeletonBlock } from '@/components/rh/
 import { PreviewHeader } from '@/components/rh/preview-header'
 import { SettingDisclosure } from '@/components/rh/setting-disclosure'
 import { DetailSheet } from '@/components/rh/sheet'
-import { StatusDot, type Tone } from '@/components/rh/status'
+import { SERVICE, StatusDot, type Tone } from '@/components/rh/status'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -39,9 +39,9 @@ function serviceStatus(
   if (runtime.engine !== 'running') return { tone: 'bad', label: 'Сбой обработки', fallback: true }
   if (runtime.payloadCheck === 'down') return { tone: 'bad', label: 'Проверка не проходит', detail: runtime.effective }
   if (runtime.payloadCheck === 'degraded') return { tone: 'warn', label: 'Работает частично', detail: runtime.effective.replace(/^Zapret · /, '') }
-  if (!runtime.packetsSeen) return { tone: 'muted', label: 'Пакеты пока не видны' }
+  if (!runtime.packetsSeen) return { tone: 'muted', label: 'HTTPS ещё не подтверждён' }
   if (runtime.payloadCheck !== 'ok') return { tone: 'info', label: 'Пакеты видны', detail: 'Доступность отдельных функций ещё не подтверждена' }
-  return { tone: 'ok', label: 'Работает' }
+  return { tone: 'ok', label: 'HTTPS подтверждён' }
 }
 
 export default function ZapretPreview() {
@@ -66,6 +66,7 @@ export default function ZapretPreview() {
   const editable = Boolean(config && !serverConfig.error && caps.data?.access === 'write' && !unavailable && !stale)
   const revisionMismatch = Boolean(runtime.data && config && runtime.data.loadedRevision !== config.revision)
   const current = stale || serverConfig.error || revisionMismatch ? undefined : runtime.data
+  const engine = current?.services.zapret
   const segments = topology.data?.segments ?? []
   const managed = segments.filter((segment) => segment.state !== 'removed' && segment.routable.available
     && config?.segmentPolicies.some((policy) => policy.segmentId === segment.id && policy.mode === 'managed'))
@@ -127,7 +128,17 @@ export default function ZapretPreview() {
 
   return (
     <Page className="@container pb-24 md:pb-14">
-      <PreviewHeader title="Zapret" actions={readOnly && <ReadOnlyHint />} />
+      <PreviewHeader title="Zapret 2" actions={
+        <>
+          {engine && (
+            <span className="inline-flex items-center gap-1.5 text-sm text-muted-foreground">
+              <StatusDot tone={SERVICE[engine.state].tone} />
+              {[engine.detail, SERVICE[engine.state].label].filter(Boolean).join(' · ')}
+            </span>
+          )}
+          {readOnly && <ReadOnlyHint />}
+        </>
+      } />
 
       <div className="space-y-3">
         {caps.data && <CapabilityNote availability={caps.data.zapret}>Zapret недоступен на этом роутере</CapabilityNote>}
@@ -290,6 +301,11 @@ export default function ZapretPreview() {
             <TabsContent value="checks" className="space-y-3">
               {caps.data && <CapabilityNote availability={caps.data.zapret}>Проверки Zapret недоступны</CapabilityNote>}
               {stale && <p className="text-[12.5px] text-muted-foreground">Для запуска проверки нужна связь с роутером.</p>}
+              {!isDemo && <p className="text-[12.5px] text-muted-foreground">
+                Проверяется HTTPS. {selected.id === 'discord'
+                  ? 'Для проверки голоса нужен звонок в Discord.'
+                  : 'Для проверки воспроизведения запустите видео на клиенте.'}
+              </p>}
               <Panel className="overflow-hidden">{strategyConfiguration('checks')}</Panel>
               <StrategyChecks
                 key={selected.id}

@@ -7,6 +7,7 @@ import { useRoute, href, sectionPaths } from '@/state/router'
 import { useCaps, useRuntime } from '@/state/resource'
 import { useDraft } from '@/state/draft'
 import { useSettingsSaving } from '@/state/live-config'
+import { referencedMissingProfiles } from '@/screens/exits/shared'
 import { StatusDot, type Tone } from '@/components/rh/status'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { TimeAgo } from '@/components/rh/controls'
@@ -25,12 +26,19 @@ import { MobileTabBar, MoreMenu, Sidebar, type NavBadges } from './Navigation'
 
 function useNavBadges(): NavBadges {
   const { data: rt } = useRuntime()
+  const { config } = useDraft()
   if (!rt) return {}
   const out: NavBadges = {}
   const groups = Object.values(rt.groups)
+  const hasReferencedMissing = config
+    ? referencedMissingProfiles(config).length > 0
+    : Object.values(rt.profiles).some((p) => p.state === 'missing')
   if (groups.some((g) => g.state === 'failed')) out[sectionPaths['/exits']] = { tone: 'bad', label: 'Отказ группы выходов' }
-  else if (groups.some((g) => g.state === 'degraded') || Object.values(rt.profiles).some((p) => p.state === 'missing'))
-    out[sectionPaths['/exits']] = { tone: 'warn', label: 'Есть переключения или исчезнувшие профили' }
+  else if (groups.some((g) => g.state === 'degraded') || hasReferencedMissing)
+    out[sectionPaths['/exits']] = {
+      tone: 'warn',
+      label: hasReferencedMissing ? 'Есть ссылки на исчезнувшие профили' : 'Есть переключения в группах выходов',
+    }
   if (rt.services.dns.state !== 'running') out[sectionPaths['/dns']] = { tone: 'warn', label: rt.services.dns.label }
   if (rt.services.zapret.state === 'failed') out[sectionPaths['/zapret']] = { tone: 'bad', label: rt.services.zapret.label }
   else if (rt.services.zapret.state !== 'running') out[sectionPaths['/zapret']] = { tone: 'warn', label: rt.services.zapret.label }

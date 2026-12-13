@@ -81,6 +81,8 @@ const FIELD_LABEL: Record<string, string> = {
   fallback: 'резервный сервер',
   fallbackDirectAllowed: 'прямой резерв',
   cache: 'кэш',
+  filteringEnabled: 'DNS-фильтрация',
+  lan: 'перехват DNS в LAN',
   blocklists: 'списки блокировки',
   exceptions: 'исключения',
   routeAction: 'маршрут',
