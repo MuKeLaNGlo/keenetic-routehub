@@ -144,3 +144,55 @@ impl Capture {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn capture_refresh_invokes_redirect_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("invoked");
+        let helper = dir.path().join("routehub-redirect-tcp");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&helper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&helper, perms).unwrap();
+
+        let capture = Capture {
+            helper,
+            interface: "br0".into(),
+            source: "192.168.10.0/24".into(),
+            listener: "192.168.10.1".into(),
+            port: "18954".into(),
+            mode: Mode::Redirect,
+        };
+        capture.refresh().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "refresh");
+    }
+
+    #[test]
+    fn redirect_tcp_noquic_mock_iptables_lifecycle() {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../module/tests/redirect_tcp_noquic.sh");
+        assert!(script.is_file(), "missing test script {}", script.display());
+        let output = std::process::Command::new("sh")
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "redirect_tcp_noquic.sh failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

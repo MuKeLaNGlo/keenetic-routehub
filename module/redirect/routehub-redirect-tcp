@@ -1,29 +1,49 @@
 #!/bin/sh
 set -eu
-PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PATH=${ROUTEHUB_REDIRECT_TCP_PATH:-/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin}
 export PATH
 umask 077
 
-run=/opt/var/run
+run=${ROUTEHUB_REDIRECT_TCP_RUN:-/opt/var/run}
+proc=${ROUTEHUB_REDIRECT_TCP_PROC:-/proc}
 state=$run/routehub-redirect-tcp.active
 lock=$run/routehub-transparent.lock
 chain=RH_TCP_REDIRECT
 guard=RH_TCP_REDIRECT_IN
+noquic=RH_TCP_NOQUIC
+bypass_ips=${bypass_ips:-}
 
 nat() { iptables -w -t nat "$@"; }
 filter() { iptables -w -t filter "$@"; }
 
 owner_stamp() {
-    awk '{sub(/^.*\) /,""); if ($1!="Z" && $20 ~ /^[0-9]+$/) print $20}' "/proc/$1/stat" 2>/dev/null || true
+    awk '{sub(/^.*\) /,""); if ($1!="Z" && $20 ~ /^[0-9]+$/) print $20}' "$proc/$1/stat" 2>/dev/null || true
+}
+
+normalize_bypass_ips() {
+    printf '%s' "${bypass_ips:-}" | tr ', \t\r\n' '     ' | awk '{
+        for (i = 1; i <= NF; i++) {
+            if (out != "") out = out ","
+            out = out $i
+        }
+    } END { printf "%s", out }'
 }
 
 read_state() {
-    read -r interface source listener port owner stamp phase < "$state"
+    state_bypass=
+    read -r interface source listener port owner stamp phase state_bypass < "$state"
+    bypass_ips=${bypass_ips:-${state_bypass:-}}
 }
 
 write_state() {
+    saved_bypass=$(normalize_bypass_ips)
     pending=$(mktemp "$run/.routehub-redirect-tcp.XXXXXX") || return 1
-    if ! printf '%s %s %s %s %s %s %s\n' "$interface" "$source" "$listener" "$port" "$owner" "$stamp" "$1" > "$pending" ||
+    if [ -n "$saved_bypass" ]; then
+        state_line="$interface $source $listener $port $owner $stamp $1 $saved_bypass"
+    else
+        state_line="$interface $source $listener $port $owner $stamp $1"
+    fi
+    if ! printf '%s\n' "$state_line" > "$pending" ||
         ! mv -f "$pending" "$state"; then
         rm -f "$pending"
         return 1
@@ -64,10 +84,10 @@ valid_scope() {
 
 listener_ready() {
     owner_alive || return 1
-    engine_owner=$(awk '{sub(/^.*\) /,""); print $2}' "/proc/$1/stat" 2>/dev/null) || return 1
+    engine_owner=$(awk '{sub(/^.*\) /,""); print $2}' "$proc/$1/stat" 2>/dev/null) || return 1
     [ "$engine_owner" = "$owner" ] || return 1
     endpoint=$(printf '%s\n' "$listener" | awk -F. -v p="$port" '{printf "%02X%02X%02X%02X:%04X",$4,$3,$2,$1,p}')
-    links=$(ls -l "/proc/$1/fd" 2>/dev/null) || return 1
+    links=$(ls -l "$proc/$1/fd" 2>/dev/null) || return 1
     printf '%s\n' "$links" | awk -v endpoint="$endpoint" '
         FNR==NR {
             if (match($0,/socket:\[[0-9]+\]$/)) owned[substr($0,RSTART+8,RLENGTH-9)]=1
@@ -75,7 +95,7 @@ listener_ready() {
         }
         $2==endpoint && $4=="0A" && $10 in owned {seen=1}
         END {if (!seen) exit 1}
-    ' - "/proc/$1/net/tcp" 2>/dev/null
+    ' - "$proc/$1/net/tcp" 2>/dev/null
 }
 
 guard_anchor() {
@@ -86,6 +106,12 @@ guard_anchor() {
 guard_allow() {
     operation=$1; shift
     filter "$operation" "$guard" "$@" -i "$interface" -s "$source" -p tcp         -m conntrack --ctstate DNAT --ctdir ORIGINAL ! --ctorigdst "$listener" -j ACCEPT
+}
+
+guard_ready() {
+    filter -C "$guard" -j DROP >/dev/null 2>&1 &&
+        guard_allow -C >/dev/null 2>&1 &&
+        guard_anchor -C >/dev/null 2>&1
 }
 
 guard_attach() {
@@ -104,9 +130,150 @@ guard_attach() {
     fi
 }
 
+noquic_anchor() {
+    operation=$1; shift
+    filter "$operation" FORWARD "$@" -i "$interface" -s "$source" -p udp --dport 443 -j "$noquic"
+}
+
+noquic_detach_jumps() {
+    while noquic_anchor -C >/dev/null 2>&1; do
+        noquic_anchor -D || return 1
+    done
+    rules=$(filter -S FORWARD 2>/dev/null) || return 0
+    noglob=0
+    case $- in *f*) noglob=1 ;; esac
+    set -f
+    old_ifs=$IFS
+    IFS='
+'
+    for line in $rules; do
+        case "$line" in
+            "-A FORWARD "*" -j $noquic"|"-A FORWARD "*" -j $noquic "*|"-A FORWARD -j $noquic"|"-A FORWARD -j $noquic "*)
+                IFS=$old_ifs
+                if ! filter -D FORWARD ${line#-A FORWARD }; then
+                    [ "$noglob" = 1 ] || set +f
+                    return 1
+                fi
+                IFS='
+'
+                ;;
+        esac
+    done
+    IFS=$old_ifs
+    [ "$noglob" = 1 ] || set +f
+}
+
+noquic_detach() {
+    noquic_detach_jumps || return 1
+    if filter -S "$noquic" >/dev/null 2>&1; then
+        filter -F "$noquic" || return 1
+        filter -X "$noquic" || return 1
+    fi
+}
+
+noquic_chain_ready() {
+    filter -S "$noquic" >/dev/null 2>&1 || return 1
+    for address in 10.0.0.0/8 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 255.255.255.255/32; do
+        filter -C "$noquic" -d "$address" -j RETURN >/dev/null 2>&1 || return 1
+    done
+    if [ -n "${bypass_ips:-}" ]; then
+        noglob=0
+        case $- in *f*) noglob=1 ;; esac
+        set -f
+        old_ifs=$IFS
+        IFS=', 	
+'
+        for address in $bypass_ips; do
+            [ -n "$address" ] || continue
+            IFS=$old_ifs
+            if ! filter -C "$noquic" -d "$address" -j RETURN >/dev/null 2>&1; then
+                [ "$noglob" = 1 ] || set +f
+                return 1
+            fi
+            IFS=', 	
+'
+        done
+        IFS=$old_ifs
+        [ "$noglob" = 1 ] || set +f
+    fi
+    filter -C "$noquic" -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable >/dev/null 2>&1 ||
+        filter -C "$noquic" -p udp --dport 443 -j DROP >/dev/null 2>&1
+}
+
+noquic_anchored_first() {
+    forward_rules=$(filter -S FORWARD 2>/dev/null) || return 1
+    printf '%s\n' "$forward_rules" | awk -v target="$noquic" '
+        /^-A FORWARD / {
+            idx++
+            if ($NF == target && $(NF-1) == "-j") {
+                hits++
+                if (idx == 1) first=1
+            }
+        }
+        END { exit !(hits == 1 && first == 1) }
+    '
+}
+
+noquic_ready() {
+    noquic_chain_ready &&
+        noquic_anchor -C >/dev/null 2>&1 &&
+        noquic_anchored_first
+}
+
+noquic_attach() {
+    if ! noquic_chain_ready; then
+        if ! filter -S "$noquic" >/dev/null 2>&1; then
+            filter -N "$noquic" || return 1
+        fi
+        filter -F "$noquic" || return 1
+        for address in 10.0.0.0/8 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 255.255.255.255/32; do
+            filter -A "$noquic" -d "$address" -j RETURN || return 1
+        done
+        if [ -n "${bypass_ips:-}" ]; then
+            noglob=0
+            case $- in *f*) noglob=1 ;; esac
+            set -f
+            old_ifs=$IFS
+            IFS=', 	
+'
+            for address in $bypass_ips; do
+                [ -n "$address" ] || continue
+                IFS=$old_ifs
+                if ! filter -C "$noquic" -d "$address" -j RETURN >/dev/null 2>&1; then
+                    if ! filter -A "$noquic" -d "$address" -j RETURN; then
+                        [ "$noglob" = 1 ] || set +f
+                        return 1
+                    fi
+                fi
+                IFS=', 	
+'
+            done
+            IFS=$old_ifs
+            [ "$noglob" = 1 ] || set +f
+        fi
+        if ! filter -A "$noquic" -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; then
+            filter -A "$noquic" -p udp --dport 443 -j DROP || return 1
+        fi
+    fi
+    if ! { noquic_anchor -C >/dev/null 2>&1 && noquic_anchored_first; }; then
+        noquic_detach_jumps || return 1
+        noquic_anchor -I 1 || return 1
+    fi
+}
+
+filter_ensure() {
+    guard_attach || return 1
+    noquic_attach
+}
+
 nat_anchor() {
     operation=$1; shift
     nat "$operation" PREROUTING "$@" -i "$interface" -s "$source" -p tcp -j "$chain"
+}
+
+nat_ready() {
+    nat_anchor -C >/dev/null 2>&1 &&
+        nat -C "$chain" -p tcp -j DNAT --to-destination "$listener:$port" >/dev/null 2>&1
 }
 
 competing_proxy() {
@@ -119,8 +286,7 @@ nat_attach() {
         nat_detach && purge_redirected_flows
         return 1
     fi
-    if nat_anchor -C >/dev/null 2>&1 &&
-        nat -C "$chain" -p tcp -j DNAT --to-destination "$listener:$port" >/dev/null 2>&1; then
+    if nat_ready; then
         return 0
     fi
     nat_detach || return 1
@@ -157,6 +323,7 @@ purge_redirected_flows() {
 
 cleanup() {
     nat_detach || return 1
+    noquic_detach || return 1
     if [ "$phase" = active ]; then purge_redirected_flows; fi
     while guard_anchor -C >/dev/null 2>&1; do
         guard_anchor -D || return 1
@@ -172,8 +339,23 @@ action=${1:-}
 if [ "$action" = watch ]; then
     [ -s "$state" ] || exit 0
     read_state
-    while owner_alive && [ -s "$state" ]; do sleep 1; done
-    if [ -s "$state" ]; then "$0" stop-if "$owner" "$stamp"; fi
+    watch_owner=$owner
+    watch_stamp=$stamp
+    watch_interval=${ROUTEHUB_REDIRECT_TCP_WATCH_INTERVAL:-1}
+    while owner_alive && [ -s "$state" ]; do
+        if [ "$phase" = active ] || [ "$phase" = pending ]; then
+            if ! guard_ready || ! noquic_ready || { [ "$phase" = active ] && ! nat_ready; }; then
+                "$0" refresh >/dev/null 2>&1 || true
+            fi
+        elif ! guard_ready; then
+            "$0" refresh >/dev/null 2>&1 || true
+        fi
+        sleep "$watch_interval"
+        [ -s "$state" ] || break
+        read_state
+        [ "$owner" = "$watch_owner" ] && [ "$stamp" = "$watch_stamp" ] || exit 0
+    done
+    if [ -s "$state" ]; then "$0" stop-if "$watch_owner" "$watch_stamp"; fi
     exit 0
 fi
 case "$action" in
@@ -201,38 +383,47 @@ case "$action" in
         valid_scope
         stamp=$(owner_stamp "$owner")
         [ -n "$stamp" ]
-        if competing_proxy || nat -S "$chain" >/dev/null 2>&1 || filter -S "$guard" >/dev/null 2>&1; then
+        if competing_proxy || nat -S "$chain" >/dev/null 2>&1 || filter -S "$guard" >/dev/null 2>&1 || filter -S "$noquic" >/dev/null 2>&1; then
             echo 'RouteHub: конфликт перехвата TCP REDIRECT' >&2
             exit 1
         fi
         phase=pending
         write_state "$phase"
         trap 'if [ -s "$state" ]; then cleanup || true; fi; rmdir "$lock"' EXIT
-        guard_attach
+        filter_ensure
         "$0" watch >/dev/null 2>&1 </dev/null &
         trap 'rmdir "$lock"' EXIT
         ;;
     activate)
         [ "$#" -eq 2 ] && printf '%s\n' "$2" | grep -Eq '^[1-9][0-9]*$'
+        [ -s "$state" ] || exit 1
         read_state
-        [ "$phase" = pending ] && listener_ready "$2"
-        guard_attach
-        if ! nat_attach; then nat_detach; exit 1; fi
-        if ! write_state active; then nat_detach; purge_redirected_flows; exit 1; fi
+        { [ "$phase" = pending ] || [ "$phase" = inactive ]; } && listener_ready "$2"
+        filter_ensure
+        if ! nat_attach; then nat_detach; noquic_detach; exit 1; fi
+        if ! write_state active; then nat_detach; noquic_detach; purge_redirected_flows; exit 1; fi
         ;;
     deactivate)
+        [ -s "$state" ] || exit 0
         read_state
         nat_detach
+        noquic_detach
         if [ "$phase" = active ]; then purge_redirected_flows; fi
-        write_state pending
+        write_state inactive
         ;;
     refresh)
+        [ -s "$state" ] || exit 0
         read_state
         if ! owner_alive; then cleanup; exit 0; fi
-        if ! guard_attach; then nat_detach; exit 1; fi
-        if [ "$phase" = active ] && ! nat_attach; then nat_detach; exit 1; fi
+        if [ "$phase" = inactive ]; then
+            if ! guard_attach; then nat_detach; noquic_detach; exit 1; fi
+        else
+            if ! filter_ensure; then nat_detach; noquic_detach; exit 1; fi
+        fi
+        if [ "$phase" = active ] && ! nat_attach; then nat_detach; noquic_detach; exit 1; fi
         ;;
     stop|stop-if)
+        [ -s "$state" ] || exit 0
         read_state
         if [ "$action" = stop-if ]; then
             [ "${2:-}" = "$owner" ] && [ "${3:-}" = "$stamp" ] || exit 0

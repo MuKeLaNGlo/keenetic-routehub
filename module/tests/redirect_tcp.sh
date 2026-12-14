@@ -141,6 +141,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
 assert_clean() {
     [ ! -e /opt/var/run/routehub-redirect-tcp.active ]
     ! iptables-save | grep -q RH_TCP_REDIRECT
+    ! iptables-save | grep -q RH_TCP_NOQUIC
     ! ip -4 rule show | grep -q 'lookup 7354'
 }
 
