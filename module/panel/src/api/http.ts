@@ -2,11 +2,11 @@ import { diffConfig } from '@/lib/configDiff'
 import { subscriptionPreviewFailure } from '@/lib/subscriptions'
 import type {
   ApplyPlan, ApplyResult, Capabilities, ChangeTopic, CheckComparison, Config, ConnectionObservation, DnsCheckResult, EngineInfo,
-  GeoSource, JournalEvent, ProfileImportCandidate, ProfileImportOptions, ProbeResult, ProfileProbeUpdate, Revision, RouteHubApi,
+  GeoSource, JournalEvent, ProfileImportCandidate, ProfileImportOptions, ProbeResult, ProfileProbeUpdate, Proto, Revision, RouteHubApi,
   RouterResources, RuleImportOptions, RuleImportPreview, Runtime, ServiceCheckItem, ServiceLogStorage, SubscriptionInput, SubscriptionPreview, SubscriptionStatus, SupportReport,
   SystemUpdateActionResponse, SystemUpdateChannel, SystemUpdateStatus,
   Task, TaskKind, Topology, TraceQuery, TraceResult, TrafficPeriod, TrafficSeries, UpdateComponent, UpdateInfo,
-  ZapretAutoSelectResult, ZapretCheckResult, ZapretServiceId, ZapretStrategy,
+  ZapretAutoSelectResult, ZapretCheckResult, ZapretServiceId, ZapretStrategy, ZapretTelemetry,
 } from './contract'
 import {
   dateUnknown, DNS_ID, encodeDNS, encodePlan, fromProfile, fromRule, fromTarget, GLOBAL_ID, knownSegment,
@@ -386,15 +386,40 @@ export class HttpRouteHub implements RouteHubApi {
       queueStatus === 'running' || queueStatus === 'degraded' ? queueStatus
         : expectedZapret || (installedZapret && queueStatus === 'unknown') ? 'degraded'
         : installedZapret ? 'stopped' : 'not-installed'
+    const zapretPackets = typeof activeZapret?.packets === 'number' && Number.isFinite(activeZapret.packets) ? activeZapret.packets : undefined
+    const zapretBytes = typeof activeZapret?.bytes === 'number' && Number.isFinite(activeZapret.bytes) ? activeZapret.bytes : undefined
+    const zapretQueueSeq = typeof activeZapret?.queueSeq === 'number' && Number.isFinite(activeZapret.queueSeq) ? activeZapret.queueSeq : undefined
+    const zapretMode = typeof activeZapret?.mode === 'string' && activeZapret.mode.trim() ? activeZapret.mode.trim() : undefined
+    const zapretUdpReachable = typeof activeZapret?.udpReachable === 'boolean' ? activeZapret.udpReachable : undefined
+    const zapretLanMode = typeof activeZapret?.lanMode === 'string' ? activeZapret.lanMode.trim() : undefined
+    const serverPacketsSeen = activeZapret?.packetsSeen === true || (zapretPackets ?? 0) > 0
+    const zapretTelemetry: ZapretTelemetry | undefined = activeZapret ? {
+      ...(zapretPackets !== undefined ? { packets: zapretPackets } : {}),
+      ...(zapretBytes !== undefined ? { bytes: zapretBytes } : {}),
+      ...(zapretQueueSeq !== undefined ? { queueSeq: zapretQueueSeq } : {}),
+      ...(activeZapret.packetsSeen !== undefined || zapretPackets !== undefined ? { packetsSeen: serverPacketsSeen } : {}),
+      ...(zapretMode !== undefined ? { mode: zapretMode } : {}),
+      ...(zapretUdpReachable !== undefined ? { udpReachable: zapretUdpReachable } : {}),
+      ...(zapretLanMode !== undefined ? { lanMode: zapretLanMode } : {}),
+    } : undefined
     const zapret = Object.fromEntries(zapretIds.map((id) => {
       const service = activeZapret?.[id]
+      const enabled = Boolean(service?.enabled)
       const it = this.zapretProbe.get(id)
       const previous = it?.strategy === service?.strategy && it?.enabled === service?.enabled ? it : undefined
-      const packetsSeen = previous?.reply.status === 'verified'
+      const probeVerified = previous?.reply.status === 'verified'
+      const packetsSeen = enabled && (serverPacketsSeen || probeVerified)
       return [id, {
-        engine: service?.enabled ? zapretState : 'stopped', packetsSeen,
+        engine: enabled ? zapretState : 'stopped',
+        packetsSeen,
         payloadCheck: previous ? toProbe(previous.reply).state : 'untested',
-        effective: service?.enabled ? 'Назначен Zapret' : 'По обычным правилам',
+        effective: enabled ? 'Назначен Zapret' : 'По обычным правилам',
+        ...(enabled && zapretPackets !== undefined ? { packets: zapretPackets } : {}),
+        ...(enabled && zapretBytes !== undefined ? { bytes: zapretBytes } : {}),
+        ...(enabled && zapretQueueSeq !== undefined ? { queueSeq: zapretQueueSeq } : {}),
+        ...(enabled && zapretMode !== undefined ? { mode: zapretMode } : {}),
+        ...(enabled && zapretUdpReachable !== undefined ? { udpReachable: zapretUdpReachable } : {}),
+        ...(enabled && zapretLanMode !== undefined ? { lanMode: zapretLanMode } : {}),
       }]
     })) as Runtime['zapret']
     // The kernel counters below only identify the default WAN interface. They
@@ -417,7 +442,7 @@ export class HttpRouteHub implements RouteHubApi {
         collector: { state: traffic.state === 'error' ? 'failed' : traffic.state === 'stale' ? 'degraded' : 'running', label: traffic.object },
       },
       profiles,
-      groups: {}, sets: {}, dns: dnsRuntime, zapret,
+      groups: {}, sets: {}, dns: dnsRuntime, zapret, zapretTelemetry,
       engines: [
         engine('xray', 'Xray', runtime?.xrayVersion?.trim() || 'версия не сообщена', activeProfiles.length - awgProfiles.length, true,
           ['VLESS', 'Hysteria2', 'Trojan'], 'Пакет RouteHub или GitHub Releases'),
@@ -684,8 +709,9 @@ export class HttpRouteHub implements RouteHubApi {
 
   async getZapretStrategies(): Promise<ZapretStrategy[]> {
     const runtime = await optional<LegacyRuntime>('/api/runtime')
+    const protos: Proto[] = runtime?.zapret.udpReachable === true ? ['tcp', 'udp'] : ['tcp']
     return (runtime?.zapret.strategies ?? []).flatMap((item) => item.services.map((service): ZapretStrategy => ({
-      id: item.id, name: item.label, service, protos: ['tcp'], readiness: 'ready',
+      id: item.id, name: item.label, service, protos, readiness: 'ready',
       kernelDependency: 'NFQUEUE', queueOwner: 'RouteHub',
     })))
   }

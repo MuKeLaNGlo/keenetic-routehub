@@ -179,15 +179,22 @@ impl App {
             state["vpn"]["health"] = status;
         }
         if current.plan.zapret {
-            let (available, engine_status, engine_version) = tokio::join!(
+            let lan_mode = active_lan_mode(self.capture_active, current.plan.transparent.as_ref());
+            let (available, engine_status, engine_version, counters) = tokio::join!(
                 self.zapret.capability(),
                 self.zapret.engine_status(),
                 self.zapret.engine_version(),
+                self.zapret.counters(lan_mode),
             );
-            state["zapret"]["strategies"] = json!(self.zapret.strategies());
-            state["zapret"]["available"] = json!(available);
-            state["zapret"]["engineStatus"] = json!(engine_status);
-            state["zapret"]["engineVersion"] = json!(engine_version);
+            apply_zapret_runtime_view(
+                &mut state,
+                self.zapret.strategies(),
+                available,
+                engine_status,
+                engine_version,
+                lan_mode,
+                counters.as_ref(),
+            );
         }
         state
     }
@@ -1868,6 +1875,7 @@ impl Worker {
             }
         };
         let mut boot_only = false;
+        let mut is_zapret_change = false;
         match change {
             RuntimeChange::Vpn(input) => {
                 if !input.profile.is_empty() {
@@ -1962,6 +1970,7 @@ impl Worker {
                 }
                 *enabled = input.enabled;
                 saved.clone_from(strategy);
+                is_zapret_change = true;
             }
             RuntimeChange::AutoZapret(_) => unreachable!(),
         }
@@ -1984,9 +1993,17 @@ impl Worker {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(updated);
             return Ok(self.app.runtime_view().await);
         }
-        let inventory = inventory_for(&self.app.topology, plan, capture).await;
-        let published = publish(
-            plan.clone(),
+        let (next_plan, sync_plan_zapret) = if is_zapret_change {
+            match sync_plan_zapret_services(plan, &next) {
+                Some(updated) => (updated, true),
+                None => (plan.clone(), false),
+            }
+        } else {
+            (plan.clone(), false)
+        };
+        let inventory = inventory_for(&self.app.topology, &next_plan, capture).await;
+        let mut published = publish(
+            next_plan,
             &next,
             &self.version,
             &settings.boot,
@@ -1996,7 +2013,7 @@ impl Worker {
             active.geo.clone(),
         )
         .map_err(ServerError::apply)?;
-        let mut prepared = next.apply(plan.clone());
+        let mut prepared = next.apply(published.plan.clone());
         crate::subscriptions_api::pin_catalog_profiles(&mut prepared)
             .await
             .map_err(ServerError::apply)?;
@@ -2037,6 +2054,11 @@ impl Worker {
         }
         let path = self.config.with_file_name("runtime.json");
         let pending = transaction::stage(&path, &settings).map_err(ServerError::apply)?;
+        let pending_plan = if sync_plan_zapret {
+            Some(transaction::stage(&self.config, &published.plan).map_err(ServerError::apply)?)
+        } else {
+            None
+        };
         self.app
             .zapret
             .select(&self.selected, &next)
@@ -2048,6 +2070,7 @@ impl Worker {
             self.activate(changed, config, pending, &path).await
         };
         if let Err(error) = apply_result {
+            drop(pending_plan);
             self.app
                 .zapret
                 .select(&next, &self.selected)
@@ -2055,6 +2078,36 @@ impl Worker {
                 .context("не удалось восстановить прежнее состояние Zapret")
                 .map_err(ServerError::apply)?;
             return Err(ServerError::apply(error));
+        }
+        if let Some(pending_plan) = pending_plan {
+            match pending_plan.persist(&self.config) {
+                Ok(_) => {
+                    let history = self.app.data_dir.join("revisions");
+                    transaction::refresh_config_hash(&history, &self.config, &published.plan);
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "Предупреждение: не удалось сохранить config.json при изменении состояния Zapret: {}",
+                        err.error
+                    );
+                    eprintln!("{msg}");
+                    if let Some(log) = &self.app.log {
+                        let _ = log.append(&msg);
+                    }
+                    if let Ok(reconciled) = publish(
+                        active.plan.clone(),
+                        &next,
+                        &self.version,
+                        &settings.boot,
+                        active.revision.clone(),
+                        active.revision_number,
+                        inventory,
+                        active.geo.clone(),
+                    ) {
+                        published = reconciled;
+                    }
+                }
+            }
         }
         self.digest = digest;
         self.app.update_awg_ports(&awg);
@@ -2716,6 +2769,58 @@ fn public_response(body: Bytes) -> Response {
         body,
     )
         .into_response()
+}
+
+fn active_lan_mode(
+    capture_active: bool,
+    transparent: Option<&crate::config::Transparent>,
+) -> &'static str {
+    if !capture_active {
+        return "";
+    }
+    match transparent {
+        Some(t) if t.mode == "redirect-tcp" => "redirect-tcp",
+        Some(_) => "tproxy",
+        None => "",
+    }
+}
+
+fn apply_zapret_runtime_view(
+    state: &mut Value,
+    strategies: Vec<Value>,
+    available: bool,
+    engine_status: &str,
+    engine_version: Option<String>,
+    lan_mode: &str,
+    counters: Option<&crate::zapret::ZapretCounters>,
+) {
+    state["zapret"]["strategies"] = json!(strategies);
+    state["zapret"]["available"] = json!(available);
+    state["zapret"]["engineStatus"] = json!(engine_status);
+    state["zapret"]["engineVersion"] = json!(engine_version);
+    state["zapret"]["lanMode"] = json!(lan_mode);
+    state["zapret"]["udpReachable"] =
+        json!(counters.map_or(lan_mode == "tproxy", |c| c.udp_reachable));
+    if let Some(counters) = counters {
+        state["zapret"]["packets"] = json!(counters.packets);
+        state["zapret"]["bytes"] = json!(counters.bytes);
+        state["zapret"]["queueSeq"] = json!(counters.queue_seq);
+        state["zapret"]["packetsSeen"] = json!(counters.packets_seen);
+        state["zapret"]["mode"] = json!(counters.mode);
+    } else if let Some(zapret) = state["zapret"].as_object_mut() {
+        for key in ["packets", "bytes", "queueSeq", "packetsSeen", "mode"] {
+            zapret.remove(key);
+        }
+    }
+}
+
+fn sync_plan_zapret_services(plan: &Plan, selected: &Selected) -> Option<Plan> {
+    let mut updated = plan.clone();
+    updated.zapret_services = Some(crate::config::ZapretServices {
+        youtube: selected.youtube,
+        discord: selected.discord,
+    });
+    (!field_eq(&plan.zapret_services, &updated.zapret_services)).then_some(updated)
 }
 
 fn public_plan(plan: &Plan, revision: &str, revision_number: u64) -> Result<Bytes> {
@@ -3969,5 +4074,133 @@ mod tests {
         assert!(changes >= 2);
         a.default_target = "@block".into();
         assert!(plan_only_saved_checks(&a, &b));
+    }
+
+    #[test]
+    fn sync_plan_zapret_services_updates_public_plan_without_changing_revision_or_boot() {
+        let mut plan = Plan::default();
+        plan.zapret = true;
+        plan.zapret_services = Some(crate::config::ZapretServices {
+            youtube: true,
+            discord: false,
+        });
+        let selected = Selected {
+            youtube: false,
+            discord: true,
+            youtube_strategy: "variant-1".into(),
+            discord_strategy: "variant-2".into(),
+            ..Default::default()
+        };
+        let synced = sync_plan_zapret_services(&plan, &selected).expect("services changed");
+        assert!(sync_plan_zapret_services(&synced, &selected).is_none());
+
+        let boot = crate::runtime::Boot {
+            vpn: false,
+            profile: String::new(),
+            zapret_youtube: false,
+            zapret_discord: false,
+        };
+        let published = publish(
+            synced,
+            &selected,
+            "26.11.9",
+            &boot,
+            "0123456789abcdef0123456789abcdef".into(),
+            3,
+            None,
+            Arc::new(GeoCache::default()),
+        )
+        .unwrap();
+
+        let public_val: Value = serde_json::from_slice(&published.public).unwrap();
+        assert_eq!(public_val["revisionNumber"], 3);
+        assert_eq!(public_val["zapretServices"]["youtube"], false);
+        assert_eq!(public_val["zapretServices"]["discord"], true);
+        assert_eq!(published.runtime["zapret"]["youtube"]["enabled"], false);
+        assert_eq!(published.runtime["zapret"]["discord"]["enabled"], true);
+        assert_eq!(published.runtime["boot"]["zapretYouTube"], false);
+        assert_eq!(published.runtime["boot"]["zapretDiscord"], false);
+    }
+
+    #[tokio::test]
+    async fn zapret_runtime_view_exposes_counters_and_udp_reachability() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper_dir = dir.path().join("helpers");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&helper_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let helper = helper_dir.join("routehub-zapret");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\ncase \"$1\" in\n  counters) echo 'packets=25 bytes=8192 queue_seq=30 diag_packets=5 mode=connbytes' ;;\n  *) exit 1 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let zapret = Zapret::new(helper_dir, data_dir);
+        let tproxy = crate::config::Transparent {
+            interface: "br0".into(),
+            source: "192.168.1.0/24".into(),
+            port: 12345,
+            mode: "tproxy".into(),
+        };
+        let redirect = crate::config::Transparent {
+            mode: "redirect-tcp".into(),
+            ..tproxy.clone()
+        };
+
+        let tproxy_mode = active_lan_mode(true, Some(&tproxy));
+        let redirect_mode = active_lan_mode(true, Some(&redirect));
+        let counters_tp = zapret.counters(tproxy_mode).await.unwrap();
+        let counters_rd = zapret.counters(redirect_mode).await.unwrap();
+
+        let plan = Plan::default();
+        let selected = Selected::default();
+        let boot = crate::runtime::Boot::default();
+        let mut state = selected.state("26.11.9", &plan, &boot, true);
+        apply_zapret_runtime_view(
+            &mut state,
+            vec![],
+            true,
+            "running",
+            Some("v72".into()),
+            tproxy_mode,
+            Some(&counters_tp),
+        );
+        assert_eq!(state["zapret"]["packets"], 25);
+        assert_eq!(state["zapret"]["bytes"], 8192);
+        assert_eq!(state["zapret"]["queueSeq"], 30);
+        assert_eq!(state["zapret"]["packetsSeen"], true);
+        assert_eq!(state["zapret"]["mode"], "connbytes");
+        assert_eq!(state["zapret"]["udpReachable"], true);
+        assert_eq!(state["zapret"]["lanMode"], "tproxy");
+
+        apply_zapret_runtime_view(
+            &mut state,
+            vec![],
+            true,
+            "running",
+            Some("v72".into()),
+            redirect_mode,
+            Some(&counters_rd),
+        );
+        assert_eq!(state["zapret"]["udpReachable"], false);
+        assert_eq!(state["zapret"]["lanMode"], "redirect-tcp");
+
+        apply_zapret_runtime_view(
+            &mut state,
+            vec![],
+            true,
+            "running",
+            Some("v72".into()),
+            redirect_mode,
+            None,
+        );
+        assert_eq!(state["zapret"]["udpReachable"], false);
+        assert_eq!(state["zapret"]["lanMode"], "redirect-tcp");
+        assert!(state["zapret"].get("packets").is_none());
+        assert!(state["zapret"].get("bytes").is_none());
+        assert!(state["zapret"].get("queueSeq").is_none());
+        assert!(state["zapret"].get("packetsSeen").is_none());
     }
 }

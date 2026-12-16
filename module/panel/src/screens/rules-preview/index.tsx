@@ -114,7 +114,7 @@ export default function RulesPreview() {
               <SetInspector
                 config={current}
                 rulesPath={RULES_PATH}
-                setId={tab === 'sets' || tab === 'entries' ? route.query.get('set') : null}
+                setId={tab === 'rules' || tab === 'sets' || tab === 'entries' ? route.query.get('set') : null}
                 linkedIndex={parseEntryIndex(route.query.get('entry'))}
               />
               <ImportModal open={route.query.get('import') === '1'} defaultPolicyId={policy?.id ?? ''} />

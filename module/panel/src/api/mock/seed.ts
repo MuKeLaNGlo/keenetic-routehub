@@ -169,10 +169,10 @@ export function seedConfig(): Config {
         description: 'Действуют во всех управляемых сетях после правил сети и шаблона.',
         defaultAction: { kind: 'keenetic' }, fallbackOverride: null, disabledParentRuleIds: [],
         rules: [
-          r('g-gosuslugi', 'Госуслуги напрямую', [{ type: 'suffix', value: 'gosuslugi.ru' }], DIRECT, { source: { type: 'migration', label: 'Перенесено из 2.3' } }),
-          r('g-banks', 'Банки напрямую', [{ type: 'set', value: 'set-banks' }], DIRECT, { source: { type: 'migration', label: 'Перенесено из 2.3' } }),
-          r('g-blocked', 'Заблокированные ресурсы', [{ type: 'set', value: 'set-blocked' }, { type: 'geosite', value: 'ru-blocked' }], NL_EE),
-          r('g-ai', 'ChatGPT и Claude', [{ type: 'suffix', value: 'openai.com' }, { type: 'suffix', value: 'chatgpt.com' }, { type: 'suffix', value: 'claude.ai' }], NL_EE),
+          r('g-gosuslugi', 'Госуслуги напрямую', [{ type: 'suffix', value: 'gosuslugi.ru' }], DIRECT, { group: 'Россия · напрямую', source: { type: 'migration', label: 'Перенесено из 2.3' } }),
+          r('g-banks', 'Банки напрямую', [{ type: 'set', value: 'set-banks' }], DIRECT, { group: 'Россия · напрямую', source: { type: 'migration', label: 'Перенесено из 2.3' } }),
+          r('g-blocked', 'Заблокированные ресурсы', [{ type: 'set', value: 'set-blocked' }, { type: 'geosite', value: 'ru-blocked' }], NL_EE, { group: 'Заблокированные' }),
+          r('g-ai', 'ChatGPT и Claude', [{ type: 'suffix', value: 'openai.com' }, { type: 'suffix', value: 'chatgpt.com' }, { type: 'suffix', value: 'claude.ai' }], NL_EE, { group: 'AI · ИИ-сервисы' }),
           r('g-ads', 'Реклама и трекеры', [{ type: 'geosite', value: 'category-ads-all' }], { kind: 'block' }),
           r('g-media-cdn', 'CDN медиа-сайта напрямую', [{ type: 'cidr', value: '151.101.0.0/16' }], DIRECT, {
             families: ['v4'], note: 'Общий CDN: адреса обслуживают много доменов',
@@ -420,8 +420,17 @@ export function seedRuntime(): Runtime {
       'dns-office': { primary: { state: 'untested', method: 'https' }, fallback: null, active: 'none' },
     },
     zapret: {
-      youtube: { engine: 'running', packetsSeen: true, payloadCheck: 'ok', effective: 'Zapret · стратегия «fake + split2»' },
-      discord: { engine: 'running', packetsSeen: true, payloadCheck: 'ok', effective: 'Zapret · стратегия «disorder + fake TLS»' },
+      youtube: {
+        engine: 'running', packetsSeen: true, payloadCheck: 'ok', effective: 'Zapret · стратегия «fake + split2»',
+        packets: 1428, bytes: 1_840_320, queueSeq: 1428, mode: 'connbytes', udpReachable: false, lanMode: 'redirect-tcp',
+      },
+      discord: {
+        engine: 'running', packetsSeen: true, payloadCheck: 'ok', effective: 'Zapret · стратегия «disorder + fake TLS»',
+        packets: 1428, bytes: 1_840_320, queueSeq: 1428, mode: 'connbytes', udpReachable: false, lanMode: 'redirect-tcp',
+      },
+    },
+    zapretTelemetry: {
+      packets: 1428, bytes: 1_840_320, queueSeq: 1428, packetsSeen: true, mode: 'connbytes', udpReachable: false, lanMode: 'redirect-tcp',
     },
     engines: seedEngines(),
     trial: null,

@@ -161,11 +161,12 @@ export function overlayRuntime(r: Runtime, f: ScenarioFlags, config: Pick<Config
     }
   }
   if (f.zapretQueueFail) {
-    out.zapret.youtube = { engine: 'failed', packetsSeen: false, payloadCheck: 'down', effective: 'Отказ очереди → обычные правила сети' }
-    out.zapret.discord = { engine: 'failed', packetsSeen: false, payloadCheck: 'down', effective: 'Отказ очереди → VPN «Нидерланды / Эстония»' }
+    out.zapret.youtube = { engine: 'failed', packetsSeen: false, payloadCheck: 'down', effective: 'Отказ очереди → обычные правила сети', packets: 0, bytes: 0, queueSeq: 0, mode: 'connbytes', udpReachable: false, lanMode: 'redirect-tcp' }
+    out.zapret.discord = { engine: 'failed', packetsSeen: false, payloadCheck: 'down', effective: 'Отказ очереди → VPN «Нидерланды / Эстония»', packets: 0, bytes: 0, queueSeq: 0, mode: 'connbytes', udpReachable: false, lanMode: 'redirect-tcp' }
+    out.zapretTelemetry = { packets: 0, bytes: 0, queueSeq: 0, packetsSeen: false, mode: 'connbytes', udpReachable: false, lanMode: 'redirect-tcp' }
     out.services.zapret = { state: 'failed', label: 'Zapret: очередь 200 не обслуживается', detail: 'nfqws завершился с кодом 1' }
   } else if (f.zapretYtPartial && config.zapret.some(({ id, enabled, strategyId }) => id === 'youtube' && enabled && strategyId === 'zs-yt-fake')) {
-    out.zapret.youtube = { engine: 'running', packetsSeen: true, payloadCheck: 'degraded', effective: 'Zapret · страница открывается, видео и комментарии — нет' }
+    out.zapret.youtube = { engine: 'running', packetsSeen: true, payloadCheck: 'degraded', effective: 'Zapret · страница открывается, видео и комментарии — нет', packets: 1428, bytes: 1_840_320, queueSeq: 1428, mode: 'connbytes', udpReachable: false, lanMode: 'redirect-tcp' }
     out.services.zapret = { state: 'degraded', label: 'Zapret: YouTube работает частично' }
   }
   if (f.telemetry === 'error') out.services.collector = { state: 'failed', label: 'Сбор телеметрии остановлен', detail: 'Счётчик WAN недоступен' }

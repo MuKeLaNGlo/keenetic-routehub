@@ -288,6 +288,11 @@ impl Plan {
                     "имена правил должны быть заполнены и уникальны в своей области".into(),
                 );
             }
+            if rule.group.chars().any(char::is_control) || rule.group.chars().count() > 64 {
+                return Err(format!(
+                    "группа правила {name:?} должна содержать не более 64 символов без управляющих знаков"
+                ));
+            }
             let count = [
                 &rule.domain,
                 &rule.cidr,
@@ -552,4 +557,92 @@ fn compile_geo(rule: &Rule, options: &Options, active: bool) -> Result<Matcher, 
             }),
         )
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_group_roundtrips_omits_empty_and_preserves_xray_order() {
+        let with_group = Rule {
+            name: "Stream".into(),
+            domain: "example.com".into(),
+            target: "direct".into(),
+            group: "Media".into(),
+            ..Rule::default()
+        };
+        let without_group = Rule {
+            name: "Plain".into(),
+            domain: "example.org".into(),
+            target: "@block".into(),
+            ..Rule::default()
+        };
+
+        let json_with = serde_json::to_value(&with_group).unwrap();
+        assert_eq!(json_with["group"], "Media");
+        let parsed_with: Rule = serde_json::from_value(json_with).unwrap();
+        assert_eq!(parsed_with, with_group);
+
+        let json_without = serde_json::to_value(&without_group).unwrap();
+        assert!(json_without.get("group").is_none());
+        let parsed_without: Rule = serde_json::from_value(json_without).unwrap();
+        assert_eq!(parsed_without, without_group);
+
+        let unknown: Result<Rule, _> = serde_json::from_value(json!({
+            "name": "Bad",
+            "domain": "example.net",
+            "target": "direct",
+            "unexpectedField": 1
+        }));
+        assert!(unknown.is_err());
+
+        let plan_grouped = compile(
+            &Config {
+                rules: vec![with_group.clone(), without_group.clone()],
+                ..Config::default()
+            },
+            &Options::default(),
+        )
+        .unwrap();
+        let mut ungrouped_first = with_group;
+        ungrouped_first.group.clear();
+        let plan_ungrouped = compile(
+            &Config {
+                rules: vec![ungrouped_first, without_group],
+                ..Config::default()
+            },
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(plan_grouped.xray_rules(""), plan_ungrouped.xray_rules(""));
+    }
+
+    #[test]
+    fn rule_group_validation_rejects_control_chars_and_overlong_names() {
+        let compile_with_group = |group: String| {
+            compile(
+                &Config {
+                    rules: vec![Rule {
+                        name: "Test".into(),
+                        domain: "example.com".into(),
+                        target: "direct".into(),
+                        group,
+                        ..Rule::default()
+                    }],
+                    ..Config::default()
+                },
+                &Options::default(),
+            )
+        };
+
+        assert!(compile_with_group(String::new()).is_ok());
+        assert!(compile_with_group("a".repeat(64)).is_ok());
+        assert!(compile_with_group(format!("  {}  ", "b".repeat(60))).is_ok());
+        assert!(compile_with_group(format!("  {}  ", "b".repeat(64))).is_err());
+        assert!(compile_with_group("a".repeat(65)).is_err());
+        assert!(compile_with_group("bad\ngroup".into()).is_err());
+        assert!(compile_with_group("bad\rgroup".into()).is_err());
+        assert!(compile_with_group("bad\0group".into()).is_err());
+    }
 }

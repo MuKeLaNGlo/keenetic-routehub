@@ -48,6 +48,8 @@ pub struct Rule {
     #[serde(skip_serializing_if = "is_zero")]
     pub port: u16,
     pub target: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

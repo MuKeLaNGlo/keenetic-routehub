@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { Pencil, Plus, Trash2 } from 'lucide-react'
+import { ListPlus, Pencil, Plus, Trash2 } from 'lucide-react'
 import { motion, useReducedMotion } from 'motion/react'
 import type { Config, NamedSet } from '@/api/contract'
 import { EntryPagination } from '@/components/rh/entry-pagination'
@@ -10,6 +10,7 @@ import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { SimpleSelect } from '@/components/rh/controls'
 import { newId } from '@/lib/entities'
+import { count } from '@/lib/format'
 import { EDITOR_ENTRY_PAGE_SIZE, ENTRY_TYPE_LABEL, entryPage, isSetPreviewMarker, setEntryType, validateSetEntry } from '@/lib/rule-entries'
 import { RuleDisclosure } from '@/screens/rules/disclosure'
 import { NEW_SET, SetBadges, SetSourceDetails, setUsers } from '@/screens/rules/sets-tab'
@@ -36,6 +37,10 @@ export function SetInspector({ config, setId, linkedIndex, rulesPath }: { config
     </DetailSheet>
   )
 }
+
+const MAX_BULK_LINES = 5000
+const MAX_BULK_BYTES = 512 * 1024
+const bulkEncoder = new TextEncoder()
 
 const SET_KINDS = [
   { value: 'domains', label: 'Домены и их поддомены' },
@@ -134,12 +139,44 @@ function SetEntries({ set, config, linkedIndex, rulesPath, editable }: {
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [deleteSet, setDeleteSet] = useState(false)
+  const [bulkOpen, setBulkOpen] = useState(false)
+  const [bulkText, setBulkText] = useState('')
+  const [bulkSubmitError, setBulkSubmitError] = useState<string | null>(null)
+  const bulkTextarea = useRef<HTMLTextAreaElement>(null)
   const used = setUsers(config.policies, set.id).length > 0
   const needle = search.trim().toLowerCase()
   const matches = useMemo(() => needle ? realIndexes.filter((index) => entries[index].toLowerCase().includes(needle)) : realIndexes, [realIndexes, entries, needle])
   const page = entryPage(requestedPage, matches.length, EDITOR_ENTRY_PAGE_SIZE)
   const visible = matches.slice(page.start, page.end)
   if (editable && pending && !visible.includes(pending.index)) visible.push(pending.index)
+
+  const bulkParsed = useMemo(() => {
+    if (bulkEncoder.encode(bulkText).length > MAX_BULK_BYTES) {
+      return { error: 'Слишком большой список: не более 512 КиБ за один раз.', added: [] as string[], duplicateCount: 0 }
+    }
+    const lines = bulkText.split(/\r?\n/)
+    if (lines.length > MAX_BULK_LINES) {
+      return { error: `Слишком много строк: не более ${MAX_BULK_LINES} за один раз.`, added: [] as string[], duplicateCount: 0 }
+    }
+    const existing = new Set(entries.map((entry) => entry.trim().toLowerCase()))
+    const added: string[] = []
+    const seen = new Set<string>()
+    let duplicateCount = 0
+    for (const [index, line] of lines.entries()) {
+      if (!line.trim()) continue
+      const parsed = validateSetEntry(set.kind, line)
+      if ('error' in parsed) {
+        return { error: `Строка ${index + 1}. ${parsed.error}`, added: [] as string[], duplicateCount: 0 }
+      }
+      if (existing.has(parsed.value) || seen.has(parsed.value)) {
+        duplicateCount++
+        continue
+      }
+      seen.add(parsed.value)
+      added.push(parsed.value)
+    }
+    return { error: null as string | null, added, duplicateCount }
+  }, [bulkText, entries, set.kind])
 
   useEffect(() => {
     if (linkedIndex === undefined || linkedPosition < 0) return
@@ -168,6 +205,8 @@ function SetEntries({ set, config, linkedIndex, rulesPath, editable }: {
       setSearch('')
       setPage(Math.floor(realIndexes.length / EDITOR_ENTRY_PAGE_SIZE))
     }
+    setBulkOpen(false)
+    setBulkSubmitError(null)
     setPending({ index, original, value: original ?? '' })
     setError(null)
     requestAnimationFrame(() => editor.current?.focus())
@@ -247,6 +286,36 @@ function SetEntries({ set, config, linkedIndex, rulesPath, editable }: {
     }
   }
 
+  async function commitBulk() {
+    if (!editable || saving || bulkParsed.error || !bulkParsed.added.length) return
+    const items = bulkParsed.added
+    setSaving(true)
+    setBulkSubmitError(null)
+    try {
+      let insertedCount = 0
+      const saved = await edit(`Добавлено ${count(items.length, ['запись', 'записи', 'записей'])} в набор «${set.name}»`, (cfg) => {
+        const target = cfg.sets.find(({ id: setId }) => setId === set.id)
+        if (!target || target.source.type !== 'manual') throw new Error('Набор больше недоступен для редактирования.')
+        const existing = new Set(target.entries.map((entry) => entry.trim().toLowerCase()))
+        const fresh = items.filter((entry) => !existing.has(entry))
+        insertedCount = fresh.length
+        if (fresh.length) target.entries.push(...fresh)
+      })
+      if (saved) {
+        setBulkText('')
+        setBulkOpen(false)
+        setSearch('')
+        setPage(Math.floor((realIndexes.length + Math.max(0, insertedCount - 1)) / EDITOR_ENTRY_PAGE_SIZE))
+      } else {
+        setBulkSubmitError('Не удалось сохранить изменения на роутере. Проверьте уведомление об ошибке и повторите попытку.')
+      }
+    } catch (err) {
+      setBulkSubmitError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSaving(false)
+    }
+  }
+
   async function removeSet() {
     if (saving || used) return
     setSaving(true)
@@ -273,8 +342,73 @@ function SetEntries({ set, config, linkedIndex, rulesPath, editable }: {
           placeholder="Найти запись в наборе"
           onChange={(event) => { setSearch(event.target.value); setPage(0) }}
         />
-        {editable && <Button ref={addButton} type="button" variant="outline" size="sm" className="min-h-9" disabled={saving} onClick={() => begin(entries.length, null)}><Plus aria-hidden="true" /> Добавить запись</Button>}
+        {editable && (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button ref={addButton} type="button" variant="outline" size="sm" className="min-h-9" disabled={saving} onClick={() => begin(entries.length, null)}><Plus aria-hidden="true" /> Добавить запись</Button>
+            <Button
+              type="button"
+              variant={bulkOpen ? 'secondary' : 'outline'}
+              size="sm"
+              className="min-h-9"
+              disabled={saving}
+              aria-expanded={bulkOpen}
+              onClick={() => {
+                if (bulkOpen) {
+                  setBulkOpen(false)
+                  setBulkSubmitError(null)
+                  return
+                }
+                setPending(null)
+                setError(null)
+                setBulkSubmitError(null)
+                setBulkOpen(true)
+                requestAnimationFrame(() => bulkTextarea.current?.focus())
+              }}
+            >
+              <ListPlus aria-hidden="true" /> Добавить списком
+            </Button>
+          </div>
+        )}
       </div>
+      {editable && bulkOpen && (
+        <form
+          className="space-y-2.5 rounded-xl border border-border bg-muted/30 p-3"
+          onSubmit={(event) => { event.preventDefault(); void commitBulk() }}
+        >
+          <div className="space-y-1.5">
+            <Label htmlFor={`${id}-bulk`}>Добавить списком (по одной записи на строку)</Label>
+            <Textarea
+              ref={bulkTextarea}
+              id={`${id}-bulk`}
+              rows={5}
+              spellCheck={false}
+              className="bg-card font-mono text-[13px]"
+              placeholder={set.kind === 'domains' ? 'example.com\nsub.example.org' : '192.0.2.0/24\n203.0.113.10'}
+              value={bulkText}
+              disabled={saving}
+              aria-invalid={Boolean((bulkText.trim() && bulkParsed.error) || bulkSubmitError)}
+              onChange={(event) => { setBulkText(event.target.value); setBulkSubmitError(null) }}
+            />
+          </div>
+          {(bulkText.trim() && bulkParsed.error) && <p role="alert" className="text-xs text-bad">{bulkParsed.error}</p>}
+          {bulkSubmitError && <p role="alert" className="text-xs text-bad">{bulkSubmitError}</p>}
+          {bulkText.trim() && !bulkParsed.error && (
+            <p className="text-xs text-muted-foreground">
+              {bulkParsed.added.length > 0
+                ? `Будет добавлено: ${count(bulkParsed.added.length, ['запись', 'записи', 'записей'])}${bulkParsed.duplicateCount > 0 ? ` · пропущено дубликатов: ${bulkParsed.duplicateCount}` : ''}`
+                : 'Все указанные записи уже есть в наборе.'}
+            </p>
+          )}
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button type="button" variant="ghost" size="sm" className="min-h-9" disabled={saving} onClick={() => { setBulkOpen(false); setBulkText(''); setBulkSubmitError(null) }}>
+              Отмена
+            </Button>
+            <Button type="submit" size="sm" className="min-h-9" disabled={saving || !!bulkParsed.error || bulkParsed.added.length === 0}>
+              {saving ? 'Добавляем…' : 'Добавить'}
+            </Button>
+          </div>
+        </form>
+      )}
       {realIndexes.length !== entries.length && <p className="text-xs text-muted-foreground">Здесь показана доступная часть списка из источника.</p>}
       {set.source.type === 'url' && (
         <RuleDisclosure title="Источник и обновления" className="overflow-hidden rounded-xl border border-border">

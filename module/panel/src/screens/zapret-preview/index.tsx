@@ -1,7 +1,7 @@
 import { useId } from 'react'
 import { Loader2, MessagesSquare, MonitorPlay, Play, Route, Settings2 } from 'lucide-react'
 import { isDemo } from '@/api/mode'
-import type { Runtime, ZapretService, ZapretServiceId } from '@/api/contract'
+import type { Runtime, ZapretService, ZapretServiceId, ZapretTelemetry } from '@/api/contract'
 import { ActionChip, ActionPicker } from '@/components/rh/action'
 import { Segmented } from '@/components/rh/controls'
 import { CapabilityNote, ReadOnlyHint } from '@/components/rh/coverage'
@@ -9,10 +9,11 @@ import { EmptyState, Notice, Page, Panel, SkeletonBlock } from '@/components/rh/
 import { PreviewHeader } from '@/components/rh/preview-header'
 import { SettingDisclosure } from '@/components/rh/setting-disclosure'
 import { DetailSheet } from '@/components/rh/sheet'
-import { SERVICE, StatusDot, type Tone } from '@/components/rh/status'
+import { SERVICE, StatusBadge, StatusDot, type Tone } from '@/components/rh/status'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { bytes as formatBytes } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { actionLabel } from '@/lib/labels'
 import { READINESS, scopeLabel, ZAPRET_META } from '@/screens/zapret/meta'
@@ -40,8 +41,38 @@ function serviceStatus(
   if (runtime.payloadCheck === 'down') return { tone: 'bad', label: 'Проверка не проходит', detail: runtime.effective }
   if (runtime.payloadCheck === 'degraded') return { tone: 'warn', label: 'Работает частично', detail: runtime.effective.replace(/^Zapret · /, '') }
   if (!runtime.packetsSeen) return { tone: 'muted', label: 'HTTPS ещё не подтверждён' }
-  if (runtime.payloadCheck !== 'ok') return { tone: 'info', label: 'Пакеты видны', detail: 'Доступность отдельных функций ещё не подтверждена' }
-  return { tone: 'ok', label: 'HTTPS подтверждён' }
+  if (runtime.payloadCheck !== 'ok') {
+    return {
+      tone: 'info',
+      label: 'Пакеты видны',
+      detail: (runtime.packets ?? 0) > 0
+        ? 'Реальный трафик проходит через Zapret (проба не запускалась)'
+        : 'Доступность отдельных функций ещё не подтверждена',
+    }
+  }
+  if (runtime.packets === 0) {
+    return { tone: 'ok', label: 'Проба пройдена', detail: 'Тестовый запрос прошёл; реальный трафик через Zapret пока 0 пак.' }
+  }
+  return {
+    tone: 'ok',
+    label: 'HTTPS подтверждён',
+    detail: (runtime.packets ?? 0) > 0 ? 'Проба пройдена и зафиксирован реальный трафик' : undefined,
+  }
+}
+
+function zapretCoverageLabel(telemetry?: Pick<ZapretTelemetry, 'mode' | 'udpReachable' | 'lanMode'>): string | null {
+  if (!telemetry) return null
+  if (telemetry.lanMode === 'redirect-tcp') return 'TCP/443 (redirect-tcp; QUIC отключён)'
+  if (telemetry.udpReachable === true || telemetry.lanMode === 'tproxy') return 'TCP + UDP (tproxy)'
+  if (telemetry.lanMode === '') return 'Только роутер (LAN-перехват выключен)'
+  return telemetry.mode || null
+}
+
+function formatCounterLine(telemetry: Pick<ZapretTelemetry, 'packets' | 'bytes' | 'queueSeq'>): string | null {
+  if (telemetry.packets === undefined) return null
+  const parts = [`${telemetry.packets} пак.`, formatBytes(telemetry.bytes ?? 0)]
+  if ((telemetry.queueSeq ?? 0) > 0) parts.push(`очередь #${telemetry.queueSeq}`)
+  return parts.join(' · ')
 }
 
 export default function ZapretPreview() {
@@ -67,6 +98,21 @@ export default function ZapretPreview() {
   const revisionMismatch = Boolean(runtime.data && config && runtime.data.loadedRevision !== config.revision)
   const current = stale || serverConfig.error || revisionMismatch ? undefined : runtime.data
   const engine = current?.services.zapret
+  const telemetry: ZapretTelemetry | undefined = current?.zapretTelemetry ?? (() => {
+    const sample = current ? Object.values(current.zapret).find((item) => item.packets !== undefined || item.mode !== undefined || item.udpReachable !== undefined || item.lanMode !== undefined) : undefined
+    return sample ? {
+      packets: sample.packets,
+      bytes: sample.bytes,
+      queueSeq: sample.queueSeq,
+      packetsSeen: sample.packetsSeen,
+      mode: sample.mode,
+      udpReachable: sample.udpReachable,
+      lanMode: sample.lanMode,
+    } : undefined
+  })()
+  const coverageLabel = zapretCoverageLabel(telemetry)
+  const counterLine = telemetry ? formatCounterLine(telemetry) : null
+  const anyProbeVerified = Boolean(current && Object.values(current.zapret).some((item) => item.payloadCheck === 'ok'))
   const segments = topology.data?.segments ?? []
   const managed = segments.filter((segment) => segment.state !== 'removed' && segment.routable.available
     && config?.segmentPolicies.some((policy) => policy.segmentId === segment.id && policy.mode === 'managed'))
@@ -159,13 +205,43 @@ export default function ZapretPreview() {
         ) : services.length === 0 ? (
           <EmptyState title="Нет настроенных сервисов Zapret" />
         ) : (
-          <div className="grid gap-3 @min-[610px]:grid-cols-2">
+          <>
+            {current && !unavailable && (engine?.state === 'running' || counterLine || coverageLabel) && (
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-xl border border-border bg-card px-3.5 py-2.5 text-[12.5px]">
+                {engine?.state === 'running' && counterLine ? (
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span className="text-muted-foreground">Трафик через Zapret:</span>
+                    <span className="font-medium text-foreground tabular-nums">{counterLine}</span>
+                    {(telemetry?.packets ?? 0) > 0 ? (
+                      <StatusBadge tone="ok">Реальный трафик</StatusBadge>
+                    ) : anyProbeVerified ? (
+                      <StatusBadge tone="info" dashed>Только проба</StatusBadge>
+                    ) : (
+                      <StatusBadge tone="muted" dashed>Ожидание трафика</StatusBadge>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
+                    <span>Трафик через Zapret:</span>
+                    <span>{engine?.state === 'running' ? 'Счётчики временно недоступны' : 'движок остановлен'}</span>
+                  </div>
+                )}
+                {coverageLabel && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
+                    <span className="text-muted-foreground">Перехват:</span>
+                    <span className="font-medium text-foreground">{coverageLabel}</span>
+                  </div>
+                )}
+              </div>
+            )}
+            <div className="grid gap-3 @min-[610px]:grid-cols-2">
             {services.map((service) => {
               const { id } = service
               const { name, host } = ZAPRET_META[id]
               const Icon = serviceIcons[id]
               const applied = config.zapret.find((value) => value.id === id)
-              const status = serviceStatus(current?.zapret[id], applied, unavailable)
+              const serviceRuntime = current?.zapret[id]
+              const status = serviceStatus(serviceRuntime, applied, unavailable)
               const traceNetwork = managed.find((segment) => service.segmentIds.includes(segment.id)) ?? managed[0]
               const trace = href('/trace-preview', { src: traceNetwork ? `segment:${traceNetwork.id}` : null, t: host })
               const scope = current && applied?.enabled && !unavailable ? scopeLabel(segments, applied.segmentIds) : null
@@ -212,7 +288,7 @@ export default function ZapretPreview() {
                         <><StatusDot tone={status.tone} /><span className="font-medium">{revisionMismatch && !stale && !unavailable ? 'Синхронизация Zapret…' : status.label}</span></>
                       )}
                     </div>
-                    <div className="min-h-4 text-[12px] leading-4 text-muted-foreground [overflow-wrap:anywhere]">
+                    <div className="min-h-4 space-y-1 text-[12px] leading-4 text-muted-foreground [overflow-wrap:anywhere]">
                       {status.fallback && applied ? (
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span>При отказе</span>
@@ -220,7 +296,11 @@ export default function ZapretPreview() {
                             ? <span>Обычная политика сети</span>
                             : <ActionChip action={applied.failAction} config={config} />}
                         </div>
-                      ) : status.detail ?? scope}
+                      ) : (
+                        <>
+                          {(status.detail || scope) && <p>{status.detail ?? scope}</p>}
+                        </>
+                      )}
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-0.5 border-t border-border px-1.5 py-1">
@@ -232,6 +312,7 @@ export default function ZapretPreview() {
               )
             })}
           </div>
+          </>
         )}
       </div>
 

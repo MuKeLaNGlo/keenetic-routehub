@@ -297,6 +297,14 @@ impl Plan {
         self.subscriptions = routehub_subscriptions::validate_subscriptions(&self.subscriptions)
             .map_err(anyhow::Error::msg)?;
         crate::saved_checks::normalize(&mut self.saved_checks)?;
+        for rule in &mut self.rules {
+            rule.group = rule.group.trim().to_owned();
+        }
+        for device in &mut self.devices {
+            for rule in &mut device.rules {
+                rule.group = rule.group.trim().to_owned();
+            }
+        }
         self.policy(true, None, geo)?;
         Ok(())
     }
@@ -381,5 +389,75 @@ impl Plan {
             }
         }
         Ok(routes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zapret::{DISCORD_DOMAINS, YOUTUBE_DOMAINS};
+    use serde_json::json;
+
+    #[test]
+    fn plan_roundtrips_rule_group_and_injects_expanded_zapret_domains() {
+        let long_group = "g".repeat(64);
+        let mut plan: Plan = serde_json::from_value(json!({
+            "panelHost": "127.0.0.1",
+            "panelPort": 18952,
+            "socksPort": 18953,
+            "zapret": true,
+            "zapretServices": { "youtube": true, "discord": true },
+            "rules": [
+                {
+                    "name": "Grouped rule",
+                    "domain": "example.com",
+                    "target": "direct",
+                    "group": "  Work  "
+                },
+                {
+                    "name": "Ungrouped rule",
+                    "domain": "example.org",
+                    "target": "@block"
+                }
+            ],
+            "devices": [
+                {
+                    "mac": "aa:bb:cc:dd:ee:ff",
+                    "mode": "inherit",
+                    "rules": [
+                        {
+                            "name": "Device grouped rule",
+                            "domain": "device.example.com",
+                            "target": "direct",
+                            "group": format!("  {long_group}  ")
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let geo = GeoCache::default();
+        plan.normalize(&geo).unwrap();
+
+        let serialized = serde_json::to_value(&plan).unwrap();
+        assert_eq!(serialized["rules"][0]["group"], "Work");
+        assert!(serialized["rules"][1].get("group").is_none());
+        assert_eq!(serialized["devices"][0]["rules"][0]["group"], long_group);
+
+        let compiled = plan.policy(false, None, &geo).unwrap();
+        let xray = compiled.xray_rules("");
+        let zapret_domains: Vec<&str> = xray
+            .iter()
+            .filter(|rule| rule["outboundTag"] == "zapret")
+            .filter_map(|rule| rule["domain"][0].as_str())
+            .collect();
+
+        for domain in YOUTUBE_DOMAINS.split(',').chain(DISCORD_DOMAINS.split(',')) {
+            let token = format!("domain:{domain}");
+            assert!(
+                zapret_domains.contains(&token.as_str()),
+                "missing synthetic zapret xray rule for {domain}"
+            );
+        }
     }
 }

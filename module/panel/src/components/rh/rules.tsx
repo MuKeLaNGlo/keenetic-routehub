@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'rea
 import { motion, Reorder, useDragControls, useReducedMotion } from 'motion/react'
 import { ChevronDown, GripVertical, Pencil, Plus, Trash2, X, Route, CornerDownRight, EyeOff } from 'lucide-react'
 import type { Family, Match, MatchType, NamedSet, Proto, Rule } from '@/api/contract'
+import { normalizeRuleGroup, sanitizeRuleGroupInput } from '@/api/legacy'
 import { isDemo } from '@/api/mode'
 import { MATCH_TYPE_LABEL } from '@/lib/labels'
 import { ActionChip, ActionPicker } from './action'
@@ -55,6 +56,7 @@ export function RuleRow({
   dragHandle,
   muted,
   extra,
+  below,
   traceTarget,
 }: {
   rule: Rule
@@ -65,6 +67,7 @@ export function RuleRow({
   dragHandle?: ReactNode
   muted?: boolean
   extra?: ReactNode
+  below?: ReactNode
   /** Link "Почему так?" prefilled with the first match of this rule. */
   traceTarget?: { source: string; path: string }
 }) {
@@ -78,40 +81,43 @@ export function RuleRow({
     // Each row is its own size container: in a narrow sheet the action moves
     // under the name instead of squeezing it to a few letters.
     <div className="@container">
-    <div className={cn('group flex items-center gap-3 bg-card px-3 py-2.5', (!rule.enabled || muted) && 'bg-muted/30')}>
-      {dragHandle}
-      {index != null && <span className="tabular w-5 min-w-max shrink-0 text-right text-[11.5px] text-muted-foreground">{index + 1}</span>}
-      <button type="button" onClick={onOpen} className="min-w-0 flex-1 text-left outline-none focus-visible:underline" disabled={!onOpen}>
-        <div className="flex min-w-0 items-center gap-2">
-          <span className={cn('truncate text-[13.5px] font-medium', (!rule.enabled || muted) && 'text-muted-foreground line-through decoration-muted-foreground/40')}>{rule.name}</span>
-          {typeof change === 'object' ? <DraftMark change={change} /> : change ? <StatusBadge tone="draft" className="shrink-0">изменено</StatusBadge> : null}
-          {rule.source.type !== 'manual' && <span className="hidden shrink-0 text-[11px] text-muted-foreground @xl:inline">{rule.source.label ?? rule.source.type}</span>}
-        </div>
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="truncate text-[12px] text-muted-foreground">{matchSummary(rule.matches, 3, config?.sets)}</span>
-          <FamProto rule={rule} />
-        </div>
-        <ActionChip action={rule.action} className="mt-1.5 max-w-full @lg:hidden" />
-      </button>
-      {extra}
-      <ActionChip action={rule.action} className="hidden max-w-[240px] shrink-0 @lg:inline-flex" />
-      {traceTarget && firstTarget && (
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <a
-                href={href(traceTarget.path, { src: traceTarget.source, t: firstTarget })}
-                className="hidden size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 group-hover:opacity-100 hover:bg-muted hover:text-foreground focus-visible:opacity-100 md:inline-flex"
-                aria-label="Почему так?"
-              />
-            }
-          >
-            <Route className="size-3.5" />
-          </TooltipTrigger>
-          <TooltipContent>Проверить маршрут: {firstTarget}</TooltipContent>
-        </Tooltip>
-      )}
-      {onToggle && <SavingSwitch checked={rule.enabled} onSave={onToggle} disabled={!can} aria-label={`Правило «${rule.name}»`} />}
+    <div className={cn('group bg-card px-3 py-2.5', (!rule.enabled || muted) && 'bg-muted/30')}>
+      <div className="flex items-center gap-3">
+        {dragHandle}
+        {index != null && <span className="tabular w-5 min-w-max shrink-0 text-right text-[11.5px] text-muted-foreground">{index + 1}</span>}
+        <button type="button" onClick={onOpen} className="min-w-0 flex-1 text-left outline-none focus-visible:underline" disabled={!onOpen}>
+          <div className="flex min-w-0 items-center gap-2">
+            <span className={cn('truncate text-[13.5px] font-medium', (!rule.enabled || muted) && 'text-muted-foreground line-through decoration-muted-foreground/40')}>{rule.name}</span>
+            {typeof change === 'object' ? <DraftMark change={change} /> : change ? <StatusBadge tone="draft" className="shrink-0">изменено</StatusBadge> : null}
+            {rule.source.type !== 'manual' && <span className="hidden shrink-0 text-[11px] text-muted-foreground @xl:inline">{rule.source.label ?? rule.source.type}</span>}
+          </div>
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="truncate text-[12px] text-muted-foreground">{matchSummary(rule.matches, 3, config?.sets)}</span>
+            <FamProto rule={rule} />
+          </div>
+          <ActionChip action={rule.action} className="mt-1.5 max-w-full @lg:hidden" />
+        </button>
+        {extra}
+        <ActionChip action={rule.action} className="hidden max-w-[240px] shrink-0 @lg:inline-flex" />
+        {traceTarget && firstTarget && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <a
+                  href={href(traceTarget.path, { src: traceTarget.source, t: firstTarget })}
+                  className="hidden size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 group-hover:opacity-100 hover:bg-muted hover:text-foreground focus-visible:opacity-100 md:inline-flex"
+                  aria-label="Почему так?"
+                />
+              }
+            >
+              <Route className="size-3.5" />
+            </TooltipTrigger>
+            <TooltipContent>Проверить маршрут: {firstTarget}</TooltipContent>
+          </Tooltip>
+        )}
+        {onToggle && <SavingSwitch checked={rule.enabled} onSave={onToggle} disabled={!can} aria-label={`Правило «${rule.name}»`} />}
+      </div>
+      {below && <div className="mt-1.5 flex flex-wrap items-center gap-1.5 pl-8">{below}</div>}
     </div>
     </div>
   )
@@ -344,6 +350,16 @@ export function RuleEditor({
   const editorKey = route.query.get('rule') ?? rule?.id
   const matches = r?.matches
   const sets = config?.sets
+  const groupSuggestions = useMemo(() => {
+    const seen = new Set<string>()
+    for (const policy of config?.policies ?? []) {
+      for (const item of policy.rules) {
+        const value = normalizeRuleGroup(item.group)
+        if (value) seen.add(value)
+      }
+    }
+    return [...seen].sort((a, b) => a.localeCompare(b, 'ru'))
+  }, [config?.policies])
   const errs = useMemo(() => matches?.map((match) => {
     if (match.type !== 'set') return validateMatch(match)
     if (!match.value) return 'Выберите набор'
@@ -566,7 +582,15 @@ export function RuleEditor({
       }
       return
     }
-    const value = { ...r, name: r.name.trim(), ports: port || undefined, matches: r.matches.map((m) => ({ ...m, value: m.value.trim() })) }
+    const normalizedGroup = normalizeRuleGroup(r.group)
+    const value: Rule = {
+      ...r,
+      name: r.name.trim(),
+      ports: port || undefined,
+      matches: r.matches.map((m) => ({ ...m, value: m.value.trim() })),
+    }
+    if (normalizedGroup) value.group = normalizedGroup
+    else delete value.group
     const initial = original.current
     if (destination && initial && transfer) {
       void commit('save', () => transfer.onMove(value, initial, destination))
@@ -596,6 +620,30 @@ export function RuleEditor({
         autoFocus={isNew}
       />
       {nameInvalid && <p id={`${editorId}-name-error`} className="text-[12px] text-bad">{nameErr}</p>}
+    </div>
+  )
+  const groupListId = `${editorId}-group-list`
+  const groupField = (
+    <div className="min-w-0 space-y-1.5">
+      <Label htmlFor={`${editorId}-group`}>Группа</Label>
+      <Input
+        id={`${editorId}-group`}
+        className={compact ? 'h-9' : undefined}
+        list={groupSuggestions.length ? groupListId : undefined}
+        maxLength={64}
+        value={r.group ?? ''}
+        disabled={readonly}
+        placeholder="Без группы (необязательно)"
+        onChange={(event) => {
+          const nextValue = sanitizeRuleGroupInput(event.target.value)
+          set({ group: nextValue || undefined })
+        }}
+      />
+      {groupSuggestions.length > 0 && (
+        <datalist id={groupListId}>
+          {groupSuggestions.map((group) => <option key={group} value={group} />)}
+        </datalist>
+      )}
     </div>
   )
   const toggle = (
@@ -847,33 +895,43 @@ export function RuleEditor({
   const fields = (
     <>
       {compact ? (
-        <div className="min-w-0 rounded-xl border border-border bg-card px-3 py-2">
-          {isNew ? (
-            <div className="grid min-w-0 items-end gap-2.5 py-1 @min-[380px]:grid-cols-[minmax(0,1fr)_auto]">
-              {name}{toggle}
-            </div>
-          ) : (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-                {toggle}
-                {!readonly && editing !== 'name' && (
-                  <Button id={`${editorId}-name-toggle`} type="button" variant="ghost" size="sm" className="ml-auto min-h-9" onClick={editName}>
-                    <Pencil aria-hidden="true" /> Переименовать
-                  </Button>
-                )}
+        <>
+          <div className="min-w-0 rounded-xl border border-border bg-card px-3 py-2">
+            {isNew ? (
+              <div className="grid min-w-0 items-end gap-2.5 py-1 @min-[380px]:grid-cols-[minmax(0,1fr)_auto]">
+                {name}{toggle}
               </div>
-              {editing === 'name' && !readonly && (
-                <div className="mt-2.5 space-y-2.5 border-t border-border pt-2.5">
-                  {name}
-                  <div className="flex justify-end">
-                    <Button type="button" variant="outline" size="sm" className="min-h-9" onClick={finishName} aria-label="Готово, название правила">Готово</Button>
-                  </div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                  {toggle}
+                  {!readonly && editing !== 'name' && (
+                    <Button id={`${editorId}-name-toggle`} type="button" variant="ghost" size="sm" className="ml-auto min-h-9" onClick={editName}>
+                      <Pencil aria-hidden="true" /> Переименовать
+                    </Button>
+                  )}
                 </div>
-              )}
-            </>
-          )}
-        </div>
-      ) : name}
+                {editing === 'name' && !readonly && (
+                  <div className="mt-2.5 space-y-2.5 border-t border-border pt-2.5">
+                    {name}
+                    <div className="flex justify-end">
+                      <Button type="button" variant="outline" size="sm" className="min-h-9" onClick={finishName} aria-label="Готово, название правила">Готово</Button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+          <div className="min-w-0 rounded-xl border border-border bg-card px-3 py-2.5">
+            {groupField}
+          </div>
+        </>
+      ) : (
+        <>
+          {name}
+          {groupField}
+        </>
+      )}
 
       {compact ? <>{compactConditions}{compactAction}</> : (
         <>

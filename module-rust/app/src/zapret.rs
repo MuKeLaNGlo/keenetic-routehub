@@ -2,7 +2,7 @@ use std::{
     fs::OpenOptions,
     io::{Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
@@ -21,10 +21,40 @@ const TEST_BIT: u32 = 0x00100000;
 const STRATEGIES: [&str; 4] = ["custom", "variant-1", "variant-2", "variant-3"];
 const SERVICES: [&str; 2] = ["youtube", "discord"];
 
-pub const YOUTUBE_DOMAINS: &str =
-    "youtube.com,youtu.be,youtube-nocookie.com,googlevideo.com,ytimg.com,youtubei.googleapis.com";
-pub const DISCORD_DOMAINS: &str =
-    "discord.com,discordapp.com,discordapp.net,discord.gg,discord.media";
+pub const YOUTUBE_DOMAINS: &str = "youtube.com,youtu.be,youtube-nocookie.com,googlevideo.com,ytimg.com,youtubei.googleapis.com,yt3.ggpht.com,ggpht.com,wide-youtube.l.google.com,youtube.googleapis.com,withyoutube.com,jnn-pa.googleapis.com";
+pub const DISCORD_DOMAINS: &str = "discord.com,discordapp.com,discordapp.net,discord.gg,discord.media,discord.co,discord.dev,discord.gift,discord.gifts,discordcdn.com,dis.gd,discord-attachments-uploads-prd.storage.googleapis.com,hammerandchisel.ssl.zendesk.com";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ZapretCounters {
+    pub packets: u64,
+    pub bytes: u64,
+    pub queue_seq: u64,
+    pub diag_packets: u64,
+    pub packets_seen: bool,
+    pub mode: String,
+    pub udp_reachable: bool,
+}
+
+impl ZapretCounters {
+    pub fn from_raw(
+        packets: u64,
+        bytes: u64,
+        queue_seq: u64,
+        diag_packets: u64,
+        mode: String,
+        udp_reachable: bool,
+    ) -> Self {
+        Self {
+            packets,
+            bytes,
+            queue_seq,
+            diag_packets,
+            packets_seen: packets > 0,
+            mode,
+            udp_reachable,
+        }
+    }
+}
 
 pub struct Zapret {
     helper_dir: PathBuf,
@@ -111,6 +141,130 @@ impl Zapret {
                         .all(|c| c.is_ascii_alphanumeric() || b".+-".contains(&c))
             }))
         .then(|| version.to_owned())
+    }
+
+    pub async fn counters(&self, lan_mode: &str) -> Option<ZapretCounters> {
+        let udp_reachable = lan_mode == "tproxy";
+        timeout(Duration::from_millis(800), async {
+            if let Ok(output) = self.helper("counters").output().await
+                && output.status.success()
+                && let Ok(text) = std::str::from_utf8(&output.stdout)
+                && let Some(parsed) = parse_counters_kv(text, udp_reachable)
+            {
+                return Some(parsed);
+            }
+            let custom_path = std::env::var_os("ROUTEHUB_ZAPRET_PATH");
+            self.counters_direct_with_path(udp_reachable, custom_path.as_deref())
+                .await
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn counters_direct_with_path(
+        &self,
+        udp_reachable: bool,
+        custom_path: Option<&std::ffi::OsStr>,
+    ) -> Option<ZapretCounters> {
+        let (queue, ipv6, state_mode) = self.read_runtime_hint();
+        let (out4, out6) = if ipv6 {
+            tokio::join!(
+                read_iptables_chain("iptables", custom_path),
+                read_iptables_chain("ip6tables", custom_path),
+            )
+        } else {
+            (read_iptables_chain("iptables", custom_path).await, None)
+        };
+
+        let mut packets = 0u64;
+        let mut bytes = 0u64;
+        let mut diag_packets = 0u64;
+        let mut chain_present = false;
+
+        if let Some(text) = out4 {
+            chain_present = true;
+            let (p, b, d) = parse_iptables_counters(&text);
+            packets = packets.saturating_add(p);
+            bytes = bytes.saturating_add(b);
+            diag_packets = d;
+        }
+        if let Some(text) = out6 {
+            chain_present = true;
+            let (p, b, _) = parse_iptables_counters(&text);
+            packets = packets.saturating_add(p);
+            bytes = bytes.saturating_add(b);
+        }
+
+        if !chain_present {
+            return None;
+        }
+
+        let proc_dir = std::env::var_os("ROUTEHUB_ZAPRET_PROC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/proc"));
+        let queue_seq = queue_seq_at(&proc_dir, queue).unwrap_or(0);
+        let mode = if let Some(mode) = state_mode {
+            mode
+        } else {
+            detect_queue_mode(&proc_dir)
+        };
+
+        Some(ZapretCounters::from_raw(
+            packets,
+            bytes,
+            queue_seq,
+            diag_packets,
+            mode,
+            udp_reachable,
+        ))
+    }
+
+    fn read_runtime_hint(&self) -> (u16, bool, Option<String>) {
+        let mut queue = 314u16;
+        let mut ipv6 = false;
+        let mut mode = None;
+
+        if let Ok(conf) = std::fs::read_to_string(self.data_dir.join("zapret.conf")) {
+            for line in conf.lines() {
+                if let Some((key, val)) = line.split_once('=') {
+                    match key.trim() {
+                        "QUEUE" => {
+                            if let Ok(q) = val.trim().parse::<u16>() {
+                                queue = q;
+                            }
+                        }
+                        "IPV6" => ipv6 = val.trim() == "1",
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let state_dir = std::env::var_os("ROUTEHUB_ZAPRET_RUN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/var/run/routehub-zapret"));
+        if let Ok(state) = std::fs::read_to_string(state_dir.join("child")) {
+            let fields: Vec<_> = state.split_whitespace().collect();
+            if fields.len() >= 4
+                && let Ok(pid) = fields[0].parse::<i32>()
+                && pid > 1
+                // SAFETY: kill(pid, 0) only probes process liveness without sending a signal.
+                && unsafe { libc::kill(pid, 0) } == 0
+            {
+                if let Ok(q) = fields[2].parse::<u16>() {
+                    queue = q;
+                }
+                ipv6 = fields[3] == "1";
+                if let Some(m) = fields.get(4)
+                    && matches!(*m, "connbytes" | "userspace")
+                {
+                    mode = Some((*m).to_owned());
+                }
+            }
+        }
+
+        (queue, ipv6, mode)
     }
 
     async fn read_helper(&self, action: &str) -> Option<String> {
@@ -451,6 +605,165 @@ fn queue_sample(queue: u16) -> Option<(u32, u32)> {
     })
 }
 
+fn queue_seq_at(proc_dir: &Path, queue: u16) -> Option<u64> {
+    let mut text = String::new();
+    std::fs::File::open(proc_dir.join("net/netfilter/nfnetlink_queue"))
+        .ok()?
+        .take(64 << 10)
+        .read_to_string(&mut text)
+        .ok()?;
+    text.lines().find_map(|line| {
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        if fields.len() < 8 || fields[0].parse::<u16>().ok()? != queue {
+            return None;
+        }
+        let peer = fields[1].parse::<u32>().ok()?;
+        (peer != 0).then(|| fields[7].parse::<u64>().ok()).flatten()
+    })
+}
+
+fn detect_queue_mode(proc_dir: &Path) -> String {
+    match std::fs::read_to_string(proc_dir.join("sys/net/netfilter/nf_conntrack_acct")) {
+        Ok(val) if val.trim() == "1" => "connbytes".to_owned(),
+        _ => "userspace".to_owned(),
+    }
+}
+
+fn resolve_iptables_tool(tool: &str, custom_path: Option<&std::ffi::OsStr>) -> PathBuf {
+    if let Some(paths) = custom_path {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join(tool);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(tool)
+}
+
+async fn run_iptables_args(
+    program: &Path,
+    custom_path: Option<&std::ffi::OsStr>,
+    args: &[&str],
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(path) = custom_path {
+        cmd.env("PATH", path);
+    }
+    cmd.output().await
+}
+
+async fn read_iptables_chain(tool: &str, custom_path: Option<&std::ffi::OsStr>) -> Option<String> {
+    const BASE_ARGS: [&str; 7] = ["-t", "mangle", "-n", "-v", "-x", "--line-numbers", "-L"];
+    let program = resolve_iptables_tool(tool, custom_path);
+    let wait_args = [
+        "-w",
+        "1",
+        BASE_ARGS[0],
+        BASE_ARGS[1],
+        BASE_ARGS[2],
+        BASE_ARGS[3],
+        BASE_ARGS[4],
+        BASE_ARGS[5],
+        BASE_ARGS[6],
+        "RH_ZAPRET_OUT",
+    ];
+    match run_iptables_args(&program, custom_path, &wait_args).await {
+        Ok(output) if output.status.success() => {
+            return String::from_utf8(output.stdout).ok();
+        }
+        Ok(output) if output.status.code() == Some(4) => return None,
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return None,
+    }
+    let no_wait_args = [
+        BASE_ARGS[0],
+        BASE_ARGS[1],
+        BASE_ARGS[2],
+        BASE_ARGS[3],
+        BASE_ARGS[4],
+        BASE_ARGS[5],
+        BASE_ARGS[6],
+        "RH_ZAPRET_OUT",
+    ];
+    let output = run_iptables_args(&program, custom_path, &no_wait_args)
+        .await
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8(output.stdout).ok())
+        .flatten()
+}
+
+pub fn parse_iptables_counters(output: &str) -> (u64, u64, u64) {
+    let mut packets = 0u64;
+    let mut bytes = 0u64;
+    let mut diag_packets = 0u64;
+    for line in output.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(num_str), Some(pkts_str), Some(bytes_str), Some(target)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if target != "NFQUEUE" {
+            continue;
+        }
+        let (Ok(_num), Ok(pkts), Ok(rule_bytes)) = (
+            num_str.parse::<u64>(),
+            pkts_str.parse::<u64>(),
+            bytes_str.parse::<u64>(),
+        ) else {
+            continue;
+        };
+        if fields.any(|token| token == "0x100000/0x100000") {
+            diag_packets = diag_packets.saturating_add(pkts);
+        } else {
+            packets = packets.saturating_add(pkts);
+            bytes = bytes.saturating_add(rule_bytes);
+        }
+    }
+    (packets, bytes, diag_packets)
+}
+
+pub fn parse_counters_kv(text: &str, udp_reachable: bool) -> Option<ZapretCounters> {
+    let mut packets = None;
+    let mut bytes = None;
+    let mut queue_seq = None;
+    let mut diag_packets = None;
+    let mut mode = None;
+    for token in text.split_whitespace() {
+        let (key, value) = token.split_once('=')?;
+        match key {
+            "packets" => packets = Some(value.parse::<u64>().ok()?),
+            "bytes" => bytes = Some(value.parse::<u64>().ok()?),
+            "queue_seq" => queue_seq = Some(value.parse::<u64>().ok()?),
+            "diag_packets" => diag_packets = Some(value.parse::<u64>().ok()?),
+            "mode" => {
+                if !matches!(value, "" | "connbytes" | "userspace") {
+                    return None;
+                }
+                mode = Some(value.to_owned());
+            }
+            _ => {}
+        }
+    }
+    Some(ZapretCounters::from_raw(
+        packets?,
+        bytes?,
+        queue_seq?,
+        diag_packets?,
+        mode?,
+        udp_reachable,
+    ))
+}
+
 #[derive(Debug)]
 enum ProbeError {
     NoMark,
@@ -582,6 +895,7 @@ fn parse_managed(data: &str) -> Result<(Vec<&str>, Vec<&str>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn managed_policy_rejects_profile_overrides() {
@@ -592,5 +906,204 @@ mod tests {
         assert!(
             parse_managed("--hostlist-domains=unrelated.example\n--lua-desync=fragment").is_err()
         );
+    }
+
+    #[test]
+    fn parses_iptables_counters_excluding_diagnostic_rule_1() {
+        let sample = "\
+Chain RH_ZAPRET_OUT (1 references)
+num   pkts bytes target     prot opt in     out     source               destination
+1        4   240 NFQUEUE    tcp  --  *      *       0.0.0.0/0            0.0.0.0/0            tcp dpt:443 mark match 0x100000/0x100000 mark match ! 0x40000000/0x40000000 connbytes 1:15 mode packets dir original NFQUEUE num 314
+2       15  2100 NFQUEUE    tcp  --  *      *       0.0.0.0/0            0.0.0.0/0            tcp dpt:80 mark match ! 0x40000000/0x40000000 connbytes 1:15 mode packets dir original NFQUEUE num 314 bypass
+3       27  8900 NFQUEUE    tcp  --  *      *       0.0.0.0/0            0.0.0.0/0            tcp dpt:443 mark match ! 0x40000000/0x40000000 connbytes 1:15 mode packets dir original NFQUEUE num 314 bypass
+4        8  1024 NFQUEUE    udp  --  *      *       0.0.0.0/0            0.0.0.0/0            udp dpt:443 mark match ! 0x40000000/0x40000000 connbytes 1:15 mode packets dir original NFQUEUE num 314 bypass
+";
+        let (packets, bytes, diag_packets) = parse_iptables_counters(sample);
+        assert_eq!(diag_packets, 4);
+        assert_eq!(packets, 50);
+        assert_eq!(bytes, 12024);
+
+        let counters =
+            ZapretCounters::from_raw(packets, bytes, 54, diag_packets, "connbytes".into(), true);
+        assert!(counters.packets_seen);
+        assert!(counters.udp_reachable);
+        assert_eq!(counters.mode, "connbytes");
+
+        // Diagnostic-only traffic (rules 2+ == 0 and queue_seq == diag_packets) must not mark packets_seen.
+        let diag_only = ZapretCounters::from_raw(0, 0, 4, 4, "userspace".into(), false);
+        assert!(!diag_only.packets_seen);
+        assert!(!diag_only.udp_reachable);
+
+        // Divergent queue_seq > diag_packets with packets == 0 must NOT mark packets_seen.
+        let queue_only = ZapretCounters::from_raw(0, 0, 6, 4, "userspace".into(), false);
+        assert!(!queue_only.packets_seen);
+    }
+
+    #[test]
+    fn classifies_diagnostic_rule_by_mark_regardless_of_line_number() {
+        let without_diag_first = "\
+Chain RH_ZAPRET_OUT (1 references)
+num   pkts bytes target     prot opt in     out     source               destination
+1       15  2100 NFQUEUE    tcp  --  *      *       0.0.0.0/0            0.0.0.0/0            tcp dpt:80 mark match ! 0x40000000/0x40000000 connbytes 1:15 mode packets dir original NFQUEUE num 314 bypass
+2        4   240 NFQUEUE    tcp  --  *      *       0.0.0.0/0            0.0.0.0/0            tcp dpt:443 mark match 0x100000/0x100000 mark match ! 0x40000000/0x40000000 connbytes 1:15 mode packets dir original NFQUEUE num 314
+3        8  1024 NFQUEUE    udp  --  *      *       0.0.0.0/0            0.0.0.0/0            udp dpt:443 mark match ! 0x40000000/0x40000000 connbytes 1:15 mode packets dir original NFQUEUE num 314 bypass
+";
+        let (packets, bytes, diag_packets) = parse_iptables_counters(without_diag_first);
+        assert_eq!(packets, 23);
+        assert_eq!(bytes, 3124);
+        assert_eq!(diag_packets, 4);
+    }
+
+    #[test]
+    fn parses_counters_kv_and_validates_modes() {
+        let parsed = parse_counters_kv(
+            "packets=12 bytes=3456 queue_seq=15 diag_packets=3 mode=connbytes\n",
+            true,
+        )
+        .unwrap();
+        assert_eq!(parsed.packets, 12);
+        assert_eq!(parsed.bytes, 3456);
+        assert_eq!(parsed.queue_seq, 15);
+        assert_eq!(parsed.diag_packets, 3);
+        assert!(parsed.packets_seen);
+        assert_eq!(parsed.mode, "connbytes");
+        assert!(parsed.udp_reachable);
+
+        let inactive = parse_counters_kv(
+            "packets=0 bytes=0 queue_seq=0 diag_packets=0 mode=\n",
+            false,
+        )
+        .unwrap();
+        assert!(!inactive.packets_seen);
+        assert_eq!(inactive.mode, "");
+        assert!(!inactive.udp_reachable);
+
+        assert!(
+            parse_counters_kv(
+                "packets=0 bytes=0 queue_seq=0 diag_packets=0 mode=bad",
+                false
+            )
+            .is_none()
+        );
+        assert!(parse_counters_kv("Usage: routehub-zapret", false).is_none());
+    }
+
+    #[test]
+    fn expanded_domains_are_unique_and_used_in_nfqws2_args() {
+        let expected_youtube = [
+            "youtube.com",
+            "youtu.be",
+            "youtube-nocookie.com",
+            "googlevideo.com",
+            "ytimg.com",
+            "youtubei.googleapis.com",
+            "yt3.ggpht.com",
+            "ggpht.com",
+            "wide-youtube.l.google.com",
+            "youtube.googleapis.com",
+            "withyoutube.com",
+            "jnn-pa.googleapis.com",
+        ];
+        let expected_discord = [
+            "discord.com",
+            "discordapp.com",
+            "discordapp.net",
+            "discord.gg",
+            "discord.media",
+            "discord.co",
+            "discord.dev",
+            "discord.gift",
+            "discord.gifts",
+            "discordcdn.com",
+            "dis.gd",
+            "discord-attachments-uploads-prd.storage.googleapis.com",
+            "hammerandchisel.ssl.zendesk.com",
+        ];
+
+        let yt_list: Vec<&str> = YOUTUBE_DOMAINS.split(',').collect();
+        let dc_list: Vec<&str> = DISCORD_DOMAINS.split(',').collect();
+        assert_eq!(
+            yt_list.iter().copied().collect::<HashSet<_>>().len(),
+            yt_list.len()
+        );
+        assert_eq!(
+            dc_list.iter().copied().collect::<HashSet<_>>().len(),
+            dc_list.len()
+        );
+        for d in expected_youtube {
+            assert!(yt_list.contains(&d), "missing YouTube domain {d}");
+        }
+        for d in expected_discord {
+            assert!(dc_list.contains(&d), "missing Discord domain {d}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let helper_dir = dir.path().join("helpers");
+        let strategies = data_dir.join("zapret-strategies");
+        std::fs::create_dir_all(&strategies).unwrap();
+        for service in ["youtube", "discord"] {
+            let p = strategies.join(format!("{service}-variant-1.args"));
+            std::fs::write(&p, "--filter-tcp=443\n--filter-l7=tls\n--payload=tls_client_hello\n--lua-desync=fake\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let zapret = Zapret::new(helper_dir, data_dir);
+        let selected = Selected {
+            youtube: true,
+            discord: true,
+            youtube_strategy: "variant-1".into(),
+            discord_strategy: "variant-1".into(),
+            ..Default::default()
+        };
+        let args = zapret.args(&selected, None).unwrap();
+        assert!(args.contains(&format!("--hostlist-domains={YOUTUBE_DOMAINS}")));
+        assert!(args.contains(&format!("--hostlist-domains={DISCORD_DOMAINS}")));
+    }
+
+    #[tokio::test]
+    async fn counters_returns_none_when_helper_and_direct_iptables_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper_dir = dir.path().join("helpers");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&helper_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        // Old helper script without `counters` subcommand (exits 1).
+        let helper = helper_dir.join("routehub-zapret");
+        std::fs::write(&helper, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let zapret = Zapret::new(helper_dir, data_dir);
+        assert!(zapret.counters("tproxy").await.is_none());
+        assert!(zapret.counters("redirect-tcp").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn counters_direct_falls_back_when_iptables_rejects_wait_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper_dir = dir.path().join("helpers");
+        let data_dir = dir.path().join("data");
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&helper_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let iptables = bin_dir.join("iptables");
+        std::fs::write(
+            &iptables,
+            "#!/bin/sh\nif [ \"$1\" = \"-w\" ]; then exit 2; fi\nprintf '%s\\n' \\\n  'Chain RH_ZAPRET_OUT (1 references)' \\\n  'num   pkts bytes target     prot opt in     out     source               destination' \\\n  '1       11  2200 NFQUEUE    tcp  --  *      *       0.0.0.0/0            0.0.0.0/0            tcp dpt:443' \\\n  '2        3   180 NFQUEUE    tcp  --  *      *       0.0.0.0/0            0.0.0.0/0            mark match 0x100000/0x100000'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&iptables, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let zapret = Zapret::new(helper_dir, data_dir);
+        let counters = zapret
+            .counters_direct_with_path(true, Some(bin_dir.as_os_str()))
+            .await
+            .unwrap();
+        assert_eq!(counters.packets, 11);
+        assert_eq!(counters.bytes, 2200);
+        assert_eq!(counters.diag_packets, 3);
+        assert!(counters.packets_seen);
+        assert!(counters.udp_reachable);
     }
 }

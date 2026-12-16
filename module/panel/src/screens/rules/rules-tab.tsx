@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { ListChecks, Plus, Upload } from 'lucide-react'
+import { ListChecks, Plus, Search, Upload } from 'lucide-react'
 import type { Action, Config, Policy, Rule } from '@/api/contract'
+import { normalizeRuleGroup } from '@/api/legacy'
 import { useCanWrite, useTopology } from '@/state/resource'
 import { useDraft } from '@/state/draft'
 import { closeQuery, href, setQuery, useRoute } from '@/state/router'
 import { EmptyState, Section } from '@/components/rh/layout'
-import { RuleList, RuleEditor, InheritedRuleRow, emptyRule } from '@/components/rh/rules'
+import { RuleList, RuleEditor, RuleRow, InheritedRuleRow, emptyRule } from '@/components/rh/rules'
 import { ActionChip, ActionPicker } from '@/components/rh/action'
-import { SimpleSelect, WriteButton } from '@/components/rh/controls'
+import { Segmented, SimpleSelect, WriteButton } from '@/components/rh/controls'
 import { Modal } from '@/components/rh/sheet'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -16,6 +17,7 @@ import { inheritedRules, policyChain, type InheritedRule } from '@/lib/policy'
 import { newId, policyById } from '@/lib/entities'
 import { count } from '@/lib/format'
 import { RuleDisclosure } from './disclosure'
+import { groupRulesByGroup, RuleGroupCard, ruleMatchesSearch } from './rule-groups'
 import { RULE_PAGE_SIZE, RulePagination, rulePage } from './rule-pagination'
 import { ScopeChain } from './scope'
 import { inheritSource } from './scopes'
@@ -43,6 +45,11 @@ export function RulesTab({ policyId, compact }: {
   const [batchAction, setBatchAction] = useState<Action>({ kind: 'vpn', target: { type: 'primary' } })
   const [batchBusy, setBatchBusy] = useState(false)
   const [confirmBatchDelete, setConfirmBatchDelete] = useState(false)
+  const [viewOverride, setViewOverride] = useState<'grouped' | 'priority' | null>(null)
+  const [search, setSearch] = useState('')
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set())
+  const [deletingRule, setDeletingRule] = useState<Rule | null>(null)
+  const [deletingBusy, setDeletingBusy] = useState(false)
   const ruleParam = route.query.get('rule')
   const isNew = ruleParam === 'new'
   /** A new rule gets a fresh id per opening; RuleEditor resets its copy when the prop changes. */
@@ -50,13 +57,32 @@ export function RulesTab({ policyId, compact }: {
   const policy = config && policyById(config, policyId)
   const listEnabled = !compact?.editorOnly
   const paginate = !!compact
-  const own = rulePage(policy?.rules.length ?? 0, ownPage)
+  const setsById = useMemo(() => new Map((config?.sets ?? []).map((set) => [set.id, set])), [config?.sets])
+  const hasGroups = useMemo(() => policy?.rules.some((rule) => Boolean(normalizeRuleGroup(rule.group))) ?? false, [policy?.rules])
+  const viewMode = compact ? (viewOverride ?? (hasGroups ? 'grouped' : 'priority')) : 'priority'
+  const isSearching = Boolean(compact && search.trim())
+  const indexedRules = useMemo(() => (policy?.rules ?? []).map((rule, priorityIndex) => ({ rule, priorityIndex })), [policy?.rules])
+  const filteredIndexedRules = useMemo(
+    () => (isSearching ? indexedRules.filter(({ rule }) => ruleMatchesSearch(rule, search, setsById)) : indexedRules),
+    [indexedRules, isSearching, search, setsById],
+  )
+  const groupedBuckets = useMemo(
+    () => (viewMode === 'grouped' ? groupRulesByGroup(filteredIndexedRules, setsById) : []),
+    [viewMode, filteredIndexedRules, setsById],
+  )
+  const activePriorityCount = isSearching ? filteredIndexedRules.length : (policy?.rules.length ?? 0)
+  const own = rulePage(activePriorityCount, ownPage)
   const ownStart = paginate ? own.start : 0
   const ownEnd = paginate ? own.end : own.total
   const visibleRules = useMemo(() => {
     if (!listEnabled || !policy) return []
-    return ownStart === 0 && ownEnd === policy.rules.length ? policy.rules : policy.rules.slice(ownStart, ownEnd)
-  }, [listEnabled, policy, ownStart, ownEnd])
+    const sourceList = isSearching ? filteredIndexedRules.map(({ rule }) => rule) : policy.rules
+    return ownStart === 0 && ownEnd === sourceList.length ? sourceList : sourceList.slice(ownStart, ownEnd)
+  }, [listEnabled, policy, isSearching, filteredIndexedRules, ownStart, ownEnd])
+  const visibleFilteredItems = useMemo(() => {
+    if (!listEnabled || !isSearching) return []
+    return ownStart === 0 && ownEnd === filteredIndexedRules.length ? filteredIndexedRules : filteredIndexedRules.slice(ownStart, ownEnd)
+  }, [listEnabled, isSearching, filteredIndexedRules, ownStart, ownEnd])
   const visibleById = useMemo(() => new Map(visibleRules.map((rule) => [rule.id, rule])), [visibleRules])
   const source = listEnabled && config && policy ? inheritSource(config, policy) : null
   const parents = useMemo(() => config && source && paginate ? policyChain(config, source).chain : [], [config, source, paginate])
@@ -134,11 +160,12 @@ export function RulesTab({ policyId, compact }: {
   }
 
   const chosen = selection ? new Set(policy.rules.filter(({ id }) => selection.has(id)).map(({ id }) => id)) : null
-  const selectedOnPage = chosen ? visibleRules.filter(({ id }) => chosen.has(id)).length : 0
+  const scopeSelectionRules = viewMode === 'grouped' ? filteredIndexedRules.map(({ rule }) => rule) : visibleRules
+  const selectedOnPage = chosen ? scopeSelectionRules.filter(({ id }) => chosen.has(id)).length : 0
   const changePageSelection = (enabled: boolean) => {
     setSelection((current) => {
       const updated = new Set(current)
-      for (const { id } of visibleRules) {
+      for (const { id } of scopeSelectionRules) {
         if (enabled) updated.add(id)
         else updated.delete(id)
       }
@@ -189,27 +216,83 @@ export function RulesTab({ policyId, compact }: {
     </div>
   )
 
-  const ownRules = (
+  const toggleGroupExpand = (key: string) => {
+    setExpandedGroups((current) => {
+      const next = new Set(current)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
+  const allGroupsExpanded = groupedBuckets.length > 0 && groupedBuckets.every((group) => expandedGroups.has(group.key))
+  const setAllGroupsExpanded = (expand: boolean) => {
+    setExpandedGroups(expand ? new Set(groupedBuckets.map((group) => group.key)) : new Set())
+  }
+  const confirmRuleDelete = async () => {
+    if (!deletingRule || deletingBusy || !can) return
+    const targetRule = deletingRule
+    setDeletingBusy(true)
+    try {
+      const saved = await edit(`Удалено правило «${targetRule.name}» из «${policy.name}»`, (c) =>
+        patch(c, (p) => {
+          p.rules = p.rules.filter((x) => x.id !== targetRule.id)
+        }),
+      )
+      if (saved) setDeletingRule(null)
+    } finally {
+      setDeletingBusy(false)
+    }
+  }
+  const compactTraceSource = segment ? `segment:${segment.segmentId}` : undefined
+  const compactSelectionFor = chosen ? (rule: Rule) => (
+    <Checkbox
+      checked={chosen.has(rule.id)}
+      disabled={!can || batchBusy}
+      aria-label={`Выбрать правило «${rule.name}»`}
+      onCheckedChange={(enabled) => {
+        setSelection((current) => {
+          const updated = new Set(current)
+          if (enabled) updated.add(rule.id)
+          else updated.delete(rule.id)
+          return updated
+        })
+      }}
+    />
+  ) : undefined
+
+  const ownRules = isSearching ? (
+    visibleFilteredItems.length ? (
+      <div className="divide-y overflow-hidden rounded-xl ring-1 ring-border">
+        {visibleFilteredItems.map(({ rule, priorityIndex }) => (
+          <RuleRow
+            key={rule.id}
+            rule={rule}
+            index={priorityIndex}
+            dragHandle={compactSelectionFor?.(rule)}
+            traceTarget={compactTraceSource ? { source: compactTraceSource, path: '/trace-preview' } : undefined}
+            onOpen={() => setQuery({ rule: rule.id })}
+            onToggle={!compactSelectionFor ? (v) =>
+              edit(`${v ? 'Включено' : 'Выключено'} правило «${rule.name}»`, (c) =>
+                patch(c, (p) => {
+                  const r = p.rules.find((x) => x.id === rule.id)
+                  if (r) r.enabled = v
+                }),
+              ) : undefined}
+          />
+        ))}
+      </div>
+    ) : (
+      <div className="rounded-xl border border-dashed px-4 py-6 text-center text-[13px] text-muted-foreground">
+        По вашему запросу правила не найдены
+      </div>
+    )
+  ) : (
     <RuleList
       rules={visibleRules}
       indexOffset={ownStart}
-      traceSource={segment ? `segment:${segment.segmentId}` : undefined}
+      traceSource={compactTraceSource}
       tracePath={compact ? '/trace-preview' : undefined}
-      selectionFor={chosen ? (rule) => (
-        <Checkbox
-          checked={chosen.has(rule.id)}
-          disabled={!can || batchBusy}
-          aria-label={`Выбрать правило «${rule.name}»`}
-          onCheckedChange={(enabled) => {
-            setSelection((current) => {
-              const updated = new Set(current)
-              if (enabled) updated.add(rule.id)
-              else updated.delete(rule.id)
-              return updated
-            })
-          }}
-        />
-      ) : undefined}
+      selectionFor={compactSelectionFor}
       onOpen={(id) => setQuery({ rule: id })}
       onToggle={(id, v) =>
         edit(`${v ? 'Включено' : 'Выключено'} правило «${visibleById.get(id)?.name ?? id}»`, (c) =>
@@ -296,17 +379,49 @@ export function RulesTab({ policyId, compact }: {
             {actions}
           </div>
 
-          <section aria-label={`Правила области «${policy.name}»`}>
+          <section aria-label={`Правила области «${policy.name}»`} className="space-y-2.5">
+            {policy.rules.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative min-w-0 flex-1 basis-52">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
+                  <Input
+                    type="search"
+                    value={search}
+                    spellCheck={false}
+                    aria-label="Поиск правил"
+                    placeholder="Поиск по правилу, группе, домену или набору"
+                    className="h-9 min-w-0 pl-9"
+                    onChange={(event) => {
+                      setSearch(event.target.value)
+                      setOwnPage(0)
+                    }}
+                  />
+                </div>
+                <Segmented<'grouped' | 'priority'>
+                  size="sm"
+                  aria-label="Режим отображения правил"
+                  value={viewMode}
+                  options={[
+                    { value: 'grouped', label: 'По группам' },
+                    { value: 'priority', label: 'По приоритету' },
+                  ]}
+                  onChange={(mode) => {
+                    setViewOverride(mode)
+                    setOwnPage(0)
+                  }}
+                />
+              </div>
+            )}
             {chosen && (
-              <div className="mb-2.5 space-y-2.5 rounded-xl border bg-card p-3">
+              <div className="space-y-2.5 rounded-xl border bg-card p-3">
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
                   <label className="flex items-center gap-2 pr-1 text-[13px]">
                     <Checkbox
-                      disabled={!can || batchBusy || !visibleRules.length}
-                      checked={visibleRules.length > 0 && selectedOnPage === visibleRules.length}
-                      indeterminate={selectedOnPage > 0 && selectedOnPage < visibleRules.length}
+                      disabled={!can || batchBusy || !scopeSelectionRules.length}
+                      checked={scopeSelectionRules.length > 0 && selectedOnPage === scopeSelectionRules.length}
+                      indeterminate={selectedOnPage > 0 && selectedOnPage < scopeSelectionRules.length}
                       onCheckedChange={(enabled) => changePageSelection(enabled === true)}
-                    /> На этой странице
+                    /> {viewMode === 'grouped' ? 'Все показанные' : 'На этой странице'}
                   </label>
                   <span className="text-xs text-muted-foreground">Выбрано {chosen.size}</span>
                 </div>
@@ -319,29 +434,99 @@ export function RulesTab({ policyId, compact }: {
                 {batchOperation === 'route' && <ActionPicker value={batchAction} onChange={setBatchAction} disabled={batchBusy} />}
               </div>
             )}
-            {policy.rules.length > 1 && <p className="mb-1.5 text-xs text-muted-foreground">Приоритет сверху вниз</p>}
-            {own.pages > 1 && (
-              <div className="mb-2.5 space-y-2.5">
-                <RulePagination label="Страницы своих правил" page={own} onPage={setOwnPage} />
-                {can && <MoveRuleByPosition
-                  total={own.total}
-                  onMove={(from, to) => {
-                    const rule = policy.rules[from]
-                    if (!rule) return
-                    edit(`Правило «${rule.name}» перемещено на позицию ${to + 1}`, (c) =>
-                      patch(c, (p) => {
-                        const currentIndex = p.rules.findIndex((item) => item.id === rule.id)
-                        if (currentIndex === -1 || to >= p.rules.length || currentIndex === to) return
-                        const [moved] = p.rules.splice(currentIndex, 1)
-                        p.rules.splice(to, 0, moved)
-                      }),
-                    )
-                    setOwnPage(Math.floor(to / RULE_PAGE_SIZE))
-                  }}
-                />}
-              </div>
+            {viewMode === 'grouped' && policy.rules.length > 0 ? (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                  <span>
+                    Группы показаны в порядке приоритета правил
+                    {isSearching ? ` · найдено ${count(filteredIndexedRules.length, ['правило', 'правила', 'правил'])}` : ''}
+                  </span>
+                  {!isSearching && groupedBuckets.length > 1 && (
+                    <button
+                      type="button"
+                      className="text-foreground/80 underline-offset-2 hover:text-foreground hover:underline"
+                      onClick={() => setAllGroupsExpanded(!allGroupsExpanded)}
+                    >
+                      {allGroupsExpanded ? 'Свернуть все' : 'Развернуть все'}
+                    </button>
+                  )}
+                </div>
+                {groupedBuckets.length > 0 ? (
+                  <div className="space-y-2.5">
+                    {groupedBuckets.map((group) => (
+                      <RuleGroupCard
+                        key={group.key ? `g:${group.key}` : '__ungrouped__'}
+                        group={group}
+                        expanded={isSearching || expandedGroups.has(group.key)}
+                        canWrite={can}
+                        batchBusy={batchBusy}
+                        setsById={setsById}
+                        traceSource={compactTraceSource}
+                        tracePath="/trace-preview"
+                        selectionFor={compactSelectionFor}
+                        onToggleExpand={() => toggleGroupExpand(group.key)}
+                        onToggleGroup={(enabled) => {
+                          const ids = new Set(group.items.map(({ rule }) => rule.id))
+                          return edit(`${enabled ? 'Включена' : 'Выключена'} группа «${group.title}»`, (c) =>
+                            patch(c, (p) => {
+                              for (const rule of p.rules) {
+                                if (ids.has(rule.id)) rule.enabled = enabled
+                              }
+                            }),
+                          )
+                        }}
+                        onOpenRule={(id) => setQuery({ rule: id })}
+                        onToggleRule={(rule, enabled) =>
+                          edit(`${enabled ? 'Включено' : 'Выключено'} правило «${rule.name}»`, (c) =>
+                            patch(c, (p) => {
+                              const r = p.rules.find((x) => x.id === rule.id)
+                              if (r) r.enabled = enabled
+                            }),
+                          )
+                        }
+                        onDeleteRule={(rule) => setDeletingRule(rule)}
+                        onInspectSet={(setId) => setQuery({ set: setId, entry: null })}
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-dashed px-4 py-6 text-center text-[13px] text-muted-foreground">
+                    По вашему запросу правила не найдены
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                {policy.rules.length > 1 && (
+                  <p className="text-xs text-muted-foreground">
+                    Приоритет сверху вниз
+                    {isSearching ? ` · найдено ${count(filteredIndexedRules.length, ['правило', 'правила', 'правил'])}` : ''}
+                  </p>
+                )}
+                {own.pages > 1 && (
+                  <div className="space-y-2.5">
+                    <RulePagination label="Страницы своих правил" page={own} onPage={setOwnPage} />
+                    {can && !isSearching && <MoveRuleByPosition
+                      total={own.total}
+                      onMove={(from, to) => {
+                        const rule = policy.rules[from]
+                        if (!rule) return
+                        edit(`Правило «${rule.name}» перемещено на позицию ${to + 1}`, (c) =>
+                          patch(c, (p) => {
+                            const currentIndex = p.rules.findIndex((item) => item.id === rule.id)
+                            if (currentIndex === -1 || to >= p.rules.length || currentIndex === to) return
+                            const [moved] = p.rules.splice(currentIndex, 1)
+                            p.rules.splice(to, 0, moved)
+                          }),
+                        )
+                        setOwnPage(Math.floor(to / RULE_PAGE_SIZE))
+                      }}
+                    />}
+                  </div>
+                )}
+                {ownRules}
+              </>
             )}
-            {ownRules}
           </section>
 
           <div className="grid items-start gap-2.5">
@@ -414,6 +599,21 @@ export function RulesTab({ policyId, compact }: {
           <div className="flex justify-end gap-2">
             <Button variant="outline" disabled={batchBusy} onClick={() => setConfirmBatchDelete(false)}>Отмена</Button>
             <WriteButton variant="destructive" disabled={batchBusy || !chosen?.size} onClick={() => void applyBatch()}>Удалить</WriteButton>
+          </div>
+        )}
+      >{null}</Modal>
+      <Modal
+        open={Boolean(deletingRule)}
+        onClose={() => setDeletingRule(null)}
+        dismissible={!deletingBusy}
+        title="Удалить правило?"
+        description={deletingRule ? `Правило «${deletingRule.name}» будет удалено из «${policy.name}».` : undefined}
+        footer={(
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" disabled={deletingBusy} onClick={() => setDeletingRule(null)}>Отмена</Button>
+            <WriteButton variant="destructive" disabled={deletingBusy || !deletingRule} onClick={() => void confirmRuleDelete()}>
+              {deletingBusy ? 'Удаляем…' : 'Удалить'}
+            </WriteButton>
           </div>
         )}
       >{null}</Modal>

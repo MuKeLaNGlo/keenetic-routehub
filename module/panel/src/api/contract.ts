@@ -156,6 +156,7 @@ export interface Match {
 export interface Rule {
   id: Id
   name: string
+  group?: string
   /** Any match ⇒ rule matches (OR). */
   matches: Match[]
   families: Family[]
@@ -491,6 +492,29 @@ export interface ActiveVpnHealth {
   message: string
 }
 
+export interface ZapretTelemetry {
+  packets?: number
+  bytes?: number
+  queueSeq?: number
+  packetsSeen?: boolean
+  mode?: string
+  udpReachable?: boolean
+  lanMode?: string
+}
+
+export interface ZapretServiceRuntime {
+  engine: ServiceState
+  packetsSeen: boolean
+  payloadCheck: ProbeState
+  effective: string
+  packets?: number
+  bytes?: number
+  queueSeq?: number
+  mode?: string
+  udpReachable?: boolean
+  lanMode?: string
+}
+
 export interface Runtime {
   link: { state: 'online' | 'slow' | 'offline'; latencyMs: number; lastSyncAt: IsoTime }
   vpn?: { enabled: boolean; available: boolean; profile: Id; health?: ActiveVpnHealth }
@@ -505,7 +529,8 @@ export interface Runtime {
   /** Per URL set: outcome of its downloads. Absent = never fetched yet. */
   sets: Record<Id, SetSourceStatus>
   dns: Record<Id, { primary: ProbeResult; fallback: ProbeResult | null; active: 'primary' | 'fallback' | 'none' | 'unknown'; since?: IsoTime; lanActive?: boolean; error?: string }>
-  zapret: Record<ZapretServiceId, { engine: ServiceState; packetsSeen: boolean; payloadCheck: ProbeState; effective: string }>
+  zapret: Record<ZapretServiceId, ZapretServiceRuntime>
+  zapretTelemetry?: ZapretTelemetry
   engines: EngineInfo[]
   trial: TrialState | null
 }

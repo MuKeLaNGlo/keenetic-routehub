@@ -89,14 +89,60 @@ export function filterRuleEntries(records: readonly RuleEntry[], type: EntryFilt
 
 export const ENTRY_TYPE_LABEL = { domain: 'Домен', ip: 'IP-адрес', cidr: 'Подсеть (CIDR)', reference: 'Ссылка', port: 'Порт' } as const
 
-function ipBits(address: string) {
-  if (/^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$/.test(address) && address.split('.').every((part) => Number(part) <= 255)) return 32
-  if (!address.includes(':') || !/^[a-f\d:.]+$/i.test(address)) return 0
-  try {
-    return new URL(`http://[${address}]/`).hostname.startsWith('[') ? 128 : 0
-  } catch {
-    return 0
+function parseIpv4Bits(address: string): bigint | null {
+  if (!/^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$/.test(address)) return null
+  const octets = address.split('.').map(Number)
+  if (octets.some((part) => part > 255)) return null
+  return (BigInt(octets[0]) << 24n) | (BigInt(octets[1]) << 16n) | (BigInt(octets[2]) << 8n) | BigInt(octets[3])
+}
+
+function parseIpv6Groups(part: string): number[] | null {
+  if (!part) return []
+  const items = part.split(':')
+  const groups: number[] = []
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    if (item.includes('.')) {
+      if (i !== items.length - 1) return null
+      const v4 = parseIpv4Bits(item)
+      if (v4 === null) return null
+      groups.push(Number((v4 >> 16n) & 0xffffn), Number(v4 & 0xffffn))
+    } else if (/^[0-9a-f]{1,4}$/i.test(item)) {
+      groups.push(Number.parseInt(item, 16))
+    } else {
+      return null
+    }
   }
+  return groups
+}
+
+function parseIpAddress(address: string): { bits: 32 | 128; value: bigint } | null {
+  const v4 = parseIpv4Bits(address)
+  if (v4 !== null) return { bits: 32, value: v4 }
+  if (!address.includes(':') || !/^[a-f\d:.]+$/i.test(address)) return null
+  try {
+    if (!new URL(`http://[${address}]/`).hostname.startsWith('[')) return null
+  } catch {
+    return null
+  }
+  const halves = address.split('::')
+  if (halves.length > 2 || (halves.length === 2 && halves[0].includes('.'))) return null
+  const left = parseIpv6Groups(halves[0])
+  if (!left) return null
+  let groups: number[]
+  if (halves.length === 2) {
+    const right = parseIpv6Groups(halves[1])
+    if (!right) return null
+    const fill = 8 - left.length - right.length
+    if (fill < 1) return null
+    groups = [...left, ...Array<number>(fill).fill(0), ...right]
+  } else {
+    if (left.length !== 8) return null
+    groups = left
+  }
+  let value = 0n
+  for (const group of groups) value = (value << 16n) | BigInt(group)
+  return { bits: 128, value }
 }
 
 export function validateSetEntry(kind: NamedSet['kind'], input: string): { value: string } | { error: string } {
@@ -109,9 +155,21 @@ export function validateSetEntry(kind: NamedSet['kind'], input: string): { value
     return { value }
   }
   const [address, prefix, ...rest] = value.split('/')
-  const bits = ipBits(address)
-  if (rest.length || !bits || (prefix !== undefined && (!/^\d{1,3}$/.test(prefix) || Number(prefix) > bits))) {
+  const parsed = parseIpAddress(address)
+  if (rest.length || !parsed) {
     return { error: 'Введите IP-адрес или подсеть в формате 192.0.2.0/24.' }
+  }
+  if (parsed.bits === 128 && (parsed.value >> 32n) === 0xffffn) {
+    return { error: 'IPv4-адреса в формате ::ffff:… указывайте как обычный IPv4.' }
+  }
+  if (prefix !== undefined) {
+    if (!/^(0|[1-9]\d{0,2})$/.test(prefix) || Number(prefix) > parsed.bits) {
+      return { error: 'Введите IP-адрес или подсеть в формате 192.0.2.0/24.' }
+    }
+    const hostBits = BigInt(parsed.bits - Number(prefix))
+    if (hostBits > 0n && (parsed.value & ((1n << hostBits) - 1n)) !== 0n) {
+      return { error: 'Укажите адрес сети без битов хоста (например, 192.0.2.0/24).' }
+    }
   }
   return { value }
 }

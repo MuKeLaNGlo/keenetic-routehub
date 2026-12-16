@@ -5,6 +5,7 @@ import type {
 
 export interface LegacyRule {
   name: string
+  group?: string
   domain?: string
   exact?: boolean
   match?: string
@@ -87,6 +88,13 @@ export interface LegacyRuntime {
     available: boolean
     engineStatus?: 'inactive' | 'running' | 'degraded' | 'unknown'
     engineVersion?: string | null
+    packets?: number
+    bytes?: number
+    queueSeq?: number
+    packetsSeen?: boolean
+    mode?: string
+    udpReachable?: boolean
+    lanMode?: string
     youtube: { enabled: boolean; strategy: string }
     discord: { enabled: boolean; strategy: string }
     strategies: { id: string; label: string; services: ZapretServiceId[] }[]
@@ -126,6 +134,26 @@ export const noCapability = { available: false, reason: 'Эта операция
 export const zapretIds = ['youtube', 'discord'] as const
 export const directAction: Action = { kind: 'direct', uplinkId: WAN_ID }
 const inherit: Action = { kind: 'inherit' }
+
+function stripRuleGroupControlChars(value: string): string {
+  return Array.from(value)
+    .filter((ch) => {
+      const code = ch.codePointAt(0) ?? 0
+      return code >= 0x20 && code !== 0x7f && !(code >= 0x80 && code <= 0x9f)
+    })
+    .join('')
+}
+
+export function sanitizeRuleGroupInput(value: string): string {
+  return Array.from(stripRuleGroupControlChars(value)).slice(0, 64).join('')
+}
+
+export function normalizeRuleGroup(value?: string): string | undefined {
+  if (!value) return undefined
+  const trimmed = stripRuleGroupControlChars(value).trim()
+  const normalized = Array.from(trimmed).slice(0, 64).join('').trim()
+  return normalized || undefined
+}
 
 export function same(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right)
@@ -180,8 +208,10 @@ export function fromRule(source: LegacyRule, id: string): Rule {
   if (source.geoSite) matches.push({ type: 'geosite', value: source.geoSite, geoSource: source.geoSource })
   if (source.set) matches.push({ type: 'set', value: source.set })
   const protos: Proto[] = source.network === 'tcp' || source.network === 'udp' ? [source.network] : ['tcp', 'udp']
+  const group = normalizeRuleGroup(source.group)
   return {
     id, name: source.name,
+    ...(group ? { group } : {}),
     matches,
     families: source.cidr ? [family(source.cidr)] : ['v4', 'v6'],
     protos,
@@ -224,14 +254,17 @@ function toRule(rule: Rule, old: LegacyRule | undefined, plan: LegacyPlan): Lega
   const ports = rule.ports?.trim() ?? ''
   const port = ports ? Number(ports) : 0
   if (ports && (!/^\d+$/.test(ports) || port < 1 || port > 65535)) throw new Error('В правиле можно задать один порт от 1 до 65535.')
+  const group = normalizeRuleGroup(rule.group)
   const base: LegacyRule = {
     name: rule.name,
+    ...(group ? { group } : {}),
     target,
     ...(rule.enabled ? {} : { disabled: true }),
     ...(rule.protos.length === 1 ? { network: rule.protos[0] } : {}),
   }
   if (old && same(fromRule(old, rule.id).matches, rule.matches) && same(fromRule(old, rule.id).families, rule.families)) {
-    const unchanged = { ...old, ...base, disabled: !rule.enabled, network: base.network, port: port || undefined }
+    const { group: _oldGroup, ...oldRest } = old
+    const unchanged = { ...oldRest, ...base, disabled: !rule.enabled, network: base.network, port: port || undefined }
     return [unchanged]
   }
   if (!rule.matches.length) throw new Error('Добавьте домен, IP, подсеть, набор или условие GeoIP/GeoSite.')
