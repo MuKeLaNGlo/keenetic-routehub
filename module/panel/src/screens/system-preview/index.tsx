@@ -9,6 +9,7 @@ import { ChangePassword } from '@/screens/auth/ChangePassword'
 import { AutostartTab } from '@/screens/system/Autostart'
 import { Backup } from '@/screens/system/Backup'
 import { Revisions } from '@/screens/system/Revisions'
+import { StorageCard } from '@/screens/system/StorageCard'
 import { Updates } from '@/screens/system/Updates'
 import { changePassword, signOut } from '@/state/auth'
 import { useServerConfig } from '@/state/resource'
@@ -17,6 +18,7 @@ import { navigate, setQuery, useRoute } from '@/state/router'
 const views = [
   ['revisions', 'Ревизии'],
   ['updates', 'Обновления'],
+  ['storage', 'Хранилище'],
   ['autostart', 'Автозапуск'],
   ['backup', 'Копии'],
   ['access', 'Доступ'],
@@ -53,6 +55,7 @@ export default function SystemPreview() {
         )}
         <TabsContent value="revisions"><PanelFeature name="revisions"><Revisions compact /></PanelFeature></TabsContent>
         <TabsContent value="updates"><PanelFeature name="updates"><Updates compact /></PanelFeature></TabsContent>
+        <TabsContent value="storage"><StorageCard compact /></TabsContent>
         <TabsContent value="autostart">{(config.data || !config.error) && <AutostartTab compact />}</TabsContent>
         <TabsContent value="backup">{(config.data || !config.error) && <Backup compact />}</TabsContent>
         <TabsContent value="access" className="space-y-3">

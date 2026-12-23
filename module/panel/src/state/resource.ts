@@ -138,11 +138,11 @@ export function publishSystemUpdate(status: SystemUpdateStatus) {
 const fetchSystemStorage = () => api.getSystemStorage
   ? api.getSystemStorage()
   : Promise.reject(new Error('Сведения о хранилище недоступны.'))
-export const useSystemStorage = () => useResource<SystemStorageReport>('system-storage', fetchSystemStorage, ['runtime', 'tasks'])
+export const useSystemStorage = () => useResource<SystemStorageReport>('system-storage', fetchSystemStorage, ['runtime', 'tasks', 'system-storage'])
 
-/** Publish the latest storage report returned by a cleanup call. */
+/** Publish the latest storage report returned by a cleanup or settings call. */
 export function publishSystemStorage(report: SystemStorageReport) {
-  const e = entry('system-storage', fetchSystemStorage, ['runtime', 'tasks'])
+  const e = entry('system-storage', fetchSystemStorage, ['runtime', 'tasks', 'system-storage'])
   e.publication += 1
   set(e, { data: report, error: null, loading: false, updatedAt: Date.now() })
 }

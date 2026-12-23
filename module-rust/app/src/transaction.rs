@@ -431,8 +431,12 @@ pub fn prune_keep(dir: &Path, keep: usize) -> Result<u64> {
         }
     }
     if let Some(ref mut idx) = index {
+        let before = serde_json::to_vec(&idx.entries).ok();
         sync_entries_with_disk(dir, &mut idx.entries);
-        write_index(dir, idx)?;
+        let changed = before.as_deref() != serde_json::to_vec(&idx.entries).ok().as_deref();
+        if freed > 0 || changed {
+            write_index(dir, idx)?;
+        }
     }
     Ok(freed)
 }

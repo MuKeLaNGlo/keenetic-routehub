@@ -85,6 +85,7 @@ pub(crate) struct App {
     pub(crate) core_runtime_dir: PathBuf,
     pub(crate) cores: crate::core_api::CoreState,
     pub(crate) updater: crate::updater::UpdaterState,
+    pub(crate) storage: crate::storage::StorageState,
     pub(crate) diagnostics: crate::diagnostics_api::Diagnostics,
     dns: crate::dns::DnsControl,
     managed_awg_ports: RwLock<std::collections::HashMap<String, u16>>,
@@ -222,6 +223,82 @@ impl App {
             .try_send(WorkerMessage::PruneRevisions(keep, result))
             .map_err(|_| ServerError::unavailable())?;
         recv.await.map_err(|_| ServerError::unavailable())?
+    }
+
+    pub(crate) fn active_dns_blocklist_id(&self) -> Option<String> {
+        self.dns.active_blocklist_id()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_storage_app(
+        data_dir: PathBuf,
+        core_runtime_dir: PathBuf,
+        log: Option<Arc<Log>>,
+        key: Option<String>,
+    ) -> Arc<Self> {
+        let published = publish(
+            Plan::default(),
+            &Selected::default(),
+            "26.11.9",
+            &crate::runtime::Boot::default(),
+            "0123456789abcdef0123456789abcdef".into(),
+            1,
+            None,
+            Arc::new(GeoCache::default()),
+        )
+        .expect("publish default test plan");
+        let auth = Arc::new(Auth::new(data_dir.join("panel-password.json"), key));
+        let dns = crate::dns::DnsControl::start(
+            data_dir.clone(),
+            None,
+            "127.0.0.0/8".parse().unwrap(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("start test dns control");
+        let (updates, mut receiver) = mpsc::channel::<WorkerMessage>(8);
+        let revisions_dir = data_dir.join("revisions");
+        tokio::spawn(async move {
+            while let Some(msg) = receiver.recv().await {
+                if let WorkerMessage::PruneRevisions(keep, reply) = msg {
+                    let res = crate::transaction::prune_keep(&revisions_dir, keep)
+                        .map_err(ServerError::apply);
+                    let _ = reply.send(res);
+                }
+            }
+        });
+        let storage = crate::storage::StorageState::load(&data_dir);
+        let telemetry = Arc::new(crate::telemetry::Telemetry::new(data_dir.clone()));
+        let zapret = Arc::new(Zapret::new(data_dir.join("helpers"), data_dir.clone()));
+        Arc::new(Self {
+            authority: "127.0.0.1:18387".into(),
+            allowed: "127.0.0.0/8".parse().unwrap(),
+            auth,
+            state: RwLock::new(Arc::new(published)),
+            status: json!({}),
+            log,
+            config_path: data_dir.join("config.json"),
+            helper_dir: data_dir.join("helpers"),
+            engine_path: data_dir.join("xray"),
+            data_dir,
+            updates,
+            topology: crate::topology::TopologyCache::default(),
+            capture_active: false,
+            telemetry,
+            zapret,
+            health: None,
+            subscriptions: Default::default(),
+            core_runtime_dir,
+            cores: Default::default(),
+            updater: Default::default(),
+            storage,
+            diagnostics: crate::diagnostics_api::Diagnostics::default(),
+            dns,
+            managed_awg_ports: RwLock::new(std::collections::HashMap::new()),
+            geo_slot: tokio::sync::Semaphore::new(1),
+        })
     }
 
     async fn refresh_geo_ids(&self, ids: Vec<String>) -> Result<GeoBatchSummary, ServerError> {
@@ -1027,6 +1104,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
             "Не удалось подтвердить адреса профилей каталога при старте; повтор в фоне.",
         );
     }
+    let storage = crate::storage::StorageState::load(&data_dir);
     let app = Arc::new(App {
         authority: address.to_string(),
         allowed,
@@ -1048,6 +1126,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         core_runtime_dir: runtime_dir.path().to_path_buf(),
         cores: Default::default(),
         updater: Default::default(),
+        storage,
         diagnostics,
         dns,
         managed_awg_ports: RwLock::new(awg.ports()),
@@ -1177,6 +1256,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     let mut server = std::pin::pin!(server);
     let refresh = crate::subscriptions_api::schedule(app.clone());
     let geo_refresh = watch_geo(app.clone());
+    let storage_cleanup = crate::storage::watch_storage_cleanup(app.clone());
     let telemetry_run = telemetry.run();
     let _startup_confirm = tokio::spawn(crate::updater::confirm_startup(app.clone()));
     let last_config = xray::private_copy(xray.config_file()).ok();
@@ -1214,6 +1294,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     let mut refresh = std::pin::pin!(refresh);
     let mut health_worker = std::pin::pin!(health_worker);
     let mut geo_refresh = std::pin::pin!(geo_refresh);
+    let mut storage_cleanup = std::pin::pin!(storage_cleanup);
     let mut telemetry_run = std::pin::pin!(telemetry_run);
     let (stop, stopping) = oneshot::channel::<ShutdownAction>();
     let mut task = tokio::spawn(async move {
@@ -1308,6 +1389,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         tokio::select! {
             _ = &mut health_worker => unreachable!(),
             _ = &mut geo_refresh => unreachable!(),
+            _ = &mut storage_cleanup => unreachable!(),
             _ = &mut refresh => unreachable!(),
             _ = &mut telemetry_run => unreachable!(),
             _ = sigusr2.recv() => {

@@ -27,6 +27,8 @@ import type {
   ServiceCheckItem,
   StorageCleanupRequest,
   StorageCleanupResult,
+  StorageReclaimableBreakdown,
+  StorageSettingsRequest,
   SubscriptionPreview,
   SubscriptionStatus,
   SystemStorageReport,
@@ -166,7 +168,7 @@ export class MockRouteHub implements RouteHubApi {
     window.addEventListener('storage', (e) => {
       if (e.key !== STORAGE_KEY) return
       this.s = this.load()
-      ;(['config', 'runtime', 'events', 'tasks', 'topology', 'capabilities'] as ChangeTopic[]).forEach((t) => this.emit(t, false))
+      ;(['config', 'runtime', 'events', 'tasks', 'topology', 'capabilities', 'system-storage'] as ChangeTopic[]).forEach((t) => this.emit(t, false))
     })
     this.resumeTrial()
     // Runtime "ticks": link heartbeat + probe freshness.
@@ -294,7 +296,7 @@ export class MockRouteHub implements RouteHubApi {
   reset() {
     this.timers.forEach((t) => clearTimeout(t))
     this.s = fresh()
-    ;(['config', 'runtime', 'events', 'tasks', 'topology', 'capabilities'] as ChangeTopic[]).forEach((t) => this.emit(t))
+    ;(['config', 'runtime', 'events', 'tasks', 'topology', 'capabilities', 'system-storage'] as ChangeTopic[]).forEach((t) => this.emit(t))
   }
 
   /* ───────────── reads ───────────── */
@@ -441,16 +443,51 @@ export class MockRouteHub implements RouteHubApi {
     await this.latency(80, 200)
     return clone(this.s.systemUpdate)
   }
-  async getSystemStorage(): Promise<SystemStorageReport> {
-    await this.latency(80, 200)
-    const st = clone(this.s.systemStorage)
+  private ensureSystemStorageState(): SystemStorageReport {
+    const st = this.s.systemStorage
+    const defaults = seedSystemStorage()
+    if (st.breakdown.backupsBytes === undefined) st.breakdown.backupsBytes = defaults.breakdown.backupsBytes ?? 0
+    if (st.breakdown.otherBytes === undefined) {
+      const installMount = st.mounts.find((m) => m.id === 'install')
+      const tracked =
+        st.breakdown.binaryBytes
+        + st.breakdown.rollbackBytes
+        + st.breakdown.geoipBytes
+        + st.breakdown.dnsBlocklistBytes
+        + st.breakdown.revisionsBytes
+        + st.breakdown.xrayCoreBytes
+        + st.breakdown.logsBytes
+        + (st.breakdown.backupsBytes ?? 0)
+      st.breakdown.otherBytes = installMount ? Math.max(0, installMount.usedBytes - tracked) : (defaults.breakdown.otherBytes ?? 0)
+    }
+    if (!st.reclaimableByCategory) {
+      st.reclaimableByCategory = {
+        revisionsBytes: Math.round(st.breakdown.revisionsBytes * 0.85),
+        logsBytes: st.breakdown.logsBytes,
+        tempBytes: st.breakdown.tempBytes,
+        backupsBytes: st.breakdown.backupsBytes ?? 0,
+        rollbackBytes: this.s.systemUpdate.rollback.available ? st.breakdown.rollbackBytes : 0,
+      }
+    }
+    if (!st.autoCleanup) {
+      st.autoCleanup = clone(defaults.autoCleanup!)
+    }
     st.updateBusy = SYSTEM_UPDATE_ACTIVE_STATES.includes(this.s.systemUpdate.state)
     st.rollbackAvailable = this.s.systemUpdate.rollback.available
-    if (!st.rollbackAvailable) st.breakdown.rollbackBytes = 0
-    const safeReclaimable = st.safeReclaimableBytes ?? (st.breakdown.revisionsBytes + st.breakdown.logsBytes + st.breakdown.tempBytes)
-    st.safeReclaimableBytes = safeReclaimable
-    st.reclaimableBytes = st.breakdown.rollbackBytes + safeReclaimable
+    if (!st.rollbackAvailable) {
+      st.breakdown.rollbackBytes = 0
+      st.reclaimableByCategory.rollbackBytes = 0
+    } else {
+      st.reclaimableByCategory.rollbackBytes = st.breakdown.rollbackBytes
+    }
+    const r = st.reclaimableByCategory
+    st.safeReclaimableBytes = r.revisionsBytes + r.logsBytes + r.tempBytes + r.backupsBytes
+    st.reclaimableBytes = r.rollbackBytes + st.safeReclaimableBytes
     return st
+  }
+  async getSystemStorage(): Promise<SystemStorageReport> {
+    await this.latency(80, 200)
+    return clone(this.ensureSystemStorageState())
   }
   async cleanupSystemStorage(req: StorageCleanupRequest): Promise<StorageCleanupResult> {
     await this.latency(180, 360)
@@ -458,34 +495,40 @@ export class MockRouteHub implements RouteHubApi {
     if (SYSTEM_UPDATE_ACTIVE_STATES.includes(this.s.systemUpdate.state)) {
       throw new Error('Очистка недоступна во время обновления RouteHub.')
     }
-    const st = this.s.systemStorage
+    const st = this.ensureSystemStorageState()
+    const r: StorageReclaimableBreakdown = st.reclaimableByCategory!
     let freedInstall = 0
     let freedTmp = 0
-    const currentReclaimableRevisions = Math.max(
-      0,
-      (st.safeReclaimableBytes ?? (Math.round(st.breakdown.revisionsBytes * 0.85) + st.breakdown.logsBytes + st.breakdown.tempBytes))
-        - st.breakdown.logsBytes
-        - st.breakdown.tempBytes,
-    )
-    let remainingReclaimableRevisions = currentReclaimableRevisions
+    const pruneRevisions = Boolean(req.pruneRevisions || req.allSafe)
+    const cleanLogs = Boolean(req.cleanLogs || req.allSafe)
+    const cleanTemp = Boolean(req.cleanTemp || req.allSafe)
+    const cleanBackups = Boolean(req.cleanBackups || req.allSafe)
     if (req.discardRollback && this.s.systemUpdate.rollback.available) {
       freedInstall += st.breakdown.rollbackBytes
       st.breakdown.rollbackBytes = 0
+      r.rollbackBytes = 0
       st.rollbackAvailable = false
       this.s.systemUpdate.rollback = { available: false, version: null, backedUpAt: null }
     }
-    if (req.pruneRevisions && remainingReclaimableRevisions > 0) {
-      freedInstall += remainingReclaimableRevisions
-      st.breakdown.revisionsBytes = Math.max(0, st.breakdown.revisionsBytes - remainingReclaimableRevisions)
-      remainingReclaimableRevisions = 0
+    if (pruneRevisions && r.revisionsBytes > 0) {
+      freedInstall += r.revisionsBytes
+      st.breakdown.revisionsBytes = Math.max(0, st.breakdown.revisionsBytes - r.revisionsBytes)
+      r.revisionsBytes = 0
     }
-    if (req.cleanLogs && st.breakdown.logsBytes > 0) {
-      freedInstall += st.breakdown.logsBytes
-      st.breakdown.logsBytes = 0
+    if (cleanLogs && r.logsBytes > 0) {
+      freedInstall += r.logsBytes
+      st.breakdown.logsBytes = Math.max(0, st.breakdown.logsBytes - r.logsBytes)
+      r.logsBytes = 0
     }
-    if (req.cleanTemp && st.breakdown.tempBytes > 0) {
-      freedTmp += st.breakdown.tempBytes
-      st.breakdown.tempBytes = 0
+    if (cleanTemp && r.tempBytes > 0) {
+      freedTmp += r.tempBytes
+      st.breakdown.tempBytes = Math.max(0, st.breakdown.tempBytes - r.tempBytes)
+      r.tempBytes = 0
+    }
+    if (cleanBackups && r.backupsBytes > 0) {
+      freedInstall += r.backupsBytes
+      st.breakdown.backupsBytes = Math.max(0, (st.breakdown.backupsBytes ?? 0) - r.backupsBytes)
+      r.backupsBytes = 0
     }
     const installMount = st.mounts.find((m) => m.id === 'install')
     if (installMount && freedInstall > 0) {
@@ -498,19 +541,42 @@ export class MockRouteHub implements RouteHubApi {
       tmpMount.availableBytes = Math.min(tmpMount.totalBytes, tmpMount.availableBytes + freedTmp)
     }
     const freedBytes = freedInstall + freedTmp
-    st.updateBusy = false
-    st.rollbackAvailable = this.s.systemUpdate.rollback.available
-    st.safeReclaimableBytes = remainingReclaimableRevisions + st.breakdown.logsBytes + st.breakdown.tempBytes
-    st.reclaimableBytes = st.breakdown.rollbackBytes + st.safeReclaimableBytes
+    const normalized = this.ensureSystemStorageState()
     this.event({
-      type: 'update',
+      type: 'storage',
       severity: 'info',
       object: { kind: 'component', name: 'Хранилище' },
-      title: `Очистка хранилища завершена`,
+      title: 'Очистка хранилища завершена',
       detail: `Освобождено ${(freedBytes / (1024 * 1024)).toFixed(1)} МБ.`,
     })
-    this.emit('runtime')
-    return { freedBytes, storage: clone(st) }
+    this.emit('system-storage')
+    this.emit('runtime', false)
+    return { freedBytes, storage: clone(normalized) }
+  }
+  async updateStorageSettings(req: StorageSettingsRequest): Promise<SystemStorageReport> {
+    await this.latency(120, 240)
+    this.requireWrite()
+    const st = this.ensureSystemStorageState()
+    const current = st.autoCleanup!
+    const intervalHours =
+      typeof req.intervalHours === 'number' && Number.isFinite(req.intervalHours) && req.intervalHours >= 1
+        ? Math.round(req.intervalHours)
+        : current.intervalHours
+    st.autoCleanup = {
+      ...current,
+      enabled: req.enabled,
+      intervalHours,
+      nextRunAt: req.enabled ? inMin(intervalHours * 60) : null,
+      lastError: null,
+    }
+    this.event({
+      type: 'storage',
+      severity: 'info',
+      object: { kind: 'component', name: 'Хранилище' },
+      title: req.enabled ? `Автоочистка включена (каждые ${intervalHours} ч)` : 'Автоочистка отключена',
+    })
+    this.emit('system-storage')
+    return clone(this.ensureSystemStorageState())
   }
   async refreshDnsBlocklist(): Promise<DnsState> {
     await this.latency(250, 500)

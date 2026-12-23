@@ -615,9 +615,22 @@ export function seedSystemStorage(): SystemStorageReport {
     xrayCoreBytes: 18_874_368,
     logsBytes: 2_202_009,
     tempBytes: 430_080,
+    backupsBytes: 1_654_784,
+    otherBytes: 15_205_223,
   }
-  const safeReclaimableBytes = Math.round(breakdown.revisionsBytes * 0.85) + breakdown.logsBytes + breakdown.tempBytes
-  const reclaimableBytes = breakdown.rollbackBytes + safeReclaimableBytes
+  const reclaimableByCategory = {
+    revisionsBytes: Math.round(breakdown.revisionsBytes * 0.85),
+    logsBytes: 1_916_928,
+    tempBytes: breakdown.tempBytes,
+    backupsBytes: breakdown.backupsBytes,
+    rollbackBytes: breakdown.rollbackBytes,
+  }
+  const safeReclaimableBytes =
+    reclaimableByCategory.revisionsBytes
+    + reclaimableByCategory.logsBytes
+    + reclaimableByCategory.tempBytes
+    + reclaimableByCategory.backupsBytes
+  const reclaimableBytes = reclaimableByCategory.rollbackBytes + safeReclaimableBytes
   return {
     mounts: [
       {
@@ -641,6 +654,16 @@ export function seedSystemStorage(): SystemStorageReport {
     rollbackAvailable: true,
     reclaimableBytes,
     safeReclaimableBytes,
+    reclaimableByCategory,
+    autoCleanup: {
+      enabled: true,
+      intervalHours: 24,
+      lastRunAt: ago(60 * 6),
+      nextRunAt: inMin(60 * 18),
+      lastFreedBytes: 1_420_288,
+      totalFreedBytes: 18_743_296,
+      lastError: null,
+    },
     updateBusy: false,
   }
 }

@@ -582,6 +582,15 @@ impl DnsControl {
         Ok(actual)
     }
 
+    pub fn active_blocklist_id(&self) -> Option<String> {
+        let resolver = self.core.resolver();
+        resolver
+            .settings
+            .adblock
+            .then(|| resolver.settings.lists.first().cloned())
+            .flatten()
+    }
+
     pub async fn snapshot(&self) -> Overview {
         let resolver = self.core.resolver();
         let requested = self.lan_active.load(Ordering::Acquire);

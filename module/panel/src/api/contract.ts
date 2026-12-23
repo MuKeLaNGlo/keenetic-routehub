@@ -689,6 +689,7 @@ export type EventType =
   | 'compat'
   | 'trial'
   | 'subscription'
+  | 'storage'
 
 export interface JournalEvent {
   id: Id
@@ -1101,6 +1102,31 @@ export interface StorageBreakdown {
   xrayCoreBytes: number
   logsBytes: number
   tempBytes: number
+  backupsBytes?: number
+  otherBytes?: number
+}
+
+export interface StorageReclaimableBreakdown {
+  revisionsBytes: number
+  logsBytes: number
+  tempBytes: number
+  backupsBytes: number
+  rollbackBytes: number
+}
+
+export interface StorageAutoCleanup {
+  enabled: boolean
+  intervalHours: number
+  lastRunAt?: string | null
+  nextRunAt?: string | null
+  lastFreedBytes: number
+  totalFreedBytes: number
+  lastError?: string | null
+}
+
+export interface StorageSettingsRequest {
+  enabled: boolean
+  intervalHours?: number
 }
 
 export interface SystemStorageReport {
@@ -1109,6 +1135,8 @@ export interface SystemStorageReport {
   rollbackAvailable: boolean
   reclaimableBytes: number
   safeReclaimableBytes?: number
+  reclaimableByCategory?: StorageReclaimableBreakdown
+  autoCleanup?: StorageAutoCleanup
   updateBusy: boolean
 }
 
@@ -1117,6 +1145,8 @@ export interface StorageCleanupRequest {
   pruneRevisions?: boolean
   cleanLogs?: boolean
   cleanTemp?: boolean
+  cleanBackups?: boolean
+  allSafe?: boolean
 }
 
 export interface StorageCleanupResult {
@@ -1155,7 +1185,7 @@ export interface ConnectionObservation {
 
 /* ───────────────────────────── API interface ─────────────────────────── */
 
-export type ChangeTopic = 'runtime' | 'events' | 'tasks' | 'config' | 'topology' | 'capabilities'
+export type ChangeTopic = 'runtime' | 'events' | 'tasks' | 'config' | 'topology' | 'capabilities' | 'system-storage'
 
 export type ProfileProbeUpdate = { profileId: Id } & (
   | { state: 'running' }
@@ -1233,6 +1263,7 @@ export interface RouteHubApi {
   applySystemUpdate(targetVersion?: string, channel?: SystemUpdateChannel): Promise<SystemUpdateActionResponse>
   rollbackSystemUpdate(): Promise<SystemUpdateActionResponse>
   cleanupSystemStorage?(req: StorageCleanupRequest): Promise<StorageCleanupResult>
+  updateStorageSettings?(req: StorageSettingsRequest): Promise<SystemStorageReport>
   cancelTask(taskId: Id): Promise<void>
 
   /** Push channel (SSE / WebSocket in production). Returns unsubscribe. */

@@ -3,7 +3,7 @@ import { subscriptionPreviewFailure } from '@/lib/subscriptions'
 import type {
   ApplyPlan, ApplyResult, Capabilities, ChangeTopic, CheckComparison, Config, ConnectionObservation, DnsBlocklistState, DnsCheckResult, DnsState, EngineInfo,
   GeoSource, GeoSourceInput, GeoSourceStatus, GeoUpdateResult, JournalEvent, ProfileImportCandidate, ProfileImportOptions, ProbeResult, ProfileProbeUpdate, Proto, Revision, RouteHubApi,
-  RouterResources, RuleImportOptions, RuleImportPreview, Runtime, ServiceCheckItem, ServiceLogStorage, StorageCleanupRequest, StorageCleanupResult, SubscriptionInput, SubscriptionPreview, SubscriptionStatus, SupportReport,
+  RouterResources, RuleImportOptions, RuleImportPreview, Runtime, ServiceCheckItem, ServiceLogStorage, StorageCleanupRequest, StorageCleanupResult, StorageSettingsRequest, SubscriptionInput, SubscriptionPreview, SubscriptionStatus, SupportReport,
   SystemStorageReport, SystemUpdateActionResponse, SystemUpdateChannel, SystemUpdateStatus,
   Task, TaskKind, Topology, TraceQuery, TraceResult, TrafficPeriod, TrafficSeries, UpdateComponent, UpdateInfo,
   ZapretAutoSelectResult, ZapretCheckResult, ZapretServiceId, ZapretStrategy, ZapretTelemetry,
@@ -229,6 +229,7 @@ export class HttpRouteHub implements RouteHubApi {
   private freshRead: Promise<Snapshot> | null = null
   private snapshot: Snapshot | null = null
   private cacheUntil = 0
+  private storageCache: { report: SystemStorageReport; until: number } | null = null
   private recent = new Map<number, { config: Config; planRevision: string }>()
   private revisions = new Map<number, string>()
   private localTasks = new Map<string, Task>()
@@ -750,14 +751,28 @@ export class HttpRouteHub implements RouteHubApi {
     return json<SystemUpdateStatus>('/api/system/update')
   }
 
-  getSystemStorage(): Promise<SystemStorageReport> {
+  async getSystemStorage(): Promise<SystemStorageReport> {
+    if (this.storageCache && Date.now() < this.storageCache.until) {
+      const report = this.storageCache.report
+      this.storageCache = null
+      return report
+    }
+    this.storageCache = null
     return json<SystemStorageReport>('/api/system/storage')
   }
 
   async cleanupSystemStorage(req: StorageCleanupRequest): Promise<StorageCleanupResult> {
     const result = await json<StorageCleanupResult>('/api/system/storage/cleanup', 'POST', req)
-    this.publish('runtime', 'tasks', 'events')
+    this.storageCache = { report: result.storage, until: Date.now() + 800 }
+    this.publish('system-storage', 'runtime', 'tasks', 'events')
     return result
+  }
+
+  async updateStorageSettings(req: StorageSettingsRequest): Promise<SystemStorageReport> {
+    const report = await json<SystemStorageReport>('/api/system/storage/settings', 'PUT', req)
+    this.storageCache = { report, until: Date.now() + 800 }
+    this.publish('system-storage')
+    return report
   }
 
   async checkSystemUpdate(channel?: SystemUpdateChannel): Promise<SystemUpdateStatus> {

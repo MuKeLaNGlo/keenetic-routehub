@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
-import { FlaskRound, GitBranch, LockKeyhole, Moon, Route, Sun, Monitor, Smartphone, ShieldCheck, ListTree } from 'lucide-react'
+import { FlaskRound, GitBranch, HardDrive, LockKeyhole, Moon, Route, Sun, Monitor, Smartphone, ShieldCheck, ListTree } from 'lucide-react'
+import { api } from '@/api'
 import { Command, CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, CommandShortcut } from '@/components/ui/command'
 import { NAV } from './nav'
 import { navigate, href, useRoute } from '@/state/router'
@@ -63,6 +64,11 @@ export function CommandPalette() {
             <CommandItem onSelect={() => go(href('/system', { tab: 'access' }))}>
               <LockKeyhole /> Пароль и сессия
             </CommandItem>
+            {api.getSystemStorage && (
+              <CommandItem onSelect={() => go(href('/system', { tab: 'storage' }))}>
+                <HardDrive /> Хранилище и очистка
+              </CommandItem>
+            )}
             {dirty && (
               <CommandItem onSelect={() => go(href(route.path, { review: '1' }))}>
                 <GitBranch className="text-draft" /> Просмотреть черновик

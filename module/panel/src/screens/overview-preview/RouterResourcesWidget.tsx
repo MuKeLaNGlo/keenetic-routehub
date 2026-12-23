@@ -4,6 +4,7 @@ import type { ResourceCapacity, RouterResources } from '@/api/contract'
 import { Panel } from '@/components/rh/layout'
 import { bytes } from '@/lib/format'
 import { refetch, useResource } from '@/state/resource'
+import { href } from '@/state/router'
 
 const percent = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1, style: 'percent' })
 const resourceKey = 'router-resources'
@@ -86,9 +87,19 @@ function LiveRouterResources() {
             </dl>
           </div>
           <div className="min-w-0">
-            <div className="flex justify-between gap-2">
+            <div className="flex items-center justify-between gap-2">
               <h3 className="text-[12px] font-medium text-muted-foreground">Накопитель</h3>
-              <span className="tabular text-[12px] font-medium">{displayPercent(disk && usagePercent(disk))}</span>
+              <div className="flex items-center gap-2">
+                <span className="tabular text-[12px] font-medium">{displayPercent(disk && usagePercent(disk))}</span>
+                {api.getSystemStorage && (
+                  <a
+                    href={href('/system', { tab: 'storage' })}
+                    className="text-[11.5px] font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                  >
+                    Очистка
+                  </a>
+                )}
+              </div>
             </div>
             {disk && (
               <>

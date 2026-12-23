@@ -1,26 +1,87 @@
 import { useState } from 'react'
-import { HardDrive, Loader2, RefreshCw, Trash2 } from 'lucide-react'
+import { Clock, HardDrive, Loader2, RefreshCw, Sparkles, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/api'
-import type { StorageCleanupRequest, StorageMount, SystemStorageReport } from '@/api/contract'
-import { Mono, WriteButton } from '@/components/rh/controls'
+import type {
+  StorageCleanupRequest,
+  StorageMount,
+  StorageReclaimableBreakdown,
+  SystemStorageReport,
+} from '@/api/contract'
+import { Mono, Segmented, TimeAgo, WriteButton } from '@/components/rh/controls'
 import { Gate, Notice, Panel, Section, SkeletonBlock } from '@/components/rh/layout'
 import { Modal } from '@/components/rh/sheet'
 import { StatusBadge } from '@/components/rh/status'
 import { Button } from '@/components/ui/button'
+import { Switch } from '@/components/ui/switch'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { bytes } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { publishSystemStorage, refetch, useSystemStorage } from '@/state/resource'
+import { publishSystemStorage, refetch, useCanWrite, useSystemStorage } from '@/state/resource'
 
-function formatFreedMib(freedBytes: number): string {
+type CleanupKey = 'allSafe' | 'rollback' | 'revisions' | 'logs' | 'temp' | 'backups'
+
+interface BreakdownRow {
+  id: string
+  label: string
+  description: string
+  bytes: number
+  dotClass: string
+  reclaimable: number
+  reclaimLabel?: string
+  cleanupKey?: CleanupKey
+  cleanupReq?: StorageCleanupRequest
+  requiresConfirm?: boolean
+}
+
+interface StackedSegment {
+  id: string
+  label: string
+  bytes: number
+  colorClass: string
+}
+
+const INTERVAL_OPTIONS = [
+  { value: '6', label: 'Каждые 6 ч' },
+  { value: '12', label: '12 ч' },
+  { value: '24', label: '24 ч' },
+]
+
+const READ_ONLY_REASON = 'Доступ только на чтение: этот ключ панели не может вносить изменения'
+
+function formatFreed(freedBytes: number): string {
   if (freedBytes <= 0) return '0 МБ'
   if (freedBytes < 1024 * 1024) return bytes(freedBytes)
   return `${(freedBytes / (1024 * 1024)).toFixed(1)} МБ`
 }
 
+function formatShare(part: number, total: number): string {
+  if (part <= 0 || total <= 0) return '0%'
+  const pct = (part / total) * 100
+  if (pct < 0.1) return '<0.1%'
+  if (pct < 10) return `${pct.toFixed(1)}%`
+  return `${Math.round(pct)}%`
+}
+
 function mountPercent(mount: StorageMount): number {
   if (!Number.isFinite(mount.totalBytes) || mount.totalBytes <= 0) return 0
   return Math.max(0, Math.min(100, Math.round((mount.usedBytes / mount.totalBytes) * 100)))
+}
+
+function resolveReclaimable(data: SystemStorageReport): StorageReclaimableBreakdown {
+  if (data.reclaimableByCategory) return data.reclaimableByCategory
+  const backups = data.breakdown.backupsBytes ?? 0
+  const fallbackSafe =
+    data.safeReclaimableBytes
+    ?? (data.breakdown.revisionsBytes + data.breakdown.logsBytes + data.breakdown.tempBytes + backups)
+  const revisions = Math.max(0, fallbackSafe - data.breakdown.logsBytes - data.breakdown.tempBytes - backups)
+  return {
+    revisionsBytes: revisions,
+    logsBytes: data.breakdown.logsBytes,
+    tempBytes: data.breakdown.tempBytes,
+    backupsBytes: backups,
+    rollbackBytes: data.rollbackAvailable ? data.breakdown.rollbackBytes : 0,
+  }
 }
 
 export function StorageCard({ compact = false }: { compact?: boolean }) {
@@ -60,22 +121,151 @@ function StoragePanel({
   onRefresh: () => Promise<void>
   refreshing: boolean
 }) {
-  const [cleaning, setCleaning] = useState<'rollback' | 'safe' | null>(null)
+  const canWrite = useCanWrite()
+  const [cleaning, setCleaning] = useState<CleanupKey | null>(null)
   const [confirmRollback, setConfirmRollback] = useState(false)
+  const [savingAuto, setSavingAuto] = useState(false)
 
-  const breakdownItems: [string, number][] = [
-    ['Бинарь', data.breakdown.binaryBytes],
-    ['Откат', data.breakdown.rollbackBytes],
-    ['GeoIP', data.breakdown.geoipBytes],
-    ['Adblock', data.breakdown.dnsBlocklistBytes],
-    ['Ревизии', data.breakdown.revisionsBytes],
-    ['Xray', data.breakdown.xrayCoreBytes],
-    ['Логи', data.breakdown.logsBytes],
-    ['Временные', data.breakdown.tempBytes],
+  const installMount = data.mounts.find((m) => m.id === 'install') ?? data.mounts[0]
+  const backupsBytes = data.breakdown.backupsBytes ?? 0
+  const knownFlashBytes =
+    data.breakdown.xrayCoreBytes
+    + data.breakdown.binaryBytes
+    + data.breakdown.geoipBytes
+    + data.breakdown.dnsBlocklistBytes
+    + data.breakdown.rollbackBytes
+    + data.breakdown.revisionsBytes
+    + data.breakdown.logsBytes
+    + backupsBytes
+  const otherBytes =
+    data.breakdown.otherBytes
+    ?? (installMount ? Math.max(0, installMount.usedBytes - knownFlashBytes) : 0)
+
+  const reclaimable = resolveReclaimable(data)
+  const safeReclaimable =
+    data.safeReclaimableBytes
+    ?? (reclaimable.revisionsBytes + reclaimable.logsBytes + reclaimable.tempBytes + reclaimable.backupsBytes)
+
+  const hasSeparateTmpMount = data.mounts.some((m) => m.id === 'tmp')
+  const maintenanceBytes =
+    data.breakdown.revisionsBytes
+    + data.breakdown.logsBytes
+    + (hasSeparateTmpMount ? 0 : data.breakdown.tempBytes)
+    + backupsBytes
+
+  const segments: StackedSegment[] = [
+    { id: 'xray', label: 'Xray', bytes: data.breakdown.xrayCoreBytes, colorClass: 'bg-sky-500' },
+    { id: 'binary', label: 'Бинарь', bytes: data.breakdown.binaryBytes, colorClass: 'bg-indigo-500' },
+    { id: 'geoip', label: 'GeoIP', bytes: data.breakdown.geoipBytes, colorClass: 'bg-emerald-500' },
+    { id: 'adblock', label: 'Adblock', bytes: data.breakdown.dnsBlocklistBytes, colorClass: 'bg-teal-500' },
+    { id: 'rollback', label: 'Откат', bytes: data.breakdown.rollbackBytes, colorClass: 'bg-amber-500' },
+    {
+      id: 'maintenance',
+      label: hasSeparateTmpMount ? 'Ревизии / логи / бэкапы' : 'Ревизии / логи / временные / бэкапы',
+      bytes: maintenanceBytes,
+      colorClass: 'bg-rose-500',
+    },
+    { id: 'other', label: 'Прочее на разделе', bytes: otherBytes, colorClass: 'bg-zinc-400 dark:bg-zinc-500' },
   ]
 
-  const safeBytes = data.breakdown.revisionsBytes + data.breakdown.logsBytes + data.breakdown.tempBytes
-  const safeReclaimable = data.safeReclaimableBytes ?? safeBytes
+  const stackedTotal = segments.reduce((sum, seg) => sum + Math.max(0, seg.bytes), 0)
+  const visibleSegments = segments.filter((seg) => seg.bytes > 0)
+
+  const rows: BreakdownRow[] = [
+    {
+      id: 'xray',
+      label: 'Xray',
+      description: 'Ядро Xray',
+      bytes: data.breakdown.xrayCoreBytes,
+      dotClass: 'bg-sky-500',
+      reclaimable: 0,
+    },
+    {
+      id: 'binary',
+      label: 'Бинарь',
+      description: 'Бинарь RouteHub',
+      bytes: data.breakdown.binaryBytes,
+      dotClass: 'bg-indigo-500',
+      reclaimable: 0,
+    },
+    {
+      id: 'geoip',
+      label: 'GeoIP',
+      description: 'Базы GeoIP / GeoSite',
+      bytes: data.breakdown.geoipBytes,
+      dotClass: 'bg-emerald-500',
+      reclaimable: 0,
+    },
+    {
+      id: 'adblock',
+      label: 'Adblock',
+      description: 'Фильтр рекламы HaGeZi',
+      bytes: data.breakdown.dnsBlocklistBytes,
+      dotClass: 'bg-teal-500',
+      reclaimable: 0,
+    },
+    {
+      id: 'rollback',
+      label: 'Копия отката',
+      description: 'Резервная копия отката',
+      bytes: data.breakdown.rollbackBytes,
+      dotClass: 'bg-amber-500',
+      reclaimable: data.rollbackAvailable ? reclaimable.rollbackBytes : 0,
+      reclaimLabel: 'можно удалить',
+      cleanupKey: 'rollback',
+      cleanupReq: { discardRollback: true },
+      requiresConfirm: true,
+    },
+    {
+      id: 'revisions',
+      label: 'Ревизии',
+      description: 'Ревизии конфигурации',
+      bytes: data.breakdown.revisionsBytes,
+      dotClass: 'bg-rose-500',
+      reclaimable: reclaimable.revisionsBytes,
+      cleanupKey: 'revisions',
+      cleanupReq: { pruneRevisions: true },
+    },
+    {
+      id: 'logs',
+      label: 'Логи',
+      description: 'Журналы работы и ротированные логи',
+      bytes: data.breakdown.logsBytes,
+      dotClass: 'bg-rose-500',
+      reclaimable: reclaimable.logsBytes,
+      cleanupKey: 'logs',
+      cleanupReq: { cleanLogs: true },
+    },
+    {
+      id: 'temp',
+      label: 'Временные',
+      description: 'Временные файлы',
+      bytes: data.breakdown.tempBytes,
+      dotClass: 'bg-rose-500',
+      reclaimable: reclaimable.tempBytes,
+      cleanupKey: 'temp',
+      cleanupReq: { cleanTemp: true },
+    },
+    {
+      id: 'backups',
+      label: 'Старые бэкапы',
+      description: 'Архивные резервные копии',
+      bytes: backupsBytes,
+      dotClass: 'bg-rose-500',
+      reclaimable: reclaimable.backupsBytes,
+      cleanupKey: 'backups',
+      cleanupReq: { cleanBackups: true },
+    },
+    {
+      id: 'other',
+      label: 'Прочее на разделе',
+      description: 'Другие пакеты и файлы раздела',
+      bytes: otherBytes,
+      dotClass: 'bg-zinc-400 dark:bg-zinc-500',
+      reclaimable: 0,
+    },
+  ]
+
   const busy = cleaning !== null
   const disabledByUpdate = data.updateBusy
   const rollbackDisabled = busy || disabledByUpdate || !data.rollbackAvailable
@@ -92,12 +282,12 @@ function StoragePanel({
   const safeReason = disabledByUpdate
     ? 'Очистка недоступна во время обновления RouteHub'
     : safeReclaimable <= 0
-      ? 'Нет старых ревизий, логов и временных файлов для очистки'
+      ? 'Нет старых ревизий, логов, временных файлов и бэкапов для очистки'
       : busy
         ? 'Выполняется очистка'
         : undefined
 
-  const runCleanup = async (kind: 'rollback' | 'safe', req: StorageCleanupRequest) => {
+  const runCleanup = async (kind: CleanupKey, req: StorageCleanupRequest) => {
     if (!api.cleanupSystemStorage || busy || disabledByUpdate) return
     setCleaning(kind)
     try {
@@ -107,7 +297,7 @@ function StoragePanel({
       if (kind === 'rollback') setConfirmRollback(false)
       toast.success(
         result.freedBytes > 0
-          ? `Очистка выполнена: освобождено ${formatFreedMib(result.freedBytes)}`
+          ? `Очистка выполнена: освобождено ${formatFreed(result.freedBytes)}`
           : 'Очистка выполнена, освобождать нечего',
       )
     } catch (error) {
@@ -118,8 +308,34 @@ function StoragePanel({
     }
   }
 
+  const updateAutoCleanup = async (enabled: boolean, intervalHours: number) => {
+    if (!api.updateStorageSettings || !canWrite || savingAuto) return
+    setSavingAuto(true)
+    try {
+      const report = await api.updateStorageSettings({ enabled, intervalHours })
+      publishSystemStorage(report)
+      toast.success(
+        enabled
+          ? `Автоочистка включена (каждые ${intervalHours} ч)`
+          : 'Автоочистка мусора отключена',
+      )
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Нет ответа от роутера.'
+      toast.error('Не удалось сохранить настройки автоочистки', { description: message })
+    } finally {
+      setSavingAuto(false)
+    }
+  }
+
+  const auto = data.autoCleanup
+  const intervalValue = auto ? String(auto.intervalHours) : '24'
+  const intervalOptions = auto && !INTERVAL_OPTIONS.some((o) => o.value === intervalValue)
+    ? [...INTERVAL_OPTIONS, { value: intervalValue, label: `${auto.intervalHours} ч` }]
+    : INTERVAL_OPTIONS
+
   return (
     <Panel className={cn('space-y-4', compact ? 'p-3.5 sm:p-4' : 'p-4')}>
+      {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
         <div className="min-w-0 space-y-0.5">
           <div className="flex flex-wrap items-center gap-2">
@@ -130,7 +346,7 @@ function StoragePanel({
             )}
           </div>
           <p className="text-[12px] text-muted-foreground">
-            Разделы установки и временной памяти, разбивка файлов RouteHub.
+            Разделы установки и временной памяти, детальная разбивка файлов и управление очисткой.
           </p>
         </div>
         <Button
@@ -146,6 +362,67 @@ function StoragePanel({
         </Button>
       </div>
 
+      {/* Top primary action bar */}
+      {api.cleanupSystemStorage && (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border/80 bg-muted/30 px-3 py-2.5">
+          <WriteButton
+            variant="default"
+            size="sm"
+            disabled={safeDisabled}
+            reason={safeReason}
+            onClick={() =>
+              void runCleanup(
+                'allSafe',
+                data.reclaimableByCategory !== undefined
+                  ? { allSafe: true }
+                  : { pruneRevisions: true, cleanLogs: true, cleanTemp: true },
+              )
+            }
+          >
+            {cleaning === 'allSafe'
+              ? <Loader2 className="animate-spin" aria-hidden="true" />
+              : <Sparkles aria-hidden="true" />}
+            <span>
+              Очистить весь мусор
+              {safeReclaimable > 0 && (
+                <span className="ml-1 tabular opacity-85">· {bytes(safeReclaimable)}</span>
+              )}
+            </span>
+          </WriteButton>
+          {data.rollbackAvailable && (
+            <WriteButton
+              variant="outline"
+              size="sm"
+              disabled={rollbackDisabled}
+              reason={rollbackReason}
+              onClick={() => setConfirmRollback(true)}
+            >
+              {cleaning === 'rollback'
+                ? <Loader2 className="animate-spin" aria-hidden="true" />
+                : <Trash2 aria-hidden="true" />}
+              <span>
+                Удалить копию отката
+                {data.breakdown.rollbackBytes > 0 && (
+                  <span className="ml-1 tabular text-muted-foreground">· {bytes(data.breakdown.rollbackBytes)}</span>
+                )}
+              </span>
+            </WriteButton>
+          )}
+          {safeReclaimable <= 0 && !disabledByUpdate && (
+            <span className="text-[12px] text-muted-foreground">
+              Безопасного мусора нет
+            </span>
+          )}
+        </div>
+      )}
+
+      {disabledByUpdate && (
+        <Notice tone="info" title="Идёт обновление RouteHub">
+          Очистка хранилища временно заблокирована до завершения операции обновления.
+        </Notice>
+      )}
+
+      {/* Mount bars */}
       {data.mounts.length > 0 && (
         <div className="grid gap-3 sm:grid-cols-2">
           {data.mounts.map((mount) => {
@@ -160,7 +437,14 @@ function StoragePanel({
                   </div>
                   <span className="tabular text-[11.5px] font-medium text-muted-foreground">{pct}%</span>
                 </div>
-                <div className="h-2 w-full overflow-hidden rounded-full bg-muted" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label={`${mount.label} (${mount.path})`}>
+                <div
+                  className="h-2 w-full overflow-hidden rounded-full bg-muted"
+                  role="progressbar"
+                  aria-valuenow={pct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label={`${mount.label} (${mount.path})`}
+                >
                   <div className={cn('h-full rounded-full transition-all', barTone)} style={{ width: `${pct}%` }} />
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-x-2 text-[11.5px] text-muted-foreground tabular">
@@ -173,49 +457,234 @@ function StoragePanel({
         </div>
       )}
 
-      <div className="space-y-1.5">
-        <div className="text-[12px] font-medium text-muted-foreground">Разбивка данных RouteHub</div>
-        <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          {breakdownItems.map(([label, size]) => (
-            <div key={label} className="rounded-lg border border-border/80 bg-muted/25 px-2.5 py-2">
-              <dt className="text-[11px] text-muted-foreground">{label}</dt>
-              <dd className="mt-0.5 text-[12.5px] font-medium tabular">{bytes(size)}</dd>
-            </div>
-          ))}
-        </dl>
-      </div>
-
-      {disabledByUpdate && (
-        <Notice tone="info" title="Идёт обновление RouteHub">
-          Очистка хранилища временно заблокирована до завершения операции обновления.
-        </Notice>
-      )}
-
-      {api.cleanupSystemStorage && (
-        <div className="flex flex-wrap items-center gap-2">
-          <WriteButton
-            variant="outline"
-            size="sm"
-            disabled={rollbackDisabled}
-            reason={rollbackReason}
-            onClick={() => setConfirmRollback(true)}
+      {/* Multi-segment stacked breakdown bar for install mount */}
+      {stackedTotal > 0 && (
+        <div className="space-y-2 rounded-lg border border-border/80 bg-muted/20 px-3 py-2.5">
+          <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+            <span className="text-[12px] font-medium text-foreground">
+              Что занимает место{installMount ? ` (${installMount.path})` : ''}
+            </span>
+            <span className="tabular text-[11.5px] text-muted-foreground">
+              Всего учтено {bytes(stackedTotal)}
+            </span>
+          </div>
+          <div
+            className="flex h-3 w-full gap-0.5 overflow-hidden rounded-full bg-muted p-0.5"
+            role="img"
+            aria-label="Диаграмма занятого места по категориям"
           >
-            {cleaning === 'rollback' ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Trash2 aria-hidden="true" />}
-            Удалить копию отката
-          </WriteButton>
-          <WriteButton
-            variant="outline"
-            size="sm"
-            disabled={safeDisabled}
-            reason={safeReason}
-            onClick={() => void runCleanup('safe', { pruneRevisions: true, cleanLogs: true, cleanTemp: true })}
-          >
-            {cleaning === 'safe' ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Trash2 aria-hidden="true" />}
-            Очистить старые ревизии и временные файлы
-          </WriteButton>
+            {visibleSegments.map((seg) => {
+              const pct = (seg.bytes / stackedTotal) * 100
+              return (
+                <Tooltip key={seg.id}>
+                  <TooltipTrigger
+                    render={
+                      <span
+                        className={cn(
+                          'h-full min-w-[3px] first:rounded-l-full last:rounded-r-full transition-all',
+                          seg.colorClass,
+                        )}
+                        style={{ width: `${pct}%` }}
+                      />
+                    }
+                  />
+                  <TooltipContent>
+                    <span className="font-medium">{seg.label}</span>
+                    <span className="ml-1.5 tabular">
+                      {bytes(seg.bytes)} ({formatShare(seg.bytes, stackedTotal)})
+                    </span>
+                  </TooltipContent>
+                </Tooltip>
+              )
+            })}
+          </div>
+          <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+            {visibleSegments.map((seg) => (
+              <span key={seg.id} className="inline-flex items-center gap-1.5">
+                <span className={cn('size-2 shrink-0 rounded-full', seg.colorClass)} aria-hidden="true" />
+                <span>{seg.label}</span>
+                <span className="tabular text-foreground/80">{formatShare(seg.bytes, stackedTotal)}</span>
+              </span>
+            ))}
+          </div>
         </div>
       )}
 
+      {/* Detailed component list */}
+      <div className="space-y-1.5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <span className="text-[12px] font-medium text-muted-foreground">
+            Детальная разбивка по компонентам
+          </span>
+          <span className="text-[11px] text-muted-foreground">Размер · доля</span>
+        </div>
+        <ul className="divide-y divide-border/80 overflow-hidden rounded-lg border border-border/80 bg-card">
+          {rows.map((row) => {
+            const share = formatShare(row.bytes, stackedTotal)
+            const canCleanRow = Boolean(api.cleanupSystemStorage && row.cleanupKey && row.reclaimable > 0)
+            const isRowCleaning = cleaning === row.cleanupKey
+            const rowDisabled = busy || disabledByUpdate
+            const rowReason = disabledByUpdate
+              ? 'Очистка недоступна во время обновления RouteHub'
+              : busy
+                ? 'Выполняется очистка'
+                : undefined
+            return (
+              <li
+                key={row.id}
+                className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3 py-2 text-[12.5px]"
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                  <span className={cn('size-2.5 shrink-0 rounded-full', row.dotClass)} aria-hidden="true" />
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-medium text-foreground">{row.label}</span>
+                      {row.reclaimable > 0 && (
+                        <StatusBadge
+                          tone={row.requiresConfirm ? 'warn' : 'muted'}
+                          className="h-4.5 px-1.5 text-[10.5px]"
+                        >
+                          {row.reclaimLabel ?? 'мусор'}: {bytes(row.reclaimable)}
+                        </StatusBadge>
+                      )}
+                    </div>
+                    {row.description !== row.label && (
+                      <div className="text-[11.5px] text-muted-foreground">{row.description}</div>
+                    )}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2.5">
+                  <div className="text-right tabular">
+                    <span className="font-medium text-foreground">{bytes(row.bytes)}</span>
+                    <span className="ml-1.5 text-[11.5px] text-muted-foreground">{share}</span>
+                  </div>
+                  {canCleanRow && row.cleanupKey && row.cleanupReq && (
+                    <WriteButton
+                      variant="outline"
+                      size="xs"
+                      disabled={rowDisabled}
+                      reason={rowReason}
+                      onClick={() => {
+                        if (row.requiresConfirm) {
+                          setConfirmRollback(true)
+                        } else {
+                          void runCleanup(row.cleanupKey!, row.cleanupReq!)
+                        }
+                      }}
+                    >
+                      {isRowCleaning
+                        ? <Loader2 className="animate-spin" aria-hidden="true" />
+                        : <Trash2 aria-hidden="true" />}
+                      Очистить
+                    </WriteButton>
+                  )}
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      </div>
+
+      {/* Automatic Cleanup panel */}
+      {auto && (
+        <div className="space-y-2.5 rounded-lg border border-border/80 bg-muted/25 p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <Clock className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <span className="text-[13px] font-medium">Автоматическая очистка мусора</span>
+                <StatusBadge tone={auto.enabled ? 'ok' : 'muted'}>
+                  {auto.enabled ? 'Включена' : 'Выключена'}
+                </StatusBadge>
+                {savingAuto && <Loader2 className="size-3.5 animate-spin text-muted-foreground" aria-hidden="true" />}
+              </div>
+              <p className="text-[11.5px] leading-relaxed text-muted-foreground">
+                Автоочистка безопасно удаляет старые ревизии, ротированные логи, осиротевшие временные файлы и бэкапы. Активная копия отката не удаляется автоматически.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <Segmented
+                size="sm"
+                aria-label="Интервал автоматической очистки"
+                value={intervalValue}
+                onChange={(v) => {
+                  const hours = Number(v)
+                  if (Number.isFinite(hours) && hours !== auto.intervalHours) {
+                    void updateAutoCleanup(auto.enabled, hours)
+                  }
+                }}
+                options={intervalOptions.map((opt) => ({
+                  ...opt,
+                  disabled: !canWrite || savingAuto || !auto.enabled || !api.updateStorageSettings,
+                  hint: !canWrite
+                    ? READ_ONLY_REASON
+                    : !auto.enabled
+                      ? 'Включите автоочистку, чтобы выбрать интервал'
+                      : undefined,
+                }))}
+              />
+
+              {(() => {
+                const switchDisabled = !canWrite || savingAuto || !api.updateStorageSettings
+                const toggle = (
+                  <Switch
+                    checked={auto.enabled}
+                    disabled={switchDisabled}
+                    aria-label="Автоматическая очистка мусора"
+                    onCheckedChange={(checked) => void updateAutoCleanup(checked, auto.intervalHours)}
+                  />
+                )
+                if (!canWrite) {
+                  return (
+                    <Tooltip>
+                      <TooltipTrigger render={<span className="inline-flex" tabIndex={0} />}>{toggle}</TooltipTrigger>
+                      <TooltipContent className="max-w-64">{READ_ONLY_REASON}</TooltipContent>
+                    </Tooltip>
+                  )
+                }
+                return toggle
+              })()}
+            </div>
+          </div>
+
+          {auto.enabled && (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-border/70 pt-2 text-[11.5px] text-muted-foreground">
+              <span>
+                Последняя проверка:{' '}
+                <span className="text-foreground/90">
+                  {auto.lastRunAt ? <TimeAgo at={auto.lastRunAt} /> : 'ещё не запускалась'}
+                </span>
+              </span>
+              {auto.nextRunAt && (
+                <span>
+                  Следующая:{' '}
+                  <span className="text-foreground/90">
+                    <TimeAgo at={auto.nextRunAt} />
+                  </span>
+                </span>
+              )}
+              <span className="tabular">
+                Освобождено всего:{' '}
+                <span className="font-medium text-foreground/90">{bytes(auto.totalFreedBytes)}</span>
+                {auto.lastFreedBytes > 0 && (
+                  <span className="ml-1 text-muted-foreground">
+                    (последний раз {bytes(auto.lastFreedBytes)})
+                  </span>
+                )}
+              </span>
+            </div>
+          )}
+
+          {auto.lastError && (
+            <Notice tone="warn" title="Ошибка последней автоочистки">
+              {auto.lastError}
+            </Notice>
+          )}
+        </div>
+      )}
+
+      {/* Rollback delete confirmation modal */}
       <Modal
         open={confirmRollback}
         onClose={() => { if (!busy) setConfirmRollback(false) }}

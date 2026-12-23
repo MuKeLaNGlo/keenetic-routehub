@@ -28,6 +28,7 @@ const TYPES: Record<EventType, string> = {
   compat: 'Совместимость',
   trial: 'Пробное применение',
   subscription: 'Подписка',
+  storage: 'Хранилище',
 }
 
 const SEVERITIES: Record<Severity, { label: string; tone: Tone }> = {
@@ -65,6 +66,8 @@ function eventDestination(event: JournalEvent): { to: string; label: string } | 
     case 'engine':
     case 'update':
       return { to: href('/system-preview', { tab: 'updates' }), label: 'Обновления' }
+    case 'storage':
+      return { to: href('/system-preview', { tab: 'storage' }), label: 'Хранилище' }
     case 'trial':
       return id ? { to: href('/devices-preview', { d: id }), label: 'Устройство' } : { to: href('/trace-preview'), label: 'Проверка маршрута' }
     case 'subscription':
@@ -154,7 +157,7 @@ export function EventList({ active }: { active: boolean }) {
   const filtered = ordered.filter((event) =>
     (!type || event.type === type) &&
     (!severity || event.severity === severity) &&
-    (!needle || [event.title, event.object.name, event.detail ?? '', TYPES[event.type], ...(event.facts?.flat() ?? [])]
+    (!needle || [event.title, event.object.name, event.detail ?? '', TYPES[event.type] ?? event.type, ...(event.facts?.flat() ?? [])]
       .some((value) => value.toLocaleLowerCase('ru-RU').includes(needle))),
   )
   const selected = eventId ? ordered.find(({ id }) => id === eventId) : undefined
@@ -205,7 +208,7 @@ export function EventList({ active }: { active: boolean }) {
             {selected.detail && <p className="text-[13px] leading-relaxed [overflow-wrap:anywhere]">{selected.detail}</p>}
             <KV items={[
               ['Объект', selected.object.name],
-              ['Тип', TYPES[selected.type]],
+              ['Тип', TYPES[selected.type] ?? selected.type],
               ...(selected.facts ?? []),
             ]} />
           </div>
