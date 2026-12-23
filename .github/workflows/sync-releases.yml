@@ -1,0 +1,63 @@
+name: Sync GitHub Releases Display
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/release-notes.md'
+      - '.github/workflows/sync-releases.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-releases:
+    name: Format Releases and Mark Latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Promote latest release and normalize titles
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          raw = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/releases?per_page=20"],
+              text=True,
+          )
+          releases = [r for r in json.loads(raw) if not r.get("draft")]
+          if not releases:
+              print("No published releases found.")
+              raise SystemExit(0)
+
+          latest = releases[0]
+          notes_path = Path(".github/release-notes.md")
+          notes_text = notes_path.read_text(encoding="utf-8").strip() if notes_path.is_file() else ""
+
+          for idx, rel in enumerate(releases):
+              tag = rel["tag_name"]
+              title = f"RouteHub {tag}"
+              cmd = [
+                  "gh", "release", "edit", tag,
+                  "--repo", repo,
+                  "--draft=false",
+                  "--prerelease=false",
+                  "--title", title,
+              ]
+              if idx == 0:
+                  cmd.append("--latest")
+                  if notes_text and tag in notes_text:
+                      cmd.extend(["--notes-file", str(notes_path)])
+              print("Running:", " ".join(cmd))
+              subprocess.check_call(cmd)
+          PY
