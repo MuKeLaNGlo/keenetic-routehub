@@ -7,11 +7,13 @@ umask 077
 run=${ROUTEHUB_REDIRECT_TCP_RUN:-/opt/var/run}
 proc=${ROUTEHUB_REDIRECT_TCP_PROC:-/proc}
 state=$run/routehub-redirect-tcp.active
+extra_state=$run/routehub-redirect-tcp.segments
 lock=$run/routehub-transparent.lock
 chain=RH_TCP_REDIRECT
 guard=RH_TCP_REDIRECT_IN
 noquic=RH_TCP_NOQUIC
 bypass_ips=${bypass_ips:-}
+extra_segments=${ROUTEHUB_EXTRA_SEGMENTS:-}
 
 nat() { iptables -w -t nat "$@"; }
 filter() { iptables -w -t filter "$@"; }
@@ -33,6 +35,62 @@ read_state() {
     state_bypass=
     read -r interface source listener port owner stamp phase state_bypass < "$state"
     bypass_ips=${bypass_ips:-${state_bypass:-}}
+    extra_segments=
+    if [ -s "$extra_state" ]; then
+        while IFS=' ' read -r es_if es_src es_dst; do
+            [ -n "${es_if:-}" ] && [ -n "${es_src:-}" ] && [ -n "${es_dst:-}" ] || continue
+            if [ -n "$extra_segments" ]; then
+                extra_segments="$extra_segments;$es_if:$es_src:$es_dst"
+            else
+                extra_segments="$es_if:$es_src:$es_dst"
+            fi
+        done < "$extra_state"
+    fi
+}
+
+write_extra_state() {
+    if [ -z "${extra_segments:-}" ]; then
+        rm -f "$extra_state"
+        return 0
+    fi
+    es_pending=$(mktemp "$run/.routehub-redirect-tcp-seg.XXXXXX") || return 1
+    es_noglob=0
+    case $- in *f*) es_noglob=1 ;; esac
+    set -f
+    es_old_ifs=$IFS
+    IFS=';'
+    es_rc=0
+    for es_entry in $extra_segments; do
+        [ -n "$es_entry" ] || continue
+        IFS=$es_old_ifs
+        es_if=${es_entry%%:*}
+        es_rest=${es_entry#*:}
+        es_src=${es_rest%%:*}
+        es_dst=${es_rest#*:}
+        if ! printf '%s %s %s\n' "$es_if" "$es_src" "$es_dst" >> "$es_pending"; then
+            es_rc=1
+            break
+        fi
+        IFS=';'
+    done
+    IFS=$es_old_ifs
+    [ "$es_noglob" = 1 ] || set +f
+    if [ "$es_rc" != 0 ]; then
+        rm -f "$es_pending"
+        return "$es_rc"
+    fi
+    if ! mv -f "$es_pending" "$extra_state"; then
+        rm -f "$es_pending"
+        return 1
+    fi
+}
+
+count_extra_segments() {
+    if [ -z "${extra_segments:-}" ]; then
+        printf '0\n'
+        return 0
+    fi
+    printf '%s\n' "$extra_segments" | awk -F';' '{ n=0; for (i=1; i<=NF; i++) if ($i != "") n++; print n }'
 }
 
 write_state() {
@@ -56,8 +114,9 @@ owner_alive() {
 
 # Keep the destination on this bridge and the source CIDR within its
 # private IPv4 subnet, including the single-device /32 canary case.
-valid_scope() {
-    ip -4 -o addr show dev "$interface" | awk -v src="$source" -v dst="$listener" '
+valid_scope_for() {
+    vs_if=$1 vs_src=$2 vs_dst=$3
+    ip -4 -o addr show dev "$vs_if" | awk -v src="$vs_src" -v dst="$vs_dst" '
         function ipv4(value,a,i,result) {
             if (split(value,a,".")!=4) return -1
             for (i=1; i<=4; i++) {
@@ -82,12 +141,38 @@ valid_scope() {
         END {if (!ok) exit 1}'
 }
 
-listener_ready() {
-    owner_alive || return 1
-    engine_owner=$(awk '{sub(/^.*\) /,""); print $2}' "$proc/$1/stat" 2>/dev/null) || return 1
-    [ "$engine_owner" = "$owner" ] || return 1
-    endpoint=$(printf '%s\n' "$listener" | awk -F. -v p="$port" '{printf "%02X%02X%02X%02X:%04X",$4,$3,$2,$1,p}')
-    links=$(ls -l "$proc/$1/fd" 2>/dev/null) || return 1
+valid_scope() {
+    valid_scope_for "$interface" "$source" "$listener" || return 1
+    [ -n "${extra_segments:-}" ] || return 0
+    vs_noglob=0
+    case $- in *f*) vs_noglob=1 ;; esac
+    set -f
+    vs_old_ifs=$IFS
+    IFS=';'
+    vs_rc=0
+    for vs_entry in $extra_segments; do
+        [ -n "$vs_entry" ] || continue
+        IFS=$vs_old_ifs
+        vs_if=${vs_entry%%:*}
+        vs_rest=${vs_entry#*:}
+        vs_src=${vs_rest%%:*}
+        vs_dst=${vs_rest#*:}
+        if ! printf '%s\n' "$vs_if" | grep -Eq '^br[0-9]{1,2}$' ||
+            [ "$vs_if" = "$interface" ] ||
+            ! valid_scope_for "$vs_if" "$vs_src" "$vs_dst"; then
+            vs_rc=1
+            break
+        fi
+        IFS=';'
+    done
+    IFS=$vs_old_ifs
+    [ "$vs_noglob" = 1 ] || set +f
+    return "$vs_rc"
+}
+
+listener_bound_on() {
+    lb_pid=$1 lb_ip=$2
+    endpoint=$(printf '%s\n' "$lb_ip" | awk -F. -v p="$port" '{printf "%02X%02X%02X%02X:%04X",$4,$3,$2,$1,p}')
     printf '%s\n' "$links" | awk -v endpoint="$endpoint" '
         FNR==NR {
             if (match($0,/socket:\[[0-9]+\]$/)) owned[substr($0,RSTART+8,RLENGTH-9)]=1
@@ -95,23 +180,88 @@ listener_ready() {
         }
         $2==endpoint && $4=="0A" && $10 in owned {seen=1}
         END {if (!seen) exit 1}
-    ' - "$proc/$1/net/tcp" 2>/dev/null
+    ' - "$proc/$lb_pid/net/tcp" 2>/dev/null
+}
+
+listener_ready() {
+    owner_alive || return 1
+    engine_owner=$(awk '{sub(/^.*\) /,""); print $2}' "$proc/$1/stat" 2>/dev/null) || return 1
+    [ "$engine_owner" = "$owner" ] || return 1
+    links=$(ls -l "$proc/$1/fd" 2>/dev/null) || return 1
+    listener_bound_on "$1" "$listener" || return 1
+    [ -n "${extra_segments:-}" ] || return 0
+    lr_noglob=0
+    case $- in *f*) lr_noglob=1 ;; esac
+    set -f
+    lr_old_ifs=$IFS
+    IFS=';'
+    lr_rc=0
+    for lr_entry in $extra_segments; do
+        [ -n "$lr_entry" ] || continue
+        IFS=$lr_old_ifs
+        lr_rest=${lr_entry#*:}
+        lr_dst=${lr_rest#*:}
+        if ! listener_bound_on "$1" "$lr_dst"; then
+            lr_rc=1
+            break
+        fi
+        IFS=';'
+    done
+    IFS=$lr_old_ifs
+    [ "$lr_noglob" = 1 ] || set +f
+    return "$lr_rc"
+}
+
+guard_anchor_for() {
+    ga_op=$1 ga_dst=$2
+    shift 2
+    filter "$ga_op" INPUT "$@" -d "$ga_dst" -p tcp --dport "$port" -j "$guard"
+}
+
+guard_allow_for() {
+    gw_op=$1 gw_if=$2 gw_src=$3 gw_dst=$4
+    shift 4
+    filter "$gw_op" "$guard" "$@" -i "$gw_if" -s "$gw_src" -p tcp -m conntrack --ctstate DNAT --ctdir ORIGINAL ! --ctorigdst "$gw_dst" -j ACCEPT
 }
 
 guard_anchor() {
     operation=$1; shift
-    filter "$operation" INPUT "$@" -d "$listener" -p tcp --dport "$port" -j "$guard"
+    guard_anchor_for "$operation" "$listener" "$@"
 }
 
 guard_allow() {
     operation=$1; shift
-    filter "$operation" "$guard" "$@" -i "$interface" -s "$source" -p tcp         -m conntrack --ctstate DNAT --ctdir ORIGINAL ! --ctorigdst "$listener" -j ACCEPT
+    guard_allow_for "$operation" "$interface" "$source" "$listener" "$@"
 }
 
 guard_ready() {
     filter -C "$guard" -j DROP >/dev/null 2>&1 &&
         guard_allow -C >/dev/null 2>&1 &&
-        guard_anchor -C >/dev/null 2>&1
+        guard_anchor -C >/dev/null 2>&1 || return 1
+    [ -n "${extra_segments:-}" ] || return 0
+    gr_noglob=0
+    case $- in *f*) gr_noglob=1 ;; esac
+    set -f
+    gr_old_ifs=$IFS
+    IFS=';'
+    gr_rc=0
+    for gr_entry in $extra_segments; do
+        [ -n "$gr_entry" ] || continue
+        IFS=$gr_old_ifs
+        gr_if=${gr_entry%%:*}
+        gr_rest=${gr_entry#*:}
+        gr_src=${gr_rest%%:*}
+        gr_dst=${gr_rest#*:}
+        if ! { guard_allow_for -C "$gr_if" "$gr_src" "$gr_dst" >/dev/null 2>&1 &&
+            guard_anchor_for -C "$gr_dst" >/dev/null 2>&1; }; then
+            gr_rc=1
+            break
+        fi
+        IFS=';'
+    done
+    IFS=$gr_old_ifs
+    [ "$gr_noglob" = 1 ] || set +f
+    return "$gr_rc"
 }
 
 guard_attach() {
@@ -128,11 +278,48 @@ guard_attach() {
     if ! guard_anchor -C >/dev/null 2>&1; then
         guard_anchor -I 1 || return 1
     fi
+    [ -n "${extra_segments:-}" ] || return 0
+    gt_noglob=0
+    case $- in *f*) gt_noglob=1 ;; esac
+    set -f
+    gt_old_ifs=$IFS
+    IFS=';'
+    gt_rc=0
+    for gt_entry in $extra_segments; do
+        [ -n "$gt_entry" ] || continue
+        IFS=$gt_old_ifs
+        gt_if=${gt_entry%%:*}
+        gt_rest=${gt_entry#*:}
+        gt_src=${gt_rest%%:*}
+        gt_dst=${gt_rest#*:}
+        if ! guard_allow_for -C "$gt_if" "$gt_src" "$gt_dst" >/dev/null 2>&1; then
+            if ! guard_allow_for -I "$gt_if" "$gt_src" "$gt_dst" 1; then
+                gt_rc=1
+                break
+            fi
+        fi
+        if ! guard_anchor_for -C "$gt_dst" >/dev/null 2>&1; then
+            if ! guard_anchor_for -I "$gt_dst" 1; then
+                gt_rc=1
+                break
+            fi
+        fi
+        IFS=';'
+    done
+    IFS=$gt_old_ifs
+    [ "$gt_noglob" = 1 ] || set +f
+    return "$gt_rc"
+}
+
+noquic_anchor_for() {
+    nq_op=$1 nq_if=$2 nq_src=$3
+    shift 3
+    filter "$nq_op" FORWARD "$@" -i "$nq_if" -s "$nq_src" -p udp --dport 443 -j "$noquic"
 }
 
 noquic_anchor() {
     operation=$1; shift
-    filter "$operation" FORWARD "$@" -i "$interface" -s "$source" -p udp --dport 443 -j "$noquic"
+    noquic_anchor_for "$operation" "$interface" "$source" "$@"
 }
 
 noquic_detach_jumps() {
@@ -150,6 +337,7 @@ noquic_detach_jumps() {
         case "$line" in
             "-A FORWARD "*" -j $noquic"|"-A FORWARD "*" -j $noquic "*|"-A FORWARD -j $noquic"|"-A FORWARD -j $noquic "*)
                 IFS=$old_ifs
+                # shellcheck disable=SC2086
                 if ! filter -D FORWARD ${line#-A FORWARD }; then
                     [ "$noglob" = 1 ] || set +f
                     return 1
@@ -201,22 +389,49 @@ noquic_chain_ready() {
 }
 
 noquic_anchored_first() {
+    expected_jumps=$((1 + $(count_extra_segments)))
     forward_rules=$(filter -S FORWARD 2>/dev/null) || return 1
-    printf '%s\n' "$forward_rules" | awk -v target="$noquic" '
+    printf '%s\n' "$forward_rules" | awk -v target="$noquic" -v expected="$expected_jumps" '
         /^-A FORWARD / {
             idx++
             if ($NF == target && $(NF-1) == "-j") {
                 hits++
-                if (idx == 1) first=1
+                if (idx <= expected) top_hits++
             }
         }
-        END { exit !(hits == 1 && first == 1) }
+        END { exit !(hits == expected && top_hits == expected) }
     '
+}
+
+noquic_all_anchors_present() {
+    noquic_anchor -C >/dev/null 2>&1 || return 1
+    [ -n "${extra_segments:-}" ] || return 0
+    na_noglob=0
+    case $- in *f*) na_noglob=1 ;; esac
+    set -f
+    na_old_ifs=$IFS
+    IFS=';'
+    na_rc=0
+    for na_entry in $extra_segments; do
+        [ -n "$na_entry" ] || continue
+        IFS=$na_old_ifs
+        na_if=${na_entry%%:*}
+        na_rest=${na_entry#*:}
+        na_src=${na_rest%%:*}
+        if ! noquic_anchor_for -C "$na_if" "$na_src" >/dev/null 2>&1; then
+            na_rc=1
+            break
+        fi
+        IFS=';'
+    done
+    IFS=$na_old_ifs
+    [ "$na_noglob" = 1 ] || set +f
+    return "$na_rc"
 }
 
 noquic_ready() {
     noquic_chain_ready &&
-        noquic_anchor -C >/dev/null 2>&1 &&
+        noquic_all_anchors_present &&
         noquic_anchored_first
 }
 
@@ -255,8 +470,31 @@ noquic_attach() {
             filter -A "$noquic" -p udp --dport 443 -j DROP || return 1
         fi
     fi
-    if ! { noquic_anchor -C >/dev/null 2>&1 && noquic_anchored_first; }; then
+    if ! { noquic_all_anchors_present && noquic_anchored_first; }; then
         noquic_detach_jumps || return 1
+        if [ -n "${extra_segments:-}" ]; then
+            nt_noglob=0
+            case $- in *f*) nt_noglob=1 ;; esac
+            set -f
+            nt_old_ifs=$IFS
+            IFS=';'
+            nt_rc=0
+            for nt_entry in $extra_segments; do
+                [ -n "$nt_entry" ] || continue
+                IFS=$nt_old_ifs
+                nt_if=${nt_entry%%:*}
+                nt_rest=${nt_entry#*:}
+                nt_src=${nt_rest%%:*}
+                if ! noquic_anchor_for -I "$nt_if" "$nt_src" 1; then
+                    nt_rc=1
+                    break
+                fi
+                IFS=';'
+            done
+            IFS=$nt_old_ifs
+            [ "$nt_noglob" = 1 ] || set +f
+            [ "$nt_rc" = 0 ] || return "$nt_rc"
+        fi
         noquic_anchor -I 1 || return 1
     fi
 }
@@ -266,19 +504,71 @@ filter_ensure() {
     noquic_attach
 }
 
+nat_anchor_for() {
+    nf_op=$1 nf_ch=$2 nf_if=$3 nf_src=$4
+    shift 4
+    nat "$nf_op" PREROUTING "$@" -i "$nf_if" -s "$nf_src" -p tcp -j "$nf_ch"
+}
+
 nat_anchor() {
     operation=$1; shift
-    nat "$operation" PREROUTING "$@" -i "$interface" -s "$source" -p tcp -j "$chain"
+    nat_anchor_for "$operation" "$chain" "$interface" "$source" "$@"
+}
+
+nat_chain_ready() {
+    nc_ch=$1 nc_if=$2 nc_src=$3 nc_dst=$4
+    nat_anchor_for -C "$nc_ch" "$nc_if" "$nc_src" >/dev/null 2>&1 &&
+        nat -C "$nc_ch" -p tcp -j DNAT --to-destination "$nc_dst:$port" >/dev/null 2>&1
 }
 
 nat_ready() {
-    nat_anchor -C >/dev/null 2>&1 &&
-        nat -C "$chain" -p tcp -j DNAT --to-destination "$listener:$port" >/dev/null 2>&1
+    nat_chain_ready "$chain" "$interface" "$source" "$listener" || return 1
+    [ -n "${extra_segments:-}" ] || return 0
+    nr_noglob=0
+    case $- in *f*) nr_noglob=1 ;; esac
+    set -f
+    nr_old_ifs=$IFS
+    IFS=';'
+    nr_rc=0
+    for nr_entry in $extra_segments; do
+        [ -n "$nr_entry" ] || continue
+        IFS=$nr_old_ifs
+        nr_if=${nr_entry%%:*}
+        nr_rest=${nr_entry#*:}
+        nr_src=${nr_rest%%:*}
+        nr_dst=${nr_rest#*:}
+        if ! nat_chain_ready "${chain}_${nr_if}" "$nr_if" "$nr_src" "$nr_dst"; then
+            nr_rc=1
+            break
+        fi
+        IFS=';'
+    done
+    IFS=$nr_old_ifs
+    [ "$nr_noglob" = 1 ] || set +f
+    return "$nr_rc"
 }
 
 competing_proxy() {
     [ -e "$run/routehub-transparent.active" ] ||
         (iptables-save -t mangle; iptables-save -t nat) | grep -q '^:STEALTHSURF_'
+}
+
+nat_attach_chain() {
+    na_ch=$1 na_if=$2 na_src=$3 na_dst=$4
+    nat -N "$na_ch" || return 1
+    if ! nat -A "$na_ch" -m addrtype --dst-type LOCAL -j RETURN 2>/dev/null; then
+        routes=$(ip -4 route show table local) || return 1
+        printf '%s\n' "$routes" | awk '$1=="local" || $1=="broadcast" {print $2}' |
+            while IFS= read -r address; do
+                nat -A "$na_ch" -d "$address" -j RETURN || exit 1
+            done || return 1
+    fi
+    for address in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/3; do
+        nat -A "$na_ch" -d "$address" -j RETURN || return 1
+    done
+    nat -A "$na_ch" -p tcp --dport 53 -j RETURN || return 1
+    nat -A "$na_ch" -p tcp -j DNAT --to-destination "$na_dst:$port" || return 1
+    nat_anchor_for -I "$na_ch" "$na_if" "$na_src" 1
 }
 
 nat_attach() {
@@ -290,35 +580,89 @@ nat_attach() {
         return 0
     fi
     nat_detach || return 1
-    nat -N "$chain" || return 1
-    if ! nat -A "$chain" -m addrtype --dst-type LOCAL -j RETURN 2>/dev/null; then
-        routes=$(ip -4 route show table local) || return 1
-        printf '%s\n' "$routes" | awk '$1=="local" || $1=="broadcast" {print $2}' |
-            while IFS= read -r address; do
-                nat -A "$chain" -d "$address" -j RETURN || exit 1
-            done || return 1
-    fi
-    for address in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/3; do
-        nat -A "$chain" -d "$address" -j RETURN || return 1
+    nat_attach_chain "$chain" "$interface" "$source" "$listener" || return 1
+    [ -n "${extra_segments:-}" ] || return 0
+    ne_noglob=0
+    case $- in *f*) ne_noglob=1 ;; esac
+    set -f
+    ne_old_ifs=$IFS
+    IFS=';'
+    ne_rc=0
+    for ne_entry in $extra_segments; do
+        [ -n "$ne_entry" ] || continue
+        IFS=$ne_old_ifs
+        ne_if=${ne_entry%%:*}
+        ne_rest=${ne_entry#*:}
+        ne_src=${ne_rest%%:*}
+        ne_dst=${ne_rest#*:}
+        if ! nat_attach_chain "${chain}_${ne_if}" "$ne_if" "$ne_src" "$ne_dst"; then
+            ne_rc=1
+            break
+        fi
+        IFS=';'
     done
-    nat -A "$chain" -p tcp --dport 53 -j RETURN || return 1
-    nat -A "$chain" -p tcp -j DNAT --to-destination "$listener:$port" || return 1
-    nat_anchor -I 1
+    IFS=$ne_old_ifs
+    [ "$ne_noglob" = 1 ] || set +f
+    return "$ne_rc"
+}
+
+nat_detach_chain() {
+    nd_ch=$1 nd_if=$2 nd_src=$3
+    while nat_anchor_for -C "$nd_ch" "$nd_if" "$nd_src" >/dev/null 2>&1; do
+        nat_anchor_for -D "$nd_ch" "$nd_if" "$nd_src" || return 1
+    done
+    if nat -S "$nd_ch" >/dev/null 2>&1; then
+        nat -F "$nd_ch" || return 1
+        nat -X "$nd_ch" || return 1
+    fi
 }
 
 nat_detach() {
-    while nat_anchor -C >/dev/null 2>&1; do
-        nat_anchor -D || return 1
+    nat_detach_chain "$chain" "$interface" "$source" || return 1
+    [ -n "${extra_segments:-}" ] || return 0
+    nx_noglob=0
+    case $- in *f*) nx_noglob=1 ;; esac
+    set -f
+    nx_old_ifs=$IFS
+    IFS=';'
+    nx_rc=0
+    for nx_entry in $extra_segments; do
+        [ -n "$nx_entry" ] || continue
+        IFS=$nx_old_ifs
+        nx_if=${nx_entry%%:*}
+        nx_rest=${nx_entry#*:}
+        nx_src=${nx_rest%%:*}
+        if ! nat_detach_chain "${chain}_${nx_if}" "$nx_if" "$nx_src"; then
+            nx_rc=1
+            break
+        fi
+        IFS=';'
     done
-    if nat -S "$chain" >/dev/null 2>&1; then
-        nat -F "$chain" || return 1
-        nat -X "$chain" || return 1
-    fi
+    IFS=$nx_old_ifs
+    [ "$nx_noglob" = 1 ] || set +f
+    return "$nx_rc"
 }
 
 purge_redirected_flows() {
     command -v conntrack >/dev/null 2>&1 || return 0
-    conntrack -D -f ipv4 -p tcp --orig-src "$source" --reply-src "$listener"         --reply-port-src "$port" --dst-nat >/dev/null 2>&1 || true
+    conntrack -D -f ipv4 -p tcp --orig-src "$source" --reply-src "$listener" --reply-port-src "$port" --dst-nat >/dev/null 2>&1 || true
+    [ -n "${extra_segments:-}" ] || return 0
+    pf_noglob=0
+    case $- in *f*) pf_noglob=1 ;; esac
+    set -f
+    pf_old_ifs=$IFS
+    IFS=';'
+    for pf_entry in $extra_segments; do
+        [ -n "$pf_entry" ] || continue
+        IFS=$pf_old_ifs
+        pf_rest=${pf_entry#*:}
+        pf_src=${pf_rest%%:*}
+        pf_dst=${pf_rest#*:}
+        conntrack -D -f ipv4 -p tcp --orig-src "$pf_src" --reply-src "$pf_dst" --reply-port-src "$port" --dst-nat >/dev/null 2>&1 || true
+        IFS=';'
+    done
+    IFS=$pf_old_ifs
+    [ "$pf_noglob" = 1 ] || set +f
 }
 
 cleanup() {
@@ -328,11 +672,35 @@ cleanup() {
     while guard_anchor -C >/dev/null 2>&1; do
         guard_anchor -D || return 1
     done
+    if [ -n "${extra_segments:-}" ]; then
+        cg_noglob=0
+        case $- in *f*) cg_noglob=1 ;; esac
+        set -f
+        cg_old_ifs=$IFS
+        IFS=';'
+        cg_rc=0
+        for cg_entry in $extra_segments; do
+            [ -n "$cg_entry" ] || continue
+            IFS=$cg_old_ifs
+            cg_rest=${cg_entry#*:}
+            cg_dst=${cg_rest#*:}
+            while guard_anchor_for -C "$cg_dst" >/dev/null 2>&1; do
+                if ! guard_anchor_for -D "$cg_dst"; then
+                    cg_rc=1
+                    break 2
+                fi
+            done
+            IFS=';'
+        done
+        IFS=$cg_old_ifs
+        [ "$cg_noglob" = 1 ] || set +f
+        [ "$cg_rc" = 0 ] || return "$cg_rc"
+    fi
     if filter -S "$guard" >/dev/null 2>&1; then
         filter -F "$guard" || return 1
         filter -X "$guard" || return 1
     fi
-    rm -f "$state"
+    rm -f "$state" "$extra_state"
 }
 
 action=${1:-}
@@ -388,6 +756,7 @@ case "$action" in
             exit 1
         fi
         phase=pending
+        write_extra_state
         write_state "$phase"
         trap 'if [ -s "$state" ]; then cleanup || true; fi; rmdir "$lock"' EXIT
         filter_ensure

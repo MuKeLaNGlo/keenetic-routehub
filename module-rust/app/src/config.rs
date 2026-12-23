@@ -50,6 +50,12 @@ pub struct Plan {
     pub subscriptions: Vec<Subscription>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exit_groups: Vec<ExitGroup>,
+    #[serde(
+        rename = "extraSegments",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub extra_segments: Vec<ExtraLanSegment>,
     #[serde(skip)]
     pub health_target: String,
     #[serde(skip)]
@@ -76,10 +82,107 @@ impl Default for Plan {
             saved_checks: Vec::new(),
             subscriptions: Vec::new(),
             exit_groups: Vec::new(),
+            extra_segments: Vec::new(),
             health_target: String::new(),
             exit_group_active: HashMap::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExtraLanSegment {
+    pub iface: String,
+    pub cidr: String,
+    pub router_ip: String,
+    pub enabled: bool,
+}
+
+pub fn valid_extra_bridge_name(iface: &str) -> bool {
+    let Some(suffix) = iface.strip_prefix("br") else {
+        return false;
+    };
+    (1..=2).contains(&suffix.len()) && suffix.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub fn validate_extra_segments(
+    segments: &[ExtraLanSegment],
+    primary_iface: Option<&str>,
+    primary_source: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        segments.len() <= 8,
+        "поддерживается не более 8 дополнительных LAN-сегментов"
+    );
+    let primary_if = primary_iface.unwrap_or("br0");
+    let primary_net = primary_source.and_then(|s| s.parse::<ipnet::Ipv4Net>().ok());
+    let mut seen_ifaces = HashSet::with_capacity(segments.len());
+    let mut seen_ips = HashSet::with_capacity(segments.len());
+    let mut seen_nets: Vec<ipnet::Ipv4Net> = Vec::with_capacity(segments.len());
+    for seg in segments {
+        ensure!(
+            valid_extra_bridge_name(&seg.iface) && seg.iface != "br0" && seg.iface != primary_if,
+            "интерфейс дополнительного сегмента {:?} должен соответствовать br1..br99 и отличаться от основного моста",
+            seg.iface
+        );
+        ensure!(
+            seen_ifaces.insert(seg.iface.as_str()),
+            "повторный интерфейс дополнительного сегмента {:?}",
+            seg.iface
+        );
+        let net = seg
+            .cidr
+            .parse::<ipnet::Ipv4Net>()
+            .ok()
+            .filter(|n| {
+                n.addr() == n.network()
+                    && n.addr().is_private()
+                    && (8..=30).contains(&n.prefix_len())
+            })
+            .with_context(|| {
+                format!(
+                    "некорректная частная IPv4-подсеть {:?} для сегмента {}",
+                    seg.cidr, seg.iface
+                )
+            })?;
+        let router_ip = seg
+            .router_ip
+            .parse::<Ipv4Addr>()
+            .ok()
+            .filter(|ip| {
+                ip.is_private()
+                    && net.contains(ip)
+                    && *ip != net.network()
+                    && *ip != net.broadcast()
+            })
+            .with_context(|| {
+                format!(
+                    "routerIp {:?} должен быть IPv4-адресом роутера внутри подсети {}",
+                    seg.router_ip, seg.cidr
+                )
+            })?;
+        ensure!(
+            seen_ips.insert(router_ip),
+            "повторный routerIp {} в дополнительных сегментах",
+            router_ip
+        );
+        if let Some(primary) = primary_net {
+            ensure!(
+                !primary.contains(&net.network()) && !net.contains(&primary.network()),
+                "подсеть сегмента {} пересекается с основной подсетью LAN",
+                seg.iface
+            );
+        }
+        ensure!(
+            !seen_nets
+                .iter()
+                .any(|other| other.contains(&net.network()) || net.contains(&other.network())),
+            "подсеть сегмента {} пересекается с другим дополнительным сегментом",
+            seg.iface
+        );
+        seen_nets.push(net);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -296,10 +399,36 @@ impl Plan {
                         .map_err(anyhow::Error::msg)?;
                         profile.awg_version = parsed.version;
                     }
+                    if let Some(mtu) = profile.awg_mtu {
+                        ensure!(
+                            (576..=1500).contains(&mtu),
+                            "MTU AmneziaWG профиля {:?} должен быть в пределах 576–1500",
+                            profile.id
+                        );
+                    }
+                    if let Some(keepalive) = profile.awg_keepalive_sec {
+                        ensure!(
+                            keepalive <= 3600,
+                            "keepaliveSec AmneziaWG профиля {:?} должен быть в пределах 0–3600",
+                            profile.id
+                        );
+                    }
                 }
                 _ => bail!("неизвестный протокол {:?}", profile.protocol),
             }
+            if let Some(until) = profile.paused_until.as_deref() {
+                ensure!(
+                    chrono::DateTime::parse_from_rfc3339(until).is_ok(),
+                    "некорректное время pausedUntil профиля {:?}",
+                    profile.id
+                );
+            }
         }
+        validate_extra_segments(
+            &self.extra_segments,
+            self.transparent.as_ref().map(|t| t.interface.as_str()),
+            self.transparent.as_ref().map(|t| t.source.as_str()),
+        )?;
         crate::exit_groups::validate_exit_groups(&mut self.exit_groups, &mut ids, &self.profiles)?;
         self.subscriptions = routehub_subscriptions::validate_subscriptions(&self.subscriptions)
             .map_err(anyhow::Error::msg)?;
@@ -348,6 +477,15 @@ impl Plan {
         geo.apply_options(&mut options);
         if let Some(capture) = self.transparent.as_ref().filter(|_| lan) {
             options.lan = capture.source.parse::<IpNet>().ok();
+            options.extra_lans = if capture.mode == "redirect-tcp" {
+                self.extra_segments
+                    .iter()
+                    .filter(|seg| seg.enabled)
+                    .filter_map(|seg| seg.cidr.parse::<IpNet>().ok())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             options.router_ip = self.panel_host.parse().ok();
             options.game_routes = self.game_routes()?;
         }
@@ -471,5 +609,95 @@ mod tests {
                 "missing synthetic zapret xray rule for {domain}"
             );
         }
+    }
+
+    #[test]
+    fn extra_segments_validation_enforces_bridge_cidr_router_ip_and_limits() {
+        let valid = vec![
+            ExtraLanSegment {
+                iface: "br2".into(),
+                cidr: "192.168.2.0/24".into(),
+                router_ip: "192.168.2.1".into(),
+                enabled: true,
+            },
+            ExtraLanSegment {
+                iface: "br3".into(),
+                cidr: "192.168.3.0/24".into(),
+                router_ip: "192.168.3.1".into(),
+                enabled: false,
+            },
+        ];
+        validate_extra_segments(&valid, Some("br0"), Some("192.168.1.0/24")).unwrap();
+
+        // Reject primary bridge br0
+        assert!(
+            validate_extra_segments(
+                &[ExtraLanSegment {
+                    iface: "br0".into(),
+                    cidr: "192.168.2.0/24".into(),
+                    router_ip: "192.168.2.1".into(),
+                    enabled: true,
+                }],
+                Some("br0"),
+                Some("192.168.1.0/24"),
+            )
+            .is_err()
+        );
+
+        // Reject invalid iface name
+        assert!(
+            validate_extra_segments(
+                &[ExtraLanSegment {
+                    iface: "eth2".into(),
+                    cidr: "192.168.2.0/24".into(),
+                    router_ip: "192.168.2.1".into(),
+                    enabled: true,
+                }],
+                Some("br0"),
+                Some("192.168.1.0/24"),
+            )
+            .is_err()
+        );
+
+        // Reject routerIp outside cidr
+        assert!(
+            validate_extra_segments(
+                &[ExtraLanSegment {
+                    iface: "br2".into(),
+                    cidr: "192.168.2.0/24".into(),
+                    router_ip: "192.168.9.1".into(),
+                    enabled: true,
+                }],
+                Some("br0"),
+                Some("192.168.1.0/24"),
+            )
+            .is_err()
+        );
+
+        // Reject overlapping primary CIDR
+        assert!(
+            validate_extra_segments(
+                &[ExtraLanSegment {
+                    iface: "br2".into(),
+                    cidr: "192.168.1.0/24".into(),
+                    router_ip: "192.168.1.2".into(),
+                    enabled: true,
+                }],
+                Some("br0"),
+                Some("192.168.1.0/24"),
+            )
+            .is_err()
+        );
+
+        // Reject > 8 segments
+        let too_many: Vec<ExtraLanSegment> = (1..=9)
+            .map(|i| ExtraLanSegment {
+                iface: format!("br{i}"),
+                cidr: format!("192.168.{}.0/24", i + 10),
+                router_ip: format!("192.168.{}.1", i + 10),
+                enabled: true,
+            })
+            .collect();
+        assert!(validate_extra_segments(&too_many, Some("br0"), Some("192.168.1.0/24")).is_err());
     }
 }

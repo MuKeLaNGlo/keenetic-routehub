@@ -11,7 +11,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -41,6 +41,7 @@ use self::{
     settings::{BLOCKLIST_LIMIT, Blocklist, asset},
 };
 use crate::{
+    config::ExtraLanSegment,
     geo_cache::sanitize_http_validator,
     upstream_http::{ClientOptions, send_with_fallback},
     vpn_health::{Health, SocksFallback},
@@ -71,6 +72,19 @@ const LISTENER_ERROR: &str = "Сокет DNS занят или недоступ�
 
 fn is_false(flag: &bool) -> bool {
     !flag
+}
+
+fn is_zero_u64(val: &u64) -> bool {
+    *val == 0
+}
+
+fn format_extra_segments_env(segments: &[ExtraLanSegment]) -> String {
+    segments
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| format!("{}:{}:{}", s.iface, s.cidr, s.router_ip))
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +269,8 @@ pub struct Overview {
     ipv6_guard_mode: Ipv6GuardMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     ipv6_dns_mode: Option<String>,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    vpn_fallback_count: u64,
     #[serde(flatten)]
     status: ResolverStatus,
 }
@@ -265,6 +281,10 @@ pub struct ProbeInput {
     pub protocol: String,
     pub primary: String,
     pub secondary: String,
+    #[serde(rename = "viaVpn", default)]
+    pub via_vpn: bool,
+    #[serde(rename = "fallbackDirect", default)]
+    pub fallback_direct: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -333,13 +353,20 @@ impl LanDns {
         SocketAddr::new(self.listen.ip(), 53)
     }
 
-    async fn apply(&self, enabled: bool, ipv6_guard: Ipv6GuardMode) -> Result<()> {
+    async fn apply(
+        &self,
+        enabled: bool,
+        ipv6_guard: Ipv6GuardMode,
+        extra_segments: &[ExtraLanSegment],
+    ) -> Result<()> {
         let mut command = Command::new(&self.helper);
         command
             .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        let extra_env = format_extra_segments_env(extra_segments);
+        command.env("ROUTEHUB_DNS_EXTRA_SEGMENTS", &extra_env);
         if enabled {
             command
                 .arg("start")
@@ -408,6 +435,8 @@ struct Core {
     exchange: Exchange,
     query_log: Arc<std::sync::Mutex<DnsQueryLog>>,
     live_policy: Arc<RwLock<Option<LivePolicy>>>,
+    health: Option<Arc<Health>>,
+    vpn_fallback_count: AtomicU64,
 }
 
 impl Core {
@@ -418,9 +447,16 @@ impl Core {
     async fn resolve(&self, query: &Message, client: Option<IpAddr>) -> Message {
         let resolver = self.resolver();
         let started = Instant::now();
+        let socks = self.health.as_ref().and_then(|h| h.socks_fallback());
         match timeout(
             QUERY_TIMEOUT,
-            resolver.resolve_for(&self.exchange, query, client),
+            resolver.resolve_for_with_vpn(
+                &self.exchange,
+                query,
+                client,
+                socks.as_ref(),
+                Some(&self.vpn_fallback_count),
+            ),
         )
         .await
         {
@@ -448,11 +484,21 @@ impl Drop for RefreshGuard {
     }
 }
 
+struct BoundExtraListener {
+    addr: SocketAddr,
+    allowed: Arc<RwLock<Vec<IpNet>>>,
+    handles: Vec<JoinHandle<()>>,
+}
+
 pub struct DnsControl {
     path: PathBuf,
     core: Arc<Core>,
     listen: Option<SocketAddr>,
     listener_error: bool,
+    primary_allowed: IpNet,
+    allowed_subnets: Arc<RwLock<Vec<IpNet>>>,
+    extra_segments: Arc<RwLock<Vec<ExtraLanSegment>>>,
+    extra_listeners: Mutex<Vec<BoundExtraListener>>,
     lan: Option<Arc<LanDns>>,
     lan_active: Arc<AtomicBool>,
     lan_start_failed: Arc<AtomicBool>,
@@ -475,6 +521,7 @@ impl DnsControl {
         lan: Option<LanDns>,
         health: Option<Arc<Health>>,
         handoff_lan_active: bool,
+        extra_segments: Vec<ExtraLanSegment>,
     ) -> Result<Self> {
         let path = data_dir.join("dns.json");
         let (settings, blocklist, boot_error, missing_list, bl_runtime) = spawn_blocking({
@@ -501,12 +548,24 @@ impl DnsControl {
             exchange: Exchange::new()?,
             query_log,
             live_policy,
+            health: health.clone(),
+            vpn_fallback_count: AtomicU64::new(0),
         });
+        let mut initial_allowed = vec![allowed];
+        for seg in extra_segments.iter().filter(|s| s.enabled) {
+            if let Ok(net) = seg.cidr.parse::<IpNet>() {
+                initial_allowed.push(net);
+            }
+        }
         let mut control = Self {
             path,
             core,
             listen,
             listener_error: false,
+            primary_allowed: allowed,
+            allowed_subnets: Arc::new(RwLock::new(initial_allowed)),
+            extra_segments: Arc::new(RwLock::new(extra_segments.clone())),
+            extra_listeners: Mutex::new(Vec::new()),
             lan: None,
             lan_active: Arc::new(AtomicBool::new(false)),
             lan_start_failed: Arc::new(AtomicBool::new(false)),
@@ -521,16 +580,20 @@ impl DnsControl {
             listeners: Vec::new(),
         };
         if let Some(listen) = listen {
-            match control.bind(listen, allowed).await {
+            match control
+                .bind(listen, Arc::clone(&control.allowed_subnets))
+                .await
+            {
                 Ok(actual) => control.listen = Some(actual),
                 Err(_) => control.listener_error = true,
             }
         }
         if let Some(lan) = lan {
+            let lan_allowed = Arc::new(RwLock::new(vec![lan.source]));
             if control.listen.is_some()
                 && !control.listener_error
                 && (control.listen == Some(lan.listen)
-                    || control.bind(lan.listen, lan.source).await.is_ok())
+                    || control.bind(lan.listen, lan_allowed).await.is_ok())
             {
                 let previous = control.core.resolver();
                 *control.core.resolver.write().expect("DNS resolver") = Arc::new(Resolver::new(
@@ -541,6 +604,7 @@ impl DnsControl {
                     Arc::clone(&control.core.live_policy),
                 ));
                 control.lan = Some(Arc::new(lan));
+                let _ = control.rebind_extra_listeners(&extra_segments).await;
                 control.refresh_ipv6_probe().await;
                 if enable_lan {
                     let fast_handoff = handoff_lan_active
@@ -552,8 +616,13 @@ impl DnsControl {
                             control.lan_start_failed.store(true, Ordering::Release);
                         }
                     } else {
-                        let health =
-                            probe_upstream_health(&control.core.exchange, &previous.settings).await;
+                        let socks = control.health.as_ref().and_then(|h| h.socks_fallback());
+                        let health = probe_upstream_health(
+                            &control.core.exchange,
+                            &previous.settings,
+                            socks.as_ref(),
+                        )
+                        .await;
                         let upstream_ok = health.any_ok();
                         control.core.resolver().seed_health(health);
                         if !upstream_ok
@@ -566,7 +635,7 @@ impl DnsControl {
                     let _ = control.apply_lan(false, Ipv6GuardMode::Off).await;
                 }
             } else {
-                let _ = lan.apply(false, Ipv6GuardMode::Off).await;
+                let _ = lan.apply(false, Ipv6GuardMode::Off, &[]).await;
             }
         }
         if missing_list {
@@ -576,6 +645,7 @@ impl DnsControl {
             control.path.clone(),
             Arc::clone(&control.core),
             control.lan.clone(),
+            Arc::clone(&control.extra_segments),
             Arc::clone(&control.lan_active),
             Arc::clone(&control.lan_start_failed),
             Arc::clone(&control.boot_error),
@@ -615,7 +685,11 @@ impl DnsControl {
         });
     }
 
-    async fn bind(&mut self, listen: SocketAddr, allowed: IpNet) -> Result<SocketAddr> {
+    async fn bind(
+        &mut self,
+        listen: SocketAddr,
+        allowed: Arc<RwLock<Vec<IpNet>>>,
+    ) -> Result<SocketAddr> {
         ensure!(
             matches!(listen.ip(), IpAddr::V4(ip) if ip.is_loopback() || ip.is_private()),
             "DNS должен слушать IPv4 LAN или loopback"
@@ -626,7 +700,7 @@ impl DnsControl {
         let permits = Arc::new(Semaphore::new(QUERY_LIMIT));
         self.listeners.push(tokio::spawn(serve_udp(
             udp,
-            allowed,
+            Arc::clone(&allowed),
             Arc::clone(&self.core),
             Arc::clone(&permits),
         )));
@@ -637,6 +711,154 @@ impl DnsControl {
             permits,
         )));
         Ok(actual)
+    }
+
+    async fn rebind_extra_listeners(&self, segments: &[ExtraLanSegment]) -> Result<()> {
+        let Some(port) = self.lan.as_ref().map(|l| l.listen.port()) else {
+            return Ok(());
+        };
+        let mut desired: Vec<(SocketAddr, IpNet)> = Vec::new();
+        for seg in segments.iter().filter(|s| s.enabled) {
+            let ip = seg.router_ip.parse::<Ipv4Addr>().with_context(|| {
+                format!(
+                    "некорректный routerIp {:?} сегмента {}",
+                    seg.router_ip, seg.iface
+                )
+            })?;
+            let net = seg.cidr.parse::<IpNet>().with_context(|| {
+                format!("некорректная подсеть {:?} сегмента {}", seg.cidr, seg.iface)
+            })?;
+            desired.push((SocketAddr::from((ip, port)), net));
+        }
+
+        let mut existing = self.extra_listeners.lock().await;
+        let mut newly_bound: Vec<(SocketAddr, TcpListener, UdpSocket, IpNet)> = Vec::new();
+        for &(addr, net) in &desired {
+            if existing.iter().any(|entry| entry.addr == addr) {
+                continue;
+            }
+            let tcp = TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("не удалось открыть TCP DNS на {addr}"))?;
+            let actual = tcp
+                .local_addr()
+                .with_context(|| format!("не удалось получить адрес TCP DNS {addr}"))?;
+            let udp = UdpSocket::bind(actual)
+                .await
+                .with_context(|| format!("не удалось открыть UDP DNS на {actual}"))?;
+            newly_bound.push((addr, tcp, udp, net));
+        }
+
+        // All new binds succeeded; remove obsolete listeners and await handle shutdown.
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(existing.len());
+        for entry in existing.drain(..) {
+            if let Some(&(_, net)) = desired.iter().find(|&&(addr, _)| addr == entry.addr) {
+                *entry
+                    .allowed
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = vec![net];
+                kept.push(entry);
+            } else {
+                removed.push(entry);
+            }
+        }
+        for entry in removed {
+            for h in entry.handles {
+                h.abort();
+                let _ = h.await;
+            }
+        }
+        *existing = kept;
+
+        for (addr, tcp, udp, net) in newly_bound {
+            let allowed = Arc::new(RwLock::new(vec![net]));
+            let permits = Arc::new(Semaphore::new(QUERY_LIMIT));
+            let handles = vec![
+                tokio::spawn(serve_udp(
+                    udp,
+                    Arc::clone(&allowed),
+                    Arc::clone(&self.core),
+                    Arc::clone(&permits),
+                )),
+                tokio::spawn(serve_tcp(
+                    tcp,
+                    Arc::clone(&allowed),
+                    Arc::clone(&self.core),
+                    permits,
+                )),
+            ];
+            existing.push(BoundExtraListener {
+                addr,
+                allowed,
+                handles,
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn attach_test_lan_port(&mut self, port: u16, helper: &Path) {
+        self.lan = Some(Arc::new(LanDns {
+            helper: helper.to_path_buf(),
+            listen: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            source: "127.0.0.0/8".parse().unwrap(),
+            interface: "br0".into(),
+        }));
+    }
+
+    pub async fn sync_extra_segments(&self, segments: &[ExtraLanSegment]) -> Result<(), DnsError> {
+        let _guard = self.updates.lock().await;
+        let prev_allowed = self
+            .allowed_subnets
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let prev_segments = self
+            .extra_segments
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        self.rebind_extra_listeners(segments).await.map_err(|err| {
+            DnsError::new(
+                422,
+                format!("не удалось открыть DNS для дополнительных сегментов: {err}"),
+            )
+        })?;
+
+        let mut next_allowed = vec![self.primary_allowed];
+        for seg in segments.iter().filter(|s| s.enabled) {
+            if let Ok(net) = seg.cidr.parse::<IpNet>() {
+                next_allowed.push(net);
+            }
+        }
+        *self
+            .allowed_subnets
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next_allowed;
+        *self
+            .extra_segments
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = segments.to_vec();
+
+        if self.lan_active.load(Ordering::Acquire) {
+            let guard = self.core.resolver().settings.ipv6_guard;
+            if let Err(err) = self.apply_lan(true, guard).await {
+                *self
+                    .allowed_subnets
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = prev_allowed;
+                *self
+                    .extra_segments
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = prev_segments.clone();
+                let _ = self.rebind_extra_listeners(&prev_segments).await;
+                let _ = self.apply_lan(true, guard).await;
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     async fn refresh_ipv6_probe(&self) {
@@ -838,6 +1060,7 @@ impl DnsControl {
             error,
             ipv6_guard_mode,
             ipv6_dns_mode,
+            vpn_fallback_count: self.core.vpn_fallback_count.load(Ordering::Relaxed),
             status: resolver.status(),
         }
     }
@@ -870,7 +1093,14 @@ impl DnsControl {
 
     async fn apply_lan(&self, enabled: bool, ipv6_guard: Ipv6GuardMode) -> Result<(), DnsError> {
         if let Some(lan) = &self.lan {
-            lan.apply(enabled, ipv6_guard).await.map_err(|error| {
+            let segments = self
+                .extra_segments
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            lan.apply(enabled, ipv6_guard, &segments)
+                .await
+                .map_err(|error| {
                 eprintln!("DNS LAN helper error: {error}");
                 DnsError::new(
                     422,
@@ -942,9 +1172,11 @@ impl DnsControl {
         let need_upstream_check = next.protocol != current_before.settings.protocol
             || next.primary != current_before.settings.primary
             || next.secondary != current_before.settings.secondary
+            || next.via_vpn != current_before.settings.via_vpn
             || (next.lan && !was_lan_before);
+        let fallback = self.health.as_ref().and_then(|h| h.socks_fallback());
         let upstream_health = if need_upstream_check {
-            let health = probe_upstream_health(&self.core.exchange, &next).await;
+            let health = probe_upstream_health(&self.core.exchange, &next, fallback.as_ref()).await;
             if !health.any_ok() {
                 return Err(DnsError::new(
                     422,
@@ -955,8 +1187,6 @@ impl DnsControl {
         } else {
             None
         };
-
-        let fallback = self.health.as_ref().and_then(|h| h.socks_fallback());
         let fetched_blocklist = if !next.adblock {
             Some((Arc::default(), None))
         } else if current_before.settings.adblock
@@ -1078,12 +1308,14 @@ impl DnsControl {
             protocol: input.protocol,
             primary: input.primary,
             secondary: input.secondary,
+            via_vpn: input.via_vpn,
+            fallback_direct: input.fallback_direct.unwrap_or(true),
             ..Settings::default()
         }
         .validate()
         .map_err(|error| DnsError::new(400, error.to_string()))?;
         self.check_not_self_listener(&settings)?;
-        let primary = self.probe("primary", &settings.protocol, &settings.primary);
+        let primary = self.probe("primary", &settings, &settings.primary);
         let listener = self.probe_listener();
         let lan = self.probe_lan();
         let adblock = self.probe_adblock();
@@ -1091,17 +1323,24 @@ impl DnsControl {
             let (p, l, ln, ab) = tokio::join!(primary, listener, lan, adblock);
             return Ok(vec![p, l, ln, ab]);
         }
-        let secondary = self.probe("secondary", &settings.protocol, &settings.secondary);
+        let secondary = self.probe("secondary", &settings, &settings.secondary);
         let (p, s, l, ln, ab) = tokio::join!(primary, secondary, listener, lan, adblock);
         Ok(vec![p, s, l, ln, ab])
     }
 
-    async fn probe(&self, role: &'static str, protocol: &str, endpoint: &str) -> Probe {
+    async fn probe(&self, role: &'static str, settings: &Settings, endpoint: &str) -> Probe {
         let started = Instant::now();
+        let socks = self.health.as_ref().and_then(|h| h.socks_fallback());
         let success = if let Ok(question) = test_query() {
             timeout(
                 Duration::from_secs(3),
-                self.core.exchange.send(protocol, endpoint, &question),
+                self.core.exchange.send_with_policy(
+                    settings,
+                    endpoint,
+                    &question,
+                    socks.as_ref(),
+                    None,
+                ),
             )
             .await
             .is_ok_and(|result| result.is_ok_and(|message| has_answer(&message)))
@@ -1239,6 +1478,13 @@ impl DnsControl {
         for listener in &self.listeners {
             listener.abort();
         }
+        if let Ok(mut extra) = self.extra_listeners.try_lock() {
+            for entry in extra.drain(..) {
+                for listener in entry.handles {
+                    listener.abort();
+                }
+            }
+        }
     }
 }
 
@@ -1246,6 +1492,13 @@ impl Drop for DnsControl {
     fn drop(&mut self) {
         for listener in &self.listeners {
             listener.abort();
+        }
+        if let Ok(mut extra) = self.extra_listeners.try_lock() {
+            for entry in extra.drain(..) {
+                for listener in entry.handles {
+                    listener.abort();
+                }
+            }
         }
     }
 }
@@ -1729,6 +1982,7 @@ async fn reconcile_loop(
     dns_path: PathBuf,
     core: Arc<Core>,
     lan: Option<Arc<LanDns>>,
+    extra_segments: Arc<RwLock<Vec<ExtraLanSegment>>>,
     lan_active: Arc<AtomicBool>,
     lan_start_failed: Arc<AtomicBool>,
     boot_error: Arc<RwLock<Option<&'static str>>>,
@@ -1750,14 +2004,24 @@ async fn reconcile_loop(
                     lan_active.store(true, Ordering::Release);
                     lan_start_failed.store(false, Ordering::Release);
                 } else {
-                    let health = probe_upstream_health(&core.exchange, &current.settings).await;
-                    let upstream_ok = health.any_ok();
-                    current.seed_health(health);
+                    let socks = health.as_ref().and_then(|h| h.socks_fallback());
+                    let upstream =
+                        probe_upstream_health(&core.exchange, &current.settings, socks.as_ref())
+                            .await;
+                    let upstream_ok = upstream.any_ok();
+                    current.seed_health(upstream);
                     if upstream_ok && let Ok(_guard) = updates.try_lock() {
                         let latest = core.resolver();
+                        let segs = extra_segments
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
                         if latest.settings.lan
                             && !lan.active().await
-                            && lan.apply(true, latest.settings.ipv6_guard).await.is_ok()
+                            && lan
+                                .apply(true, latest.settings.ipv6_guard, &segs)
+                                .await
+                                .is_ok()
                         {
                             lan_active.store(true, Ordering::Release);
                             lan_start_failed.store(false, Ordering::Release);
@@ -1818,16 +2082,22 @@ async fn read_list(path: PathBuf) -> Result<Arc<Blocklist>> {
     spawn_blocking(move || Blocklist::read(&path).map(Arc::new)).await?
 }
 
-fn allowed_client(source: SocketAddr, allowed: IpNet, listen: SocketAddr) -> bool {
+fn allowed_client(source: SocketAddr, allowed: &[IpNet], listen: SocketAddr) -> bool {
     // A service bound to loopback is for router-originated traffic.
     if listen.ip().is_loopback() {
         source.ip().is_loopback()
     } else {
-        allowed.contains(&source.ip().to_canonical())
+        let ip = source.ip().to_canonical();
+        allowed.iter().any(|net| net.contains(&ip))
     }
 }
 
-async fn serve_udp(socket: UdpSocket, allowed: IpNet, core: Arc<Core>, permits: Arc<Semaphore>) {
+async fn serve_udp(
+    socket: UdpSocket,
+    allowed: Arc<RwLock<Vec<IpNet>>>,
+    core: Arc<Core>,
+    permits: Arc<Semaphore>,
+) {
     let Ok(listen) = socket.local_addr() else {
         return;
     };
@@ -1839,7 +2109,11 @@ async fn serve_udp(socket: UdpSocket, allowed: IpNet, core: Arc<Core>, permits: 
             _ = tasks.join_next(), if !tasks.is_empty() => {}
             incoming = socket.recv_from(&mut packet) => {
                 let Ok((n, source)) = incoming else { return };
-                if !allowed_client(source, allowed, listen) { continue; }
+                let ok = {
+                    let guard = allowed.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    allowed_client(source, &guard, listen)
+                };
+                if !ok { continue; }
                 let Ok(query) = Message::from_vec(&packet[..n]) else { continue };
                 let client_ip = source.ip().to_canonical();
                 if let Ok(permit) = Arc::clone(&permits).try_acquire_owned() {
@@ -1867,7 +2141,7 @@ async fn serve_udp(socket: UdpSocket, allowed: IpNet, core: Arc<Core>, permits: 
 
 async fn serve_tcp(
     listener: TcpListener,
-    allowed: IpNet,
+    allowed: Arc<RwLock<Vec<IpNet>>>,
     core: Arc<Core>,
     permits: Arc<Semaphore>,
 ) {
@@ -1880,7 +2154,11 @@ async fn serve_tcp(
             _ = tasks.join_next(), if !tasks.is_empty() => {}
             incoming = listener.accept() => {
                 let Ok((stream, source)) = incoming else { return };
-                if !allowed_client(source, allowed, listen) { continue; }
+                let ok = {
+                    let guard = allowed.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    allowed_client(source, &guard, listen)
+                };
+                if !ok { continue; }
                 let client_ip = source.ip().to_canonical();
                 if let Ok(permit) = Arc::clone(&permits).try_acquire_owned() {
                     let core = Arc::clone(&core);
@@ -1932,6 +2210,7 @@ mod tests {
             None,
             None,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -1983,6 +2262,7 @@ mod tests {
             None,
             None,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2019,6 +2299,7 @@ mod tests {
             exceptions: vec!["safe.example".into()],
             rewrites: vec![],
             ipv6_guard: Ipv6GuardMode::Off,
+            ..Settings::default()
         };
         let mut out = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
         serde_json::to_writer(&mut out, &saved).unwrap();
@@ -2086,6 +2367,7 @@ mod tests {
             exceptions: vec![],
             rewrites: vec![],
             ipv6_guard: Ipv6GuardMode::Off,
+            ..Settings::default()
         };
         let mut out = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
         serde_json::to_writer(&mut out, &saved).unwrap();
@@ -2098,6 +2380,7 @@ mod tests {
             None,
             None,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2131,6 +2414,7 @@ mod tests {
                 protocol: "plain".into(),
                 primary: upstream_addr.to_string(),
                 secondary: String::new(),
+                ..ProbeInput::default()
             })
             .await
             .unwrap();
@@ -2298,6 +2582,7 @@ mod tests {
             None,
             None,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2355,6 +2640,7 @@ mod tests {
             None,
             None,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2402,5 +2688,342 @@ mod tests {
 
         control2.shutdown().await;
         upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_extra_segments_returns_error_and_preserves_previous_listeners_on_bind_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let extra_port = probe_tcp.local_addr().unwrap().port();
+        drop(probe_tcp);
+
+        let mut control = DnsControl::start(
+            dir.path().into(),
+            None,
+            "127.0.0.0/8".parse().unwrap(),
+            None,
+            None,
+            false,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        // Attach a LanDns handle pointing at our ephemeral port so rebind_extra_listeners binds on it.
+        control.lan = Some(Arc::new(LanDns {
+            helper: dir.path().join("routehub-dns"),
+            listen: SocketAddr::from((Ipv4Addr::LOCALHOST, extra_port)),
+            source: "127.0.0.0/8".parse().unwrap(),
+            interface: "br0".into(),
+        }));
+
+        let first = vec![ExtraLanSegment {
+            iface: "br2".into(),
+            cidr: "127.0.0.0/8".into(),
+            router_ip: "127.0.0.1".into(),
+            enabled: true,
+        }];
+        control.sync_extra_segments(&first).await.unwrap();
+        assert_eq!(control.extra_listeners.lock().await.len(), 1);
+
+        // Now try to add a second enabled segment on a non-local IP (192.0.2.99) that cannot bind.
+        let failing = vec![
+            first[0].clone(),
+            ExtraLanSegment {
+                iface: "br3".into(),
+                cidr: "192.0.2.0/24".into(),
+                router_ip: "192.0.2.99".into(),
+                enabled: true,
+            },
+        ];
+        let err = control.sync_extra_segments(&failing).await.unwrap_err();
+        assert_eq!(err.status, 422);
+        // Previous extra listener and extra_segments state MUST be preserved intact.
+        assert_eq!(control.extra_listeners.lock().await.len(), 1);
+        assert_eq!(
+            *control.extra_segments.read().unwrap(),
+            first,
+            "extra_segments must not advance on bind failure"
+        );
+        // Verify the preserved TCP listener on 127.0.0.1:extra_port is still accepting connections.
+        assert!(
+            TcpStream::connect((Ipv4Addr::LOCALHOST, extra_port))
+                .await
+                .is_ok(),
+            "previous extra DNS listener must stay alive after rollback"
+        );
+
+        control.shutdown().await;
+    }
+
+    #[test]
+    fn routehub_dns_cleans_orphan_extra_chains_and_ipv6_jumps_on_remove_and_refresh() {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../module/dns/routehub-dns");
+        assert!(script.is_file(), "missing {}", script.display());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        let run = tmp.path().join("run");
+        let proc_dir = tmp.path().join("proc");
+        let db = tmp.path().join("ipt.json");
+        let db6 = tmp.path().join("ip6t.json");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let owner_pid = 4242u32;
+        let owner_dir = proc_dir.join(owner_pid.to_string());
+        std::fs::create_dir_all(owner_dir.join("fd")).unwrap();
+        std::fs::create_dir_all(owner_dir.join("net")).unwrap();
+        std::fs::write(
+            owner_dir.join("stat"),
+            format!("{owner_pid} (routehub) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 11111 0 0\n"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("socket:[77777]", owner_dir.join("fd/3")).unwrap();
+        std::os::unix::fs::symlink("socket:[77778]", owner_dir.join("fd/4")).unwrap();
+        std::os::unix::fs::symlink("socket:[88888]", owner_dir.join("fd/5")).unwrap();
+        std::os::unix::fs::symlink("socket:[88889]", owner_dir.join("fd/6")).unwrap();
+        // Port 18955 = 0x4A0B; 192.168.10.1 = 010AA8C0; 192.168.2.1 = 0102A8C0
+        std::fs::write(
+            owner_dir.join("net/tcp"),
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+               0: 010AA8C0:4A0B 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 77777 1 00000000 100 0 0 10 0\n\
+               1: 0102A8C0:4A0B 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 88888 1 00000000 100 0 0 10 0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            owner_dir.join("net/udp"),
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+               0: 010AA8C0:4A0B 00000000:0000 07 00000000:00000000 00:00000000 00000000 0 0 77778 1 00000000 100 0 0 10 0\n\
+               1: 0102A8C0:4A0B 00000000:0000 07 00000000:00000000 00:00000000 00000000 0 0 88889 1 00000000 100 0 0 10 0\n",
+        )
+        .unwrap();
+
+        let mock_ipt = r#"#!/usr/bin/env python3
+import fcntl, json, os, sys
+from pathlib import Path
+db = Path(os.environ[sys.argv[1]])
+args = sys.argv[2:]
+if args and args[0] == "-w":
+    args = args[1:]
+assert args[0] == "-t", args
+tname = args[1]
+op = args[2]
+chain = args[3] if len(args) > 3 else None
+rule = args[4:] if len(args) > 4 else []
+lock = db.with_suffix(".lock")
+with lock.open("w") as lf:
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    tables = json.loads(db.read_text()) if db.exists() else {
+        "nat": {"PREROUTING": [], "OUTPUT": []},
+        "filter": {"INPUT": [], "FORWARD": [], "OUTPUT": []},
+    }
+    table = tables.setdefault(tname, {})
+    if op == "-S":
+        if chain is None:
+            for ch, rules in table.items():
+                if ch in ("INPUT", "FORWARD", "OUTPUT", "PREROUTING"):
+                    print(f"-P {ch} ACCEPT")
+                else:
+                    print(f"-N {ch}")
+                for r in rules:
+                    print("-A", ch, *r)
+            sys.exit(0)
+        if chain not in table:
+            sys.exit(1)
+        print(f"-P {chain} ACCEPT" if chain in ("INPUT", "FORWARD", "OUTPUT", "PREROUTING") else f"-N {chain}")
+        for r in table[chain]:
+            print("-A", chain, *r)
+        sys.exit(0)
+    elif op == "-N":
+        if chain in table: sys.exit(1)
+        table[chain] = []
+    elif op == "-F":
+        if chain not in table: sys.exit(1)
+        table[chain] = []
+    elif op == "-X":
+        if chain not in table or table[chain]: sys.exit(1)
+        del table[chain]
+    elif op == "-C":
+        if chain not in table: sys.exit(1)
+        sys.exit(0 if rule in table[chain] else 1)
+    elif op == "-A":
+        if chain not in table: sys.exit(1)
+        table[chain].append(rule)
+    elif op == "-I":
+        if chain not in table: sys.exit(1)
+        pos = 1
+        if rule and rule[0].isdigit():
+            pos = int(rule[0])
+            rule = rule[1:]
+        table[chain].insert(max(0, pos - 1), rule)
+    elif op == "-D":
+        if chain not in table or rule not in table[chain]:
+            sys.exit(1)
+        table[chain].remove(rule)
+    else:
+        raise RuntimeError(f"unsupported op {args}")
+    db.write_text(json.dumps(tables))
+"#;
+        let ipt_py = bin.join("mock_ipt.py");
+        std::fs::write(&ipt_py, mock_ipt).unwrap();
+        std::fs::set_permissions(&ipt_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        for (name, env_var) in [("iptables", "MOCK_IPT4"), ("ip6tables", "MOCK_IPT6")] {
+            let wrapper = bin.join(name);
+            std::fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\nexec python3 '{}' {env_var} \"$@\"\n",
+                    ipt_py.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Mock ip, flock, and ls (for lock_state root ownership check in non-root test env)
+        let mock_ip = bin.join("ip");
+        std::fs::write(
+            &mock_ip,
+            "#!/bin/sh\ncase \"$*\" in\n  *br0*) printf '2: br0 inet 192.168.10.1/24 brd 192.168.10.255 scope global br0\\n' ;;\n  *br2*) printf '3: br2 inet 192.168.2.1/24 brd 192.168.2.255 scope global br2\\n' ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_ip, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mock_flock = bin.join("flock");
+        std::fs::write(&mock_flock, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&mock_flock, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mock_ls = bin.join("ls");
+        std::fs::write(
+            &mock_ls,
+            "#!/bin/sh\nif [ \"$1\" = \"-ldn\" ]; then\n  printf 'drwx------ 2 0 0 64 Jan 1 00:00 %s\\n' \"$2\"\n  exit 0\nfi\nexec /bin/ls \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_ls, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_env = format!("{}:/usr/bin:/bin", bin.display());
+        let run_dns = |args: &[&str], extra: &str| {
+            std::process::Command::new("sh")
+                .arg(&script)
+                .args(args)
+                .env("ROUTEHUB_DNS_RUN", &run)
+                .env("ROUTEHUB_DNS_PROC", &proc_dir)
+                .env("ROUTEHUB_DNS_PATH", &path_env)
+                .env("ROUTEHUB_DNS_EXTRA_SEGMENTS", extra)
+                .env("MOCK_IPT4", &db)
+                .env("MOCK_IPT6", &db6)
+                .output()
+                .unwrap()
+        };
+
+        // 1. Start with br2 extra segment and ipv6_guard=all-external
+        let out1 = run_dns(
+            &[
+                "start",
+                "br0",
+                "192.168.10.0/24",
+                "192.168.10.1",
+                "18955",
+                "4242",
+                "all-external",
+            ],
+            "br2:192.168.2.0/24:192.168.2.1",
+        );
+        assert!(
+            out1.status.success(),
+            "start with br2 failed: {}",
+            String::from_utf8_lossy(&out1.stderr)
+        );
+        let t4: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&db).unwrap()).unwrap();
+        let t6: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&db6).unwrap()).unwrap();
+        assert!(t4["nat"].get("RH_DNS_LAN_br2").is_some());
+        assert_eq!(t6["filter"]["INPUT"].as_array().unwrap().len(), 4);
+        assert_eq!(t6["filter"]["FORWARD"].as_array().unwrap().len(), 4);
+        let st1 = run_dns(&["status"], "");
+        assert_eq!(String::from_utf8_lossy(&st1.stdout).trim(), "active");
+
+        // 2. Re-run start (idempotent branch) with br2 REMOVED -> must delete RH_DNS_LAN_br2 AND br2 ip6tables jumps!
+        let out2 = run_dns(
+            &[
+                "start",
+                "br0",
+                "192.168.10.0/24",
+                "192.168.10.1",
+                "18955",
+                "4242",
+                "all-external",
+            ],
+            "",
+        );
+        assert!(
+            out2.status.success(),
+            "idempotent start removing br2 failed: {}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+        let t4_after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&db).unwrap()).unwrap();
+        let t6_after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&db6).unwrap()).unwrap();
+        assert!(
+            t4_after["nat"].get("RH_DNS_LAN_br2").is_none(),
+            "orphan RH_DNS_LAN_br2 chain must be removed"
+        );
+        assert_eq!(
+            t6_after["filter"]["INPUT"].as_array().unwrap().len(),
+            2,
+            "removed br2 ip6tables INPUT jumps must be cleaned up"
+        );
+        assert_eq!(
+            t6_after["filter"]["FORWARD"].as_array().unwrap().len(),
+            2,
+            "removed br2 ip6tables FORWARD jumps must be cleaned up"
+        );
+        let st2 = run_dns(&["status"], "");
+        assert_eq!(String::from_utf8_lossy(&st2.stdout).trim(), "active");
+
+        // 3. Inject orphan RH_DNS_LAN_br9 chain -> status must report degraded, refresh must clean it up!
+        let mut t4_mut: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&db).unwrap()).unwrap();
+        t4_mut["nat"]["RH_DNS_LAN_br9"] = serde_json::json!([]);
+        std::fs::write(&db, serde_json::to_string(&t4_mut).unwrap()).unwrap();
+        let st3 = run_dns(&["status"], "");
+        assert_eq!(String::from_utf8_lossy(&st3.stdout).trim(), "degraded");
+        let ref1 = run_dns(&["refresh"], "");
+        assert!(ref1.status.success());
+        let t4_cleaned: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&db).unwrap()).unwrap();
+        assert!(t4_cleaned["nat"].get("RH_DNS_LAN_br9").is_none());
+
+        // 4. Inject orphan br9 ip6tables jump -> status must report degraded, refresh must clean it up!
+        let mut t6_mut: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&db6).unwrap()).unwrap();
+        t6_mut["filter"]["INPUT"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!([
+                "-i",
+                "br9",
+                "-p",
+                "udp",
+                "--dport",
+                "53",
+                "-j",
+                "RH_DNS_LAN6"
+            ]));
+        std::fs::write(&db6, serde_json::to_string(&t6_mut).unwrap()).unwrap();
+        let st4 = run_dns(&["status"], "");
+        assert_eq!(String::from_utf8_lossy(&st4.stdout).trim(), "degraded");
+        let ref2 = run_dns(&["refresh"], "");
+        assert!(ref2.status.success());
+        let t6_cleaned: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&db6).unwrap()).unwrap();
+        assert_eq!(t6_cleaned["filter"]["INPUT"].as_array().unwrap().len(), 2);
+
+        // Stop cleans up cleanly (and stops any background watch process via state removal)
+        let stop = run_dns(&["stop"], "");
+        assert!(stop.status.success());
     }
 }

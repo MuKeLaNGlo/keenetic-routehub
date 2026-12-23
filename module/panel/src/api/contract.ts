@@ -312,7 +312,10 @@ export interface Profile {
     | { type: 'subscription'; subscriptionId: Id; upstreamName: string; upstreamKey: string }
   adapter: { mode: 'auto' | 'manual'; engine: EngineId; reason: string }
   enabled: boolean
-  pausedUntil?: IsoTime
+  disabled?: boolean
+  pausedUntil?: IsoTime | null
+  awgMtu?: number | null
+  awgKeepaliveSec?: number | null
   favorite: boolean
   note?: string
   /** Lifecycle within its subscription. */
@@ -398,6 +401,9 @@ export interface DnsPolicy {
   blocklists: string[]
   exceptions: string[]
   rewrites?: DnsRewrite[]
+  blockedDomains?: string[]
+  viaVpn?: boolean
+  fallbackDirect?: boolean
 }
 
 export type ZapretServiceId = 'youtube' | 'discord'
@@ -584,6 +590,10 @@ export interface DnsState {
   lists: string[]
   exceptions: string[]
   rewrites?: DnsRewrite[]
+  blockedDomains?: string[]
+  viaVpn?: boolean
+  fallbackDirect?: boolean
+  vpnFallbackCount?: number
   enabled: boolean
   lanAvailable?: boolean
   lanActive?: boolean
@@ -656,6 +666,7 @@ export interface Runtime {
     ipv6Guard?: Ipv6GuardMode
     ipv6DnsMode?: Ipv6DnsMode
     error?: string
+    vpnFallbackCount?: number
     blocklist?: DnsBlocklistState
     rewrites?: DnsRewrite[]
   }>
@@ -1399,6 +1410,91 @@ export interface ConnectionObservation {
   limited: boolean
 }
 
+/* ───────────────────────────── Wave 4 types ──────────────────────────── */
+
+export type HitLogAction = 'vpn' | 'direct' | 'block' | 'zapret' | 'other'
+
+export interface HitLogEntry {
+  id: string
+  at: IsoTime
+  domain: string
+  port: number
+  proto: Proto
+  clientIp: string
+  deviceId?: string
+  deviceName?: string
+  outboundTag: string
+  action: HitLogAction
+  matchedRuleId?: string
+  matchedRuleName?: string
+}
+
+export interface HitLogQuery {
+  limit?: number
+  search?: string
+  action?: HitLogAction | ''
+  device?: string
+}
+
+export interface HitLogResponse {
+  enabled: boolean
+  pendingRestart: boolean
+  entries: HitLogEntry[]
+}
+
+export interface AwgParamsUpdate {
+  mtu?: number | null
+  keepaliveSec?: number | null
+  revision?: string
+}
+
+export interface AwgParamsResponse {
+  ok: boolean
+  revision?: string
+  mtu?: number | null
+  keepaliveSec?: number | null
+}
+
+export interface ProfilePauseUpdate {
+  disabled: boolean
+  pausedUntil?: IsoTime | null
+  revision?: string
+}
+
+export interface ProfilePauseResponse {
+  ok: boolean
+  revision?: string
+  disabled: boolean
+  pausedUntil?: IsoTime | null
+}
+
+export interface ExtraLanSegment {
+  iface: string
+  cidr: string
+  routerIp: string
+  enabled: boolean
+}
+
+export interface TproxyProbe {
+  supported: boolean
+  xtTproxy: boolean
+  xtSocket: boolean
+  detail: string
+  checkedAt: IsoTime
+}
+
+export interface ExtraSegmentsResponse {
+  segments: ExtraLanSegment[]
+  tproxy: TproxyProbe
+}
+
+export interface SaveExtraSegmentsResponse {
+  ok: boolean
+  revision?: string
+  segments: ExtraLanSegment[]
+  tproxy: TproxyProbe
+}
+
 /* ───────────────────────────── API interface ─────────────────────────── */
 
 export type ChangeTopic = 'runtime' | 'events' | 'tasks' | 'config' | 'topology' | 'capabilities' | 'system-storage'
@@ -1423,6 +1519,13 @@ export interface RouteHubApi {
   getSystemLogs?(params?: { source?: SystemLogSource; lines?: number; q?: string }): Promise<SystemLogResponse>
   getDnsLog?(params?: { onlyBlocked?: boolean; q?: string; client?: string; limit?: number }): Promise<DnsLogResponse>
   clearDnsLog?(): Promise<{ cleared: boolean }>
+  getHitLog?(params?: HitLogQuery): Promise<HitLogResponse>
+  clearHitLog?(): Promise<{ cleared: number }>
+  updateAwgParams?(profileId: Id, params: AwgParamsUpdate): Promise<AwgParamsResponse>
+  setProfilePause?(profileId: Id, params: ProfilePauseUpdate): Promise<ProfilePauseResponse>
+  getExtraSegments?(): Promise<ExtraSegmentsResponse>
+  saveExtraSegments?(segments: ExtraLanSegment[]): Promise<SaveExtraSegmentsResponse>
+  probeTproxy?(): Promise<TproxyProbe>
   getEvents(): Promise<JournalEvent[]>
   getTasks(): Promise<Task[]>
   getRevisions(): Promise<Revision[]>

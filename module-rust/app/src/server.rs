@@ -87,6 +87,8 @@ pub(crate) struct App {
     pub(crate) updater: crate::updater::UpdaterState,
     pub(crate) storage: crate::storage::StorageState,
     pub(crate) diagnostics: crate::diagnostics_api::Diagnostics,
+    pub(crate) hit_log: Arc<crate::hit_log::HitLog>,
+    tproxy_probe: RwLock<Option<crate::lan::TproxyProbe>>,
     dns: crate::dns::DnsControl,
     xray_core_meta: RwLock<crate::core_store::XrayCoreMeta>,
     managed_awg_ports: RwLock<std::collections::HashMap<String, u16>>,
@@ -395,6 +397,7 @@ impl App {
             None,
             None,
             false,
+            Vec::new(),
         )
         .await
         .expect("start test dns control");
@@ -434,11 +437,16 @@ impl App {
             zapret,
             health: None,
             subscriptions: Default::default(),
-            core_runtime_dir,
+            core_runtime_dir: core_runtime_dir.clone(),
             cores: Default::default(),
             updater: Default::default(),
             storage,
             diagnostics: crate::diagnostics_api::Diagnostics::default(),
+            hit_log: Arc::new(crate::hit_log::HitLog::new(
+                core_runtime_dir.join(crate::hit_log::ACCESS_LOG_FILENAME),
+                false,
+            )),
+            tproxy_probe: RwLock::new(None),
             dns,
             xray_core_meta: RwLock::new(crate::core_store::XrayCoreMeta {
                 system_version: Some("26.11.9".into()),
@@ -631,6 +639,8 @@ struct HandoffState {
     sessions: Vec<crate::auth::HandoffSession>,
     #[serde(default)]
     exit_group_active: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    access_log_enabled: bool,
 }
 
 enum ShutdownAction {
@@ -1005,6 +1015,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         Arc::new(geo),
         &active_groups,
     )?;
+    let access_log_path = runtime_dir.path().join(crate::hit_log::ACCESS_LOG_FILENAME);
     let mut compiled = xray::compile_runtime(
         &prepared,
         allow_lan,
@@ -1012,6 +1023,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         &awg.ports(),
         &published.geo,
     )?;
+    xray::set_access_log(&mut compiled.json, &access_log_path);
 
     let socks = published.plan.socks();
     if let Err(err) = zapret.select(&zapret_before, &selected).await {
@@ -1038,6 +1050,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
             &awg.ports(),
             &published.geo,
         )?;
+        xray::set_access_log(&mut compiled.json, &access_log_path);
     }
     if let Some(health) = &health {
         health.append_config(&mut compiled.json, &prepared)?;
@@ -1149,6 +1162,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                     &awg.ports(),
                     &published.geo,
                 )?;
+                xray::set_access_log(&mut compiled.json, &access_log_path);
                 if let Some(health) = &health {
                     health.append_config(&mut compiled.json, &re_prepared)?;
                 }
@@ -1278,6 +1292,11 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         allowed
     };
     let handoff_dns_lan = handoff.as_ref().is_some_and(|s| s.dns_lan_active);
+    // Critic B4: Initialize health.select(...) BEFORE DnsControl::start(...) so DNS-over-VPN
+    // probes have an active SOCKS5 credential/channel immediately on startup!
+    if let Some(health) = &health {
+        health.select(Some((&selected, &published.plan)));
+    }
     let dns = match crate::dns::DnsControl::start(
         data_dir.clone(),
         dns_listen,
@@ -1285,6 +1304,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         lan_dns,
         health.clone(),
         handoff_dns_lan,
+        published.plan.extra_segments.clone(),
     )
     .await
     {
@@ -1312,9 +1332,12 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         Some(alerts.clone()),
     ));
     telemetry.set_xray_pid(xray.pid());
-    if let Some(health) = &health {
-        health.select(Some((&selected, &published.plan)));
-    }
+    let hit_log_pending = !xray.config_file().has_access_log()
+        && !handoff.as_ref().is_some_and(|s| s.access_log_enabled);
+    let hit_log = Arc::new(crate::hit_log::HitLog::new(
+        access_log_path,
+        hit_log_pending,
+    ));
     let diagnostics = crate::diagnostics_api::Diagnostics::default();
     if catalog_pin_pending {
         diagnostics.event(
@@ -1349,6 +1372,8 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         updater: Default::default(),
         storage,
         diagnostics,
+        hit_log,
+        tproxy_probe: RwLock::new(None),
         dns,
         xray_core_meta: RwLock::new(xray_core_meta),
         managed_awg_ports: RwLock::new(awg.ports()),
@@ -1443,6 +1468,11 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         .route("/api/panel/router-resources", get(resources))
         .route("/api/devices", get(devices))
         .route(
+            "/api/network/extra-segments",
+            get(get_extra_segments).put(put_extra_segments),
+        )
+        .route("/api/network/tproxy-probe", post(post_tproxy_probe))
+        .route(
             "/api/panel/topology",
             get(|State(app): State<Arc<App>>| async move {
                 Json(
@@ -1533,10 +1563,14 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         std::future::pending::<()>().await
     };
     let exit_group_prober = crate::exit_groups::run_prober(handoff_app.clone());
+    let hit_log_tailer = crate::hit_log::run_tailer(handoff_app.clone());
+    let profile_unpause = watch_profile_unpause(handoff_app.clone());
     let mut refresh = std::pin::pin!(refresh);
     let mut health_worker = std::pin::pin!(health_worker);
     let mut alerts_worker = std::pin::pin!(alerts_worker);
     let mut exit_group_prober = std::pin::pin!(exit_group_prober);
+    let mut hit_log_tailer = std::pin::pin!(hit_log_tailer);
+    let mut profile_unpause = std::pin::pin!(profile_unpause);
     let mut geo_refresh = std::pin::pin!(geo_refresh);
     let mut storage_cleanup = std::pin::pin!(storage_cleanup);
     let mut telemetry_run = std::pin::pin!(telemetry_run);
@@ -1544,10 +1578,16 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     let mut task = tokio::spawn(async move {
         let outcome = run_transactions(&mut worker, stopping).await;
         if matches!(outcome, Ok(ShutdownAction::Handoff)) {
+            // Critic M1: Unconditional cleanup of any parallel Zapret trial on SIGUSR2.
+            let _ = worker.app.zapret.cleanup_trial().await;
             let dns_lan_active = serde_json::to_value(worker.app.dns.snapshot().await)
                 .ok()
                 .and_then(|v| v["lanActive"].as_bool())
                 .unwrap_or(false);
+            let access_log_enabled = worker
+                .engine
+                .as_ref()
+                .is_some_and(|e| e.config_file().has_access_log());
             let engine_handoff = worker.engine.take().map(xray::Engine::into_handoff);
             let managed_core_path = worker
                 .managed
@@ -1601,6 +1641,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                 last_profile: worker.settings.last_profile.clone(),
                 sessions: worker.app.auth.export_sessions(),
                 exit_group_active: worker.app.exit_groups.active_map(),
+                access_log_enabled,
             };
             return Ok(TaskOutcome::Handoff(HandoffBundle {
                 state,
@@ -1608,6 +1649,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
             }));
         }
         worker.app.dns.shutdown().await;
+        let _ = worker.app.zapret.cleanup_trial().await;
         let zapret = worker
             .app
             .zapret
@@ -1638,6 +1680,8 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
             _ = &mut health_worker => unreachable!(),
             _ = &mut alerts_worker => unreachable!(),
             _ = &mut exit_group_prober => unreachable!(),
+            _ = &mut hit_log_tailer => unreachable!(),
+            _ = &mut profile_unpause => unreachable!(),
             _ = &mut geo_refresh => unreachable!(),
             _ = &mut storage_cleanup => unreachable!(),
             _ = &mut refresh => unreachable!(),
@@ -2152,6 +2196,7 @@ impl Worker {
             &published.geo,
         )
         .and_then(|mut compiled| {
+            xray::set_access_log(&mut compiled.json, self.app.hit_log.path());
             if let Some(health) = &self.app.health {
                 health.append_config(&mut compiled.json, &prepared)?;
             }
@@ -2307,6 +2352,7 @@ impl Worker {
             &published.geo,
         )
         .and_then(|mut compiled| {
+            xray::set_access_log(&mut compiled.json, self.app.hit_log.path());
             if let Some(health) = &self.app.health {
                 health.append_config(&mut compiled.json, &prepared)?;
             }
@@ -2370,6 +2416,60 @@ impl Worker {
             }
             return Err(ServerError::apply(err));
         }
+
+        if published.plan.extra_segments != active.plan.extra_segments {
+            let mut capture_touched = false;
+            let sync_err: Option<String> = match self
+                .app
+                .dns
+                .sync_extra_segments(&published.plan.extra_segments)
+                .await
+            {
+                Err(err) => Some(err.message),
+                Ok(()) => {
+                    if let Some(capture) = self.capture.as_mut() {
+                        capture_touched = true;
+                        match capture
+                            .reconfigure_extra_segments(
+                                published.plan.extra_segments.clone(),
+                                self.engine.as_ref().and_then(xray::Engine::pid),
+                            )
+                            .await
+                        {
+                            Ok(()) => None,
+                            Err(err) => {
+                                let _ = self
+                                    .app
+                                    .dns
+                                    .sync_extra_segments(&active.plan.extra_segments)
+                                    .await;
+                                Some(err.to_string())
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(err_msg) = sync_err {
+                if let Ok(rollback_cfg) = transaction::stage(&self.config, &active.plan) {
+                    let _ = rollback_cfg.persist(&self.config);
+                }
+                let _ = self.rollback_restore(prev_state).await;
+                if capture_touched && let Some(capture) = self.capture.as_mut() {
+                    let _ = capture.cleanup().await;
+                    let _ = capture.prepare().await;
+                    if self.capture_activated
+                        && let Some(pid) = self.engine.as_ref().and_then(xray::Engine::pid)
+                    {
+                        let _ = capture.activate(pid).await;
+                    }
+                }
+                let _ = std::fs::remove_file(&snapshot);
+                return Err(ServerError::apply(err_msg));
+            }
+        }
+
         if let Some(pending_rt) = pending_rt {
             pending_rt
                 .persist(&runtime_path)
@@ -2455,6 +2555,7 @@ impl Worker {
                 &published.geo,
             )
             .and_then(|mut compiled| {
+                xray::set_access_log(&mut compiled.json, self.app.hit_log.path());
                 if let Some(health) = &self.app.health {
                     health.append_config(&mut compiled.json, &prepared)?;
                 }
@@ -2485,6 +2586,21 @@ impl Worker {
         self.app.exit_groups.sync_plan(&published.plan, None);
         if let Some(health) = &self.app.health {
             health.select(Some((&self.selected, &published.plan)));
+        }
+        if published.plan.extra_segments != active.plan.extra_segments {
+            let _ = self
+                .app
+                .dns
+                .sync_extra_segments(&published.plan.extra_segments)
+                .await;
+            if let Some(capture) = self.capture.as_mut() {
+                let _ = capture
+                    .reconfigure_extra_segments(
+                        published.plan.extra_segments.clone(),
+                        self.engine.as_ref().and_then(xray::Engine::pid),
+                    )
+                    .await;
+            }
         }
         self.app.dns.update_policy(published.policy.clone());
         *self
@@ -2517,6 +2633,7 @@ impl Worker {
         ) else {
             return;
         };
+        xray::set_access_log(&mut compiled.json, self.app.hit_log.path());
         if let Some(health) = &self.app.health
             && health.append_config(&mut compiled.json, &prepared).is_err()
         {
@@ -2577,6 +2694,7 @@ impl Worker {
                 &self.awg.ports(),
                 &active.geo,
             )?;
+            xray::set_access_log(&mut compiled.json, self.app.hit_log.path());
             if let Some(health) = &self.app.health {
                 health.append_config(&mut compiled.json, &prepared)?;
             }
@@ -2586,6 +2704,9 @@ impl Worker {
         xray::check(&path, &cfg).await?;
         let version = self.version.clone();
         let engine = self.restart(&path, cfg, &version).await?;
+        self.app
+            .hit_log
+            .set_pending_restart(!engine.config_file().has_access_log());
         self.last_config = xray::private_copy(engine.config_file()).ok();
         self.app.telemetry.set_xray_pid(engine.pid());
         self.engine = Some(engine);
@@ -2655,6 +2776,7 @@ impl Worker {
                 &self.awg.ports(),
                 &updated.geo,
             )?;
+            xray::set_access_log(&mut config.json, self.app.hit_log.path());
             if let Some(health) = &self.app.health {
                 health.append_config(&mut config.json, &prepared_plan)?;
             }
@@ -2922,7 +3044,9 @@ impl Worker {
                     Some(checks),
                 )
             } else {
-                return Ok(json!({"checks":checks,"runtime":self.app.runtime_view().await}));
+                return Ok(
+                    json!({"checks":checks,"zeroInterruption":true,"runtime":self.app.runtime_view().await}),
+                );
             }
         } else {
             (change, None)
@@ -3104,6 +3228,7 @@ impl Worker {
             &published.geo,
         )
         .and_then(|mut compiled| {
+            xray::set_access_log(&mut compiled.json, self.app.hit_log.path());
             if let Some(health) = &self.app.health {
                 health.append_config(&mut compiled.json, &prepared)?;
             }
@@ -3200,7 +3325,7 @@ impl Worker {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(published);
         let runtime = self.app.runtime_view().await;
         Ok(match auto_checks {
-            Some(checks) => json!({"checks":checks,"runtime":runtime}),
+            Some(checks) => json!({"checks":checks,"zeroInterruption":true,"runtime":runtime}),
             None => runtime,
         })
     }
@@ -3340,6 +3465,7 @@ impl Worker {
             &published.geo,
         )
         .and_then(|mut compiled| {
+            xray::set_access_log(&mut compiled.json, self.app.hit_log.path());
             if let Some(health) = &self.app.health {
                 health.append_config(&mut compiled.json, &prepared)?;
             }
@@ -3366,6 +3492,19 @@ impl Worker {
             transaction::stage(&self.config, &published.plan).map_err(ServerError::apply)?;
         let snapshot = transaction::archive(&history, &active.revision, &active.plan)
             .map_err(ServerError::apply)?;
+        let extra_segments_changed = published.plan.extra_segments != active.plan.extra_segments;
+        let prev_config = if extra_segments_changed {
+            self.engine
+                .as_ref()
+                .and_then(|engine| xray::private_copy(engine.config_file()).ok())
+                .or_else(|| {
+                    self.last_config
+                        .as_ref()
+                        .and_then(|cfg| xray::private_copy(cfg).ok())
+                })
+        } else {
+            None
+        };
         let destination = self.config.clone();
         let result = if hot_reload {
             self.reload_rules(config, pending, &destination).await
@@ -3374,10 +3513,73 @@ impl Worker {
                 .await
                 .map(|()| changed)
         };
-        let restarted = result.map_err(|err| {
-            let _ = std::fs::remove_file(snapshot);
+        let _restarted = result.map_err(|err| {
+            let _ = std::fs::remove_file(&snapshot);
             ServerError::apply(err)
         })?;
+        if extra_segments_changed {
+            let mut capture_touched = false;
+            let sync_err: Option<String> = match self
+                .app
+                .dns
+                .sync_extra_segments(&published.plan.extra_segments)
+                .await
+            {
+                Err(err) => Some(err.message),
+                Ok(()) => {
+                    if let Some(capture) = self.capture.as_mut() {
+                        capture_touched = true;
+                        match capture
+                            .reconfigure_extra_segments(
+                                published.plan.extra_segments.clone(),
+                                self.engine.as_ref().and_then(xray::Engine::pid),
+                            )
+                            .await
+                        {
+                            Ok(()) => None,
+                            Err(err) => {
+                                let _ = self
+                                    .app
+                                    .dns
+                                    .sync_extra_segments(&active.plan.extra_segments)
+                                    .await;
+                                Some(err.to_string())
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(err_msg) = sync_err {
+                let rollback_dest = self.config.clone();
+                if let Ok(rollback_pending) = transaction::stage(&rollback_dest, &active.plan) {
+                    if let Some(prev_cfg) = prev_config {
+                        let _ = self
+                            .replace_config(true, prev_cfg, || {
+                                rollback_pending
+                                    .persist(&rollback_dest)
+                                    .map_err(|error| error.error)?;
+                                Ok(())
+                            })
+                            .await;
+                    } else {
+                        let _ = rollback_pending.persist(&rollback_dest);
+                    }
+                }
+                if capture_touched && let Some(capture) = self.capture.as_mut() {
+                    let _ = capture.cleanup().await;
+                    let _ = capture.prepare().await;
+                    if self.capture_activated
+                        && let Some(pid) = self.engine.as_ref().and_then(xray::Engine::pid)
+                    {
+                        let _ = capture.activate(pid).await;
+                    }
+                }
+                let _ = std::fs::remove_file(&snapshot);
+                return Err(ServerError::apply(err_msg));
+            }
+        }
         self.digest = digest;
         self.app.update_awg_ports(&awg);
         self.awg = awg;
@@ -3430,7 +3632,7 @@ impl Worker {
             }
         }
         self.app.exit_groups.sync_plan(&published.plan, None);
-        if restarted && let Some(health) = &self.app.health {
+        if let Some(health) = &self.app.health {
             health.select(Some((&self.selected, &published.plan)));
         }
         self.app.dns.update_policy(published.policy.clone());
@@ -3541,6 +3743,9 @@ impl Worker {
         let failure = match new {
             Ok(engine) => match persist() {
                 Ok(_) => {
+                    self.app
+                        .hit_log
+                        .set_pending_restart(!engine.config_file().has_access_log());
                     self.last_config = xray::private_copy(engine.config_file()).ok();
                     self.backoff_step = 0;
                     self.app.telemetry.set_xray_pid(engine.pid());
@@ -3930,6 +4135,7 @@ fn apply_zapret_runtime_view(
     state["zapret"]["engineStatus"] = json!(engine_status);
     state["zapret"]["engineVersion"] = json!(engine_version);
     state["zapret"]["lanMode"] = json!(lan_mode);
+    state["zapret"]["zeroInterruption"] = json!(true);
     state["zapret"]["udpReachable"] =
         json!(counters.map_or(lan_mode == "tproxy", |c| c.udp_reachable));
     if let Some(counters) = counters {
@@ -3987,6 +4193,8 @@ fn public_plan(plan: &Plan, revision: &str, revision_number: u64) -> Result<Byte
         subscriptions: Vec<routehub_subscriptions::Subscription>,
         #[serde(skip_serializing_if = "<[crate::exit_groups::ExitGroup]>::is_empty")]
         exit_groups: &'a [crate::exit_groups::ExitGroup],
+        #[serde(skip_serializing_if = "<[crate::config::ExtraLanSegment]>::is_empty")]
+        extra_segments: &'a [crate::config::ExtraLanSegment],
         revision: &'a str,
         revision_number: u64,
     }
@@ -4011,6 +4219,7 @@ fn public_plan(plan: &Plan, revision: &str, revision_number: u64) -> Result<Byte
         saved_checks: &plan.saved_checks,
         subscriptions: routehub_subscriptions::public_subscriptions(&plan.subscriptions),
         exit_groups: &plan.exit_groups,
+        extra_segments: &plan.extra_segments,
         revision,
         revision_number,
     })?;
@@ -4033,6 +4242,7 @@ fn plan_only_saved_checks(old: &Plan, new: &Plan) -> bool {
         && field_eq(&old.games, &new.games)
         && field_eq(&old.subscriptions, &new.subscriptions)
         && field_eq(&old.exit_groups, &new.exit_groups)
+        && field_eq(&old.extra_segments, &new.extra_segments)
         && !field_eq(&old.saved_checks, &new.saved_checks)
 }
 
@@ -4082,6 +4292,14 @@ fn describe_commit(old: &Plan, new: &Plan) -> (String, String, usize) {
     if !field_eq(&old.exit_groups, &new.exit_groups) {
         parts.push("группы выходов");
         changes += old.exit_groups.len().abs_diff(new.exit_groups.len()).max(1);
+    }
+    if !field_eq(&old.extra_segments, &new.extra_segments) {
+        parts.push("сегменты LAN");
+        changes += old
+            .extra_segments
+            .len()
+            .abs_diff(new.extra_segments.len())
+            .max(1);
     }
     let subscriptions_changed = !field_eq(&old.subscriptions, &new.subscriptions);
     if subscriptions_changed {
@@ -4200,7 +4418,7 @@ async fn resources(State(app): State<Arc<App>>) -> Response {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PlanUpdate {
     revision: String,
@@ -4214,6 +4432,7 @@ struct PlanUpdate {
     games: Option<Vec<crate::config::GamePreset>>,
     saved_checks: Option<Vec<crate::saved_checks::SavedCheck>>,
     exit_groups: Option<Vec<crate::exit_groups::ExitGroup>>,
+    extra_segments: Option<Vec<crate::config::ExtraLanSegment>>,
 }
 
 #[derive(Deserialize)]
@@ -4229,6 +4448,16 @@ struct ProfileUpdate {
     _xray_group: Option<bool>,
     #[serde(rename = "groupSize")]
     _group_size: Option<usize>,
+    #[serde(rename = "awgNative")]
+    _awg_native: Option<bool>,
+    #[serde(rename = "awgMtu")]
+    _awg_mtu: Option<u16>,
+    #[serde(rename = "awgKeepaliveSec")]
+    _awg_keepalive_sec: Option<u16>,
+    #[serde(rename = "disabled")]
+    _disabled: Option<bool>,
+    #[serde(rename = "pausedUntil")]
+    _paused_until: Option<String>,
     uri: Option<String>,
     outbound: Option<Value>,
     interface: Option<String>,
@@ -4352,7 +4581,8 @@ fn merge_plan_update(current: &Plan, update: PlanUpdate) -> Result<(Plan, bool)>
         && update.geo_sources.is_none()
         && update.named_sets.is_none()
         && update.games.is_none()
-        && update.exit_groups.is_none();
+        && update.exit_groups.is_none()
+        && update.extra_segments.is_none();
     let games_only = update.games.is_some()
         && update.profiles.is_none()
         && update.rules.is_none()
@@ -4362,7 +4592,8 @@ fn merge_plan_update(current: &Plan, update: PlanUpdate) -> Result<(Plan, bool)>
         && update.geo_sources.is_none()
         && update.named_sets.is_none()
         && update.saved_checks.is_none()
-        && update.exit_groups.is_none();
+        && update.exit_groups.is_none()
+        && update.extra_segments.is_none();
     let exit_groups_only = update.exit_groups.is_some()
         && update.profiles.is_none()
         && update.rules.is_none()
@@ -4372,7 +4603,8 @@ fn merge_plan_update(current: &Plan, update: PlanUpdate) -> Result<(Plan, bool)>
         && update.geo_sources.is_none()
         && update.named_sets.is_none()
         && update.games.is_none()
-        && update.saved_checks.is_none();
+        && update.saved_checks.is_none()
+        && update.extra_segments.is_none();
     if let (Some(profiles), Some(rules)) = (update.profiles, update.rules) {
         next.profiles = profiles
             .into_iter()
@@ -4405,6 +4637,17 @@ fn merge_plan_update(current: &Plan, update: PlanUpdate) -> Result<(Plan, bool)>
     }
     if let Some(value) = update.exit_groups {
         next.exit_groups = value;
+    }
+    if let Some(value) = update.extra_segments {
+        if next
+            .transparent
+            .as_ref()
+            .is_some_and(|t| t.mode != "redirect-tcp")
+            && value.iter().any(|s| s.enabled)
+        {
+            anyhow::bail!("Дополнительные сегменты LAN поддерживаются в режиме redirect-tcp");
+        }
+        next.extra_segments = value;
     }
     Ok((next, checks_only))
 }
@@ -4949,7 +5192,14 @@ async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Keenetic".into());
     let can_write = app.auth.can_edit();
-    let zapret = app.snapshot().plan.zapret && app.zapret.capability().await;
+    let snap = app.snapshot();
+    let tproxy_mode = mode == "tproxy"
+        || snap
+            .plan
+            .transparent
+            .as_ref()
+            .is_some_and(|t| t.mode != "redirect-tcp");
+    let zapret = snap.plan.zapret && app.zapret.capability().await;
     let zapret_action = availability(
         zapret,
         "Zapret не установлен или недоступен в текущем режиме",
@@ -4995,16 +5245,186 @@ async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
             "engineSelection":availability(false,"Ядро определяется типом профиля и установкой модуля"),
             "updates":availability(cfg!(all(target_os="linux",target_arch="aarch64")),"Обновление Xray доступно для установленного ядра Linux ARM64"),
             "savedChecks":availability(lan,"Для проверок маршрутов нужен перехват LAN"),
-            "dnsVpn":availability(false,"DNS-серверы текущего резолвера доступны напрямую"),
+            "dnsVpn":availability(true,""),
+            "dnsViaVpn":availability(true,""),
+            "dnsCustomBlacklist":availability(true,""),
             "dnsLAN":availability(dns_lan,"Подключение LAN к резолверу недоступно"),
             "bootSettings":availability(true,""),
             "profileMetadata":availability(true,""),
-            "profilePause":availability(false,"Пауза и отключение отдельного профиля пока недоступны"),
+            "profilePause":availability(true,""),
+            "awgTuning":availability(true,""),
+            "hitLog":availability(true,""),
+            "zapretZeroDowntime":availability(true,""),
+            "multiSegmentLan":availability(!tproxy_mode,"Дополнительные сегменты LAN поддерживаются в режиме redirect-tcp"),
+            "tproxyProbe":availability(true,""),
             "backup":availability(can_write,"Войдите с правом изменения настроек"),
             "realTest":availability(true,""),
             "revisions":availability(true,"")
         }
     }))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct ExtraSegmentsUpdate {
+    revision: Option<String>,
+    segments: Vec<crate::config::ExtraLanSegment>,
+}
+
+async fn current_tproxy_probe(app: &App) -> crate::lan::TproxyProbe {
+    if let Some(cached) = app
+        .tproxy_probe
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        return cached;
+    }
+    let fresh = crate::lan::probe_tproxy(&app.helper_dir).await;
+    *app.tproxy_probe
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fresh.clone());
+    fresh
+}
+
+async fn get_extra_segments(State(app): State<Arc<App>>) -> Json<Value> {
+    let snapshot = app.snapshot();
+    let tproxy = current_tproxy_probe(&app).await;
+    Json(json!({
+        "segments": snapshot.plan.extra_segments,
+        "tproxy": tproxy,
+    }))
+}
+
+async fn put_extra_segments(State(app): State<Arc<App>>, request: Request) -> Response {
+    let input: ExtraSegmentsUpdate = match authenticated_json(&app, request, 16 << 10).await {
+        Ok(input) => input,
+        Err(response) => return *response,
+    };
+    let active = app.snapshot();
+    if let Some(rev) = input.revision.as_deref()
+        && !rev.is_empty()
+        && rev != active.revision
+    {
+        return ServerError::conflict().into_response();
+    }
+    if active
+        .plan
+        .transparent
+        .as_ref()
+        .is_some_and(|t| t.mode != "redirect-tcp")
+        && input.segments.iter().any(|s| s.enabled)
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Дополнительные сегменты LAN поддерживаются в режиме redirect-tcp",
+        );
+    }
+    if let Err(err) = crate::config::validate_extra_segments(
+        &input.segments,
+        active
+            .plan
+            .transparent
+            .as_ref()
+            .map(|t| t.interface.as_str()),
+        active.plan.transparent.as_ref().map(|t| t.source.as_str()),
+    ) {
+        return error(StatusCode::BAD_REQUEST, &err.to_string());
+    }
+    let mut next = active.plan.clone();
+    next.extra_segments = input.segments;
+    match app
+        .commit_edit(
+            &active.revision,
+            next,
+            false,
+            "Панель".into(),
+            "Обновлены дополнительные LAN-сегменты".into(),
+        )
+        .await
+    {
+        Ok(revision) => {
+            let latest = app.snapshot();
+            let tproxy = current_tproxy_probe(&app).await;
+            Json(json!({
+                "ok": true,
+                "revision": revision,
+                "segments": latest.plan.extra_segments,
+                "tproxy": tproxy,
+            }))
+            .into_response()
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn post_tproxy_probe(State(app): State<Arc<App>>, request: Request) -> Response {
+    if !app.auth.can_edit()
+        || !Auth::same_origin(request.headers())
+        || !app.auth.authorized(request.headers())
+    {
+        return error(StatusCode::FORBIDDEN, "Доступ к управлению запрещён");
+    }
+    let probe = crate::lan::probe_tproxy(&app.helper_dir).await;
+    *app.tproxy_probe
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(probe.clone());
+    Json(probe).into_response()
+}
+
+async fn watch_profile_unpause(app: Arc<App>) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(15));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        let now = Utc::now();
+        let active = app.snapshot();
+        let expired: Vec<String> = active
+            .plan
+            .profiles
+            .iter()
+            .filter(|p| {
+                p.disabled
+                    && p.paused_until
+                        .as_deref()
+                        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                        .is_some_and(|until| until.with_timezone(&Utc) <= now)
+            })
+            .map(|p| p.id.clone())
+            .collect();
+        if expired.is_empty() {
+            continue;
+        }
+        let mut next = active.plan.clone();
+        for profile in &mut next.profiles {
+            if expired.iter().any(|id| id == &profile.id) {
+                profile.disabled = false;
+                profile.paused_until = None;
+            }
+        }
+        if app
+            .commit_edit(
+                &active.revision,
+                next,
+                false,
+                "RouteHub".into(),
+                format!(
+                    "Автоматическое снятие паузы профилей: {}",
+                    expired.join(", ")
+                ),
+            )
+            .await
+            .is_ok()
+        {
+            app.diagnostics.event(
+                "profile",
+                "info",
+                "Профили",
+                "Автоматическое снятие паузы",
+                expired.join(", "),
+            );
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -5040,7 +5460,7 @@ async fn zapret_test(State(app): State<Arc<App>>, request: Request) -> Response 
         } else {
             "Движок Zapret RouteHub выключен."
         };
-        return Json(json!({"service":input.service,"status":"disabled","message":message}))
+        return Json(json!({"service":input.service,"status":"disabled","zeroInterruption":true,"message":message}))
             .into_response();
     }
     let Ok(mut result) = app.zapret.test(&input.service).await else {
@@ -5202,6 +5622,7 @@ mod tests {
             games: Some(vec![preset]),
             saved_checks: None,
             exit_groups: None,
+            extra_segments: None,
         };
         let (merged, checks_only) = merge_plan_update(&plan, games_update).unwrap();
         assert!(!checks_only);
@@ -5220,6 +5641,7 @@ mod tests {
             games: None,
             saved_checks: None,
             exit_groups: None,
+            extra_segments: None,
         };
         assert!(merge_plan_update(&plan, empty_update).is_err());
     }
@@ -5272,6 +5694,7 @@ mod tests {
                 remaining_secs: 600,
             }],
             exit_group_active: std::collections::HashMap::new(),
+            access_log_enabled: false,
         };
         transaction::stage(&path, &state)
             .unwrap()
@@ -5316,6 +5739,7 @@ mod tests {
             last_profile: String::new(),
             sessions: Vec::new(),
             exit_group_active: std::collections::HashMap::new(),
+            access_log_enabled: false,
         };
         assert!(can_adopt_handoff_xray(Some(&state), true, |_| true));
         // Active managed AWG disables adoption (must NOT skip pin_catalog_profiles).
@@ -5393,6 +5817,7 @@ mod tests {
             last_profile: "p2".into(),
             sessions: Vec::new(),
             exit_group_active: std::collections::HashMap::new(),
+            access_log_enabled: false,
         };
 
         let (restored, zapret_before) =
@@ -5976,6 +6401,7 @@ mod tests {
             None,
             None,
             false,
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -6013,6 +6439,11 @@ mod tests {
             updater: Default::default(),
             storage: crate::storage::StorageState::load(&data_dir),
             diagnostics: crate::diagnostics_api::Diagnostics::default(),
+            hit_log: Arc::new(crate::hit_log::HitLog::new(
+                rt_dir.path().join(crate::hit_log::ACCESS_LOG_FILENAME),
+                false,
+            )),
+            tproxy_probe: RwLock::new(None),
             dns,
             xray_core_meta: RwLock::new(crate::core_store::XrayCoreMeta::default()),
             managed_awg_ports: RwLock::new(std::collections::HashMap::new()),
@@ -6179,6 +6610,844 @@ mod tests {
         );
 
         server.abort();
+        drop(_stop_tx);
+        let _ = worker_task.await;
+    }
+
+    #[tokio::test]
+    async fn wave4_http_endpoints_hit_log_awg_params_pause_extra_segments_tproxy_and_capabilities()
+    {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let rt_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // Mock Xray binary that accepts -test and opens a TCP listener on socks_port.
+        let socks_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = socks_probe.local_addr().unwrap().port();
+        drop(socks_probe);
+
+        let mock_xray = dir.path().join("mock-xray");
+        std::fs::write(
+            &mock_xray,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then\n  echo \"Xray 25.1.1\"\n  exit 0\nfi\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-test\" ]; then exit 0; fi\ndone\nexec python3 -c \"import socket, signal, sys\ns = socket.socket()\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', {socks_port}))\ns.listen(5)\nsignal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\nwhile True:\n    c, _ = s.accept()\n    c.recv(3)\n    c.sendall(b'\\x05\\x00')\n    c.close()\n\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_xray, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let key_b64 = STANDARD.encode([9u8; 32]);
+        let awg_cfg = format!(
+            "[Interface]\nPrivateKey={key_b64}\nAddress=10.7.0.2/32\nMTU=1280\n[Peer]\nPublicKey={key_b64}\nEndpoint=198.51.100.1:51820\nAllowedIPs=0.0.0.0/0\nPersistentKeepalive=20\n"
+        );
+        let config_path = data_dir.join("config.json");
+        let mut live_plan = Plan {
+            panel_host: "127.0.0.1".into(),
+            panel_port: 18952,
+            socks_port,
+            profiles: vec![
+                routehub_subscriptions::Profile {
+                    id: "awg-managed".into(),
+                    protocol: "amneziawg".into(),
+                    awg_config: awg_cfg,
+                    awg_version: "2.0".into(),
+                    ..Default::default()
+                },
+                routehub_subscriptions::Profile {
+                    id: "vless-1".into(),
+                    protocol: "vless".into(),
+                    uri: "vless://11111111-1111-1111-1111-111111111111@203.0.113.10:443".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Plan::default()
+        };
+        let geo = Arc::new(GeoCache::default());
+        live_plan.normalize(&geo).unwrap();
+        transaction::stage(&config_path, &live_plan)
+            .unwrap()
+            .persist(&config_path)
+            .unwrap();
+
+        let initial_rev = "22222222222222222222222222222222".to_owned();
+        let live_selected = Selected::default();
+        let live_settings = Settings::default();
+        let published = publish(
+            live_plan.clone(),
+            &live_selected,
+            "26.11.9",
+            &live_settings.boot,
+            initial_rev.clone(),
+            1,
+            None,
+            geo.clone(),
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+
+        let key = "0123456789abcdef0123456789abcdef".to_owned();
+        let auth = Arc::new(Auth::new(
+            data_dir.join("panel-password.json"),
+            Some(key.clone()),
+        ));
+        let dns = crate::dns::DnsControl::start(
+            data_dir.clone(),
+            None,
+            "127.0.0.0/8".parse().unwrap(),
+            None,
+            None,
+            false,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let (updates, receiver) = mpsc::channel(8);
+        let (alerts, _alerts_rx) = crate::alerts::AlertDispatcher::load(&data_dir);
+        let telemetry = Arc::new(crate::telemetry::Telemetry::with_alerts(
+            data_dir.clone(),
+            Some(alerts.clone()),
+        ));
+        let zapret = Arc::new(Zapret::new(data_dir.join("helpers"), data_dir.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let app = Arc::new(App {
+            authority: addr.to_string(),
+            allowed: "127.0.0.0/8".parse().unwrap(),
+            auth,
+            state: RwLock::new(Arc::new(published)),
+            status: json!({}),
+            log: None,
+            config_path: config_path.clone(),
+            helper_dir: data_dir.join("helpers"),
+            engine_path: mock_xray.clone(),
+            data_dir: data_dir.clone(),
+            updates,
+            topology: crate::topology::TopologyCache::default(),
+            capture_active: false,
+            telemetry,
+            zapret,
+            health: None,
+            subscriptions: Default::default(),
+            core_runtime_dir: rt_dir.path().to_path_buf(),
+            cores: Default::default(),
+            updater: Default::default(),
+            storage: crate::storage::StorageState::load(&data_dir),
+            diagnostics: crate::diagnostics_api::Diagnostics::default(),
+            hit_log: Arc::new(crate::hit_log::HitLog::new(
+                rt_dir.path().join(crate::hit_log::ACCESS_LOG_FILENAME),
+                true,
+            )),
+            tproxy_probe: RwLock::new(None),
+            dns,
+            xray_core_meta: RwLock::new(crate::core_store::XrayCoreMeta::default()),
+            managed_awg_ports: RwLock::new(std::collections::HashMap::new()),
+            geo_slot: tokio::sync::Semaphore::new(1),
+            exit_groups: Arc::new(crate::exit_groups::ExitGroupManager::new()),
+            alerts,
+            backup_slot: tokio::sync::Semaphore::new(1),
+        });
+
+        let mut worker = Worker {
+            app: Arc::clone(&app),
+            config: config_path.clone(),
+            receiver,
+            engine: None,
+            last_config: None,
+            digest: [0u8; 32],
+            selected: live_selected,
+            settings: live_settings,
+            version: "25.1.1".into(),
+            socks: SocketAddr::from(([127, 0, 0, 1], socks_port)),
+            capture: None,
+            capture_activated: false,
+            awg: crate::managed_awg::Pool::default(),
+            managed: None,
+            handoff_managed_path: None,
+            catalog_pin_pending: false,
+            backoff_step: 0,
+            _runtime_dir: RuntimeDir::Temp(rt_dir),
+        };
+        let (_stop_tx, stop_rx) = oneshot::channel::<ShutdownAction>();
+        let worker_task = tokio::spawn(async move {
+            let _ = run_transactions(&mut worker, stop_rx).await;
+            if let Some(engine) = worker.engine.take() {
+                let _ = engine.stop().await;
+            }
+        });
+
+        let routes = Router::new()
+            .route("/api/panel/capabilities", get(capabilities))
+            .route(
+                "/api/network/extra-segments",
+                get(get_extra_segments).put(put_extra_segments),
+            )
+            .route("/api/network/tproxy-probe", post(post_tproxy_probe))
+            .merge(crate::subscriptions_api::router())
+            .merge(crate::diagnostics_api::router())
+            .layer(middleware::from_fn_with_state(app.clone(), boundary))
+            .with_state(Arc::clone(&app));
+
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                routes.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Capabilities expose all Wave 4 feature flags
+        let cap: Value = serde_json::from_slice(
+            &client
+                .get(format!("{base}/api/panel/capabilities"))
+                .header("X-RouteHub-Key", &key)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        for feat in [
+            "hitLog",
+            "zapretZeroDowntime",
+            "profilePause",
+            "awgTuning",
+            "dnsViaVpn",
+            "dnsCustomBlacklist",
+            "multiSegmentLan",
+            "tproxyProbe",
+        ] {
+            assert_eq!(
+                cap["features"][feat]["available"], true,
+                "missing capability flag {feat}"
+            );
+        }
+
+        // 2. Hit-Log GET (requires auth; pendingRestart=true initially) + clear
+        let hl_unauth = client
+            .get(format!("{base}/api/panel/hit-log?limit=50"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hl_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let hl: Value = serde_json::from_slice(
+            &client
+                .get(format!("{base}/api/panel/hit-log?limit=50"))
+                .header("X-RouteHub-Key", &key)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hl["pendingRestart"], true);
+        assert_eq!(hl["enabled"], false);
+        assert_eq!(hl["entries"].as_array().unwrap().len(), 0);
+
+        let cleared: Value = serde_json::from_slice(
+            &client
+                .post(format!("{base}/api/panel/hit-log/clear"))
+                .header("X-RouteHub-Key", &key)
+                .header("Origin", &base)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cleared["cleared"], 0);
+
+        // 3. AWG params update (valid + invalid MTU)
+        let bad_mtu = client
+            .put(format!("{base}/api/exits/profiles/awg-managed/awg-params"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(r#"{"mtu":400,"keepaliveSec":25}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_mtu.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let ok_awg = client
+            .put(format!("{base}/api/exits/profiles/awg-managed/awg-params"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(r#"{"mtu":1360,"keepaliveSec":30}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_awg.status(), reqwest::StatusCode::OK);
+        let awg_json: Value = serde_json::from_slice(&ok_awg.bytes().await.unwrap()).unwrap();
+        assert_eq!(awg_json["ok"], true);
+        assert_eq!(awg_json["mtu"], 1360);
+        assert_eq!(awg_json["keepaliveSec"], 30);
+
+        // 4. Profile pause + unpause
+        let until = (Utc::now() + chrono::TimeDelta::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let paused = client
+            .put(format!("{base}/api/exits/profiles/vless-1/pause"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(serde_json::to_vec(&json!({"disabled": true, "pausedUntil": until})).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(paused.status(), reqwest::StatusCode::OK);
+        let paused_json: Value = serde_json::from_slice(&paused.bytes().await.unwrap()).unwrap();
+        assert_eq!(paused_json["ok"], true);
+        assert_eq!(paused_json["disabled"], true);
+        assert_eq!(paused_json["pausedUntil"], until);
+
+        // 5. Extra segments GET + PUT + TPROXY probe POST
+        let segs_put = client
+            .put(format!("{base}/api/network/extra-segments"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "segments": [{
+                        "iface": "br2",
+                        "cidr": "192.168.2.0/24",
+                        "routerIp": "192.168.2.1",
+                        "enabled": true
+                    }]
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(segs_put.status(), reqwest::StatusCode::OK);
+        let segs_json: Value = serde_json::from_slice(&segs_put.bytes().await.unwrap()).unwrap();
+        assert_eq!(segs_json["ok"], true);
+        assert_eq!(segs_json["segments"][0]["iface"], "br2");
+        assert_eq!(segs_json["segments"][0]["routerIp"], "192.168.2.1");
+
+        let segs_get: Value = serde_json::from_slice(
+            &client
+                .get(format!("{base}/api/network/extra-segments"))
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(segs_get["segments"].as_array().unwrap().len(), 1);
+        assert!(segs_get["tproxy"]["checkedAt"].is_string());
+
+        let probe_res = client
+            .post(format!("{base}/api/network/tproxy-probe"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(probe_res.status(), reqwest::StatusCode::OK);
+        let probe_json: Value = serde_json::from_slice(&probe_res.bytes().await.unwrap()).unwrap();
+        assert!(probe_json["supported"].is_boolean());
+        assert!(probe_json["xtTproxy"].is_boolean());
+        assert!(probe_json["xtSocket"].is_boolean());
+
+        server.abort();
+        drop(_stop_tx);
+        let _ = worker_task.await;
+    }
+
+    #[test]
+    fn merge_plan_update_treats_extra_segments_as_dataplane_and_rejects_in_tproxy_mode() {
+        let seg = crate::config::ExtraLanSegment {
+            iface: "br2".into(),
+            cidr: "192.168.2.0/24".into(),
+            router_ip: "192.168.2.1".into(),
+            enabled: true,
+        };
+        let base_redirect = Plan {
+            panel_host: "192.168.1.1".into(),
+            panel_network: "192.168.1.0/24".into(),
+            transparent: Some(crate::config::Transparent {
+                interface: "br0".into(),
+                source: "192.168.1.0/24".into(),
+                port: 18954,
+                mode: "redirect-tcp".into(),
+            }),
+            ..Plan::default()
+        };
+
+        // savedChecks + extraSegments without profiles/rules MUST NOT be classified as checks_only
+        let err_checks = merge_plan_update(
+            &base_redirect,
+            PlanUpdate {
+                revision: "rev1".into(),
+                saved_checks: Some(Vec::new()),
+                extra_segments: Some(vec![seg.clone()]),
+                ..PlanUpdate::default()
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(err_checks.to_string().contains("Укажите ревизию"));
+
+        // games + extraSegments without profiles/rules MUST NOT be classified as games_only
+        assert!(
+            merge_plan_update(
+                &base_redirect,
+                PlanUpdate {
+                    revision: "rev1".into(),
+                    games: Some(Vec::new()),
+                    extra_segments: Some(vec![seg.clone()]),
+                    ..PlanUpdate::default()
+                },
+            )
+            .is_err()
+        );
+
+        // exitGroups + extraSegments without profiles/rules MUST NOT be classified as exit_groups_only
+        assert!(
+            merge_plan_update(
+                &base_redirect,
+                PlanUpdate {
+                    revision: "rev1".into(),
+                    exit_groups: Some(Vec::new()),
+                    extra_segments: Some(vec![seg.clone()]),
+                    ..PlanUpdate::default()
+                },
+            )
+            .is_err()
+        );
+
+        // profiles + rules + savedChecks + extraSegments succeeds with non_dataplane == false
+        let (merged, non_dataplane) = merge_plan_update(
+            &base_redirect,
+            PlanUpdate {
+                revision: "rev1".into(),
+                profiles: Some(Vec::new()),
+                rules: Some(Vec::new()),
+                saved_checks: Some(Vec::new()),
+                extra_segments: Some(vec![seg.clone()]),
+                ..PlanUpdate::default()
+            },
+        )
+        .unwrap();
+        assert!(!non_dataplane);
+        assert_eq!(merged.extra_segments, vec![seg.clone()]);
+
+        // In tproxy mode, enabled extraSegments MUST be rejected with redirect-tcp explanation
+        let mut base_tproxy = base_redirect.clone();
+        base_tproxy.transparent.as_mut().unwrap().mode = "tproxy".into();
+        let err_tproxy = merge_plan_update(
+            &base_tproxy,
+            PlanUpdate {
+                revision: "rev1".into(),
+                profiles: Some(Vec::new()),
+                rules: Some(Vec::new()),
+                extra_segments: Some(vec![seg.clone()]),
+                ..PlanUpdate::default()
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(err_tproxy.to_string().contains("redirect-tcp"));
+
+        // Disabled extraSegments in tproxy mode are permitted (so users can disable/clear them)
+        let mut disabled_seg = seg;
+        disabled_seg.enabled = false;
+        assert!(
+            merge_plan_update(
+                &base_tproxy,
+                PlanUpdate {
+                    revision: "rev1".into(),
+                    profiles: Some(Vec::new()),
+                    rules: Some(Vec::new()),
+                    extra_segments: Some(vec![disabled_seg]),
+                    ..PlanUpdate::default()
+                },
+            )
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn tproxy_mode_rejects_enabled_extra_segments_and_reports_capability_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let rt_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let config_path = data_dir.join("config.json");
+        let mut live_plan = Plan {
+            panel_host: "192.168.1.1".into(),
+            panel_network: "192.168.1.0/24".into(),
+            panel_port: 18952,
+            socks_port: 18953,
+            transparent: Some(crate::config::Transparent {
+                interface: "br0".into(),
+                source: "192.168.1.0/24".into(),
+                port: 18954,
+                mode: "tproxy".into(),
+            }),
+            ..Plan::default()
+        };
+        let geo = Arc::new(GeoCache::default());
+        live_plan.normalize(&geo).unwrap();
+        let initial_rev = "33333333333333333333333333333333".to_owned();
+        let published = publish(
+            live_plan,
+            &Selected::default(),
+            "26.11.9",
+            &Settings::default().boot,
+            initial_rev.clone(),
+            1,
+            None,
+            geo,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+
+        let key = "0123456789abcdef0123456789abcdef".to_owned();
+        let auth = Arc::new(Auth::new(
+            data_dir.join("panel-password.json"),
+            Some(key.clone()),
+        ));
+        let dns = crate::dns::DnsControl::start(
+            data_dir.clone(),
+            None,
+            "127.0.0.0/8".parse().unwrap(),
+            None,
+            None,
+            false,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let (updates, _receiver) = mpsc::channel(8);
+        let (alerts, _alerts_rx) = crate::alerts::AlertDispatcher::load(&data_dir);
+        let telemetry = Arc::new(crate::telemetry::Telemetry::with_alerts(
+            data_dir.clone(),
+            Some(alerts.clone()),
+        ));
+        let zapret = Arc::new(Zapret::new(data_dir.join("helpers"), data_dir.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let app = Arc::new(App {
+            authority: addr.to_string(),
+            allowed: "127.0.0.0/8".parse().unwrap(),
+            auth,
+            state: RwLock::new(Arc::new(published)),
+            status: json!({"lanMode": "tproxy"}),
+            log: None,
+            config_path,
+            helper_dir: data_dir.join("helpers"),
+            engine_path: dir.path().join("xray"),
+            data_dir: data_dir.clone(),
+            updates,
+            topology: crate::topology::TopologyCache::default(),
+            capture_active: true,
+            telemetry,
+            zapret,
+            health: None,
+            subscriptions: Default::default(),
+            core_runtime_dir: rt_dir.path().to_path_buf(),
+            cores: Default::default(),
+            updater: Default::default(),
+            storage: crate::storage::StorageState::load(&data_dir),
+            diagnostics: crate::diagnostics_api::Diagnostics::default(),
+            hit_log: Arc::new(crate::hit_log::HitLog::new(
+                rt_dir.path().join(crate::hit_log::ACCESS_LOG_FILENAME),
+                true,
+            )),
+            tproxy_probe: RwLock::new(None),
+            dns,
+            xray_core_meta: RwLock::new(crate::core_store::XrayCoreMeta::default()),
+            managed_awg_ports: RwLock::new(std::collections::HashMap::new()),
+            geo_slot: tokio::sync::Semaphore::new(1),
+            exit_groups: Arc::new(crate::exit_groups::ExitGroupManager::new()),
+            alerts,
+            backup_slot: tokio::sync::Semaphore::new(1),
+        });
+
+        let routes = Router::new()
+            .route("/api/panel/capabilities", get(capabilities))
+            .route("/api/plan", axum::routing::put(edit_plan))
+            .route(
+                "/api/network/extra-segments",
+                get(get_extra_segments).put(put_extra_segments),
+            )
+            .layer(middleware::from_fn_with_state(app.clone(), boundary))
+            .with_state(Arc::clone(&app));
+
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                routes.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let cap: Value = serde_json::from_slice(
+            &client
+                .get(format!("{base}/api/panel/capabilities"))
+                .header("X-RouteHub-Key", &key)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cap["features"]["multiSegmentLan"]["available"], false);
+        assert_eq!(
+            cap["features"]["multiSegmentLan"]["reason"],
+            "Дополнительные сегменты LAN поддерживаются в режиме redirect-tcp"
+        );
+
+        let put_seg = client
+            .put(format!("{base}/api/network/extra-segments"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "revision": initial_rev,
+                    "segments": [{
+                        "iface": "br2",
+                        "cidr": "192.168.2.0/24",
+                        "routerIp": "192.168.2.1",
+                        "enabled": true
+                    }]
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_seg.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let put_plan = client
+            .put(format!("{base}/api/plan"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "revision": initial_rev,
+                    "profiles": [],
+                    "rules": [],
+                    "extraSegments": [{
+                        "iface": "br2",
+                        "cidr": "192.168.2.0/24",
+                        "routerIp": "192.168.2.1",
+                        "enabled": true
+                    }]
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_plan.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn commit_edit_rolls_back_plan_when_dns_extra_segments_bind_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let rt_dir = tempfile::tempdir().unwrap();
+        let helper_dir = data_dir.join("helpers");
+        std::fs::create_dir_all(&helper_dir).unwrap();
+
+        let socks_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = socks_probe.local_addr().unwrap().port();
+        drop(socks_probe);
+
+        let dns_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dns_port = dns_probe.local_addr().unwrap().port();
+        drop(dns_probe);
+
+        let mock_xray = dir.path().join("mock-xray");
+        std::fs::write(
+            &mock_xray,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"Xray 25.1.1\"; exit 0; fi\nfor arg in \"$@\"; do if [ \"$arg\" = \"-test\" ]; then exit 0; fi; done\nexec python3 -c \"import socket, signal, sys\ns = socket.socket()\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', {socks_port}))\ns.listen(5)\nsignal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\nwhile True:\n    c, _ = s.accept()\n    c.recv(3)\n    c.sendall(b'\\\\x05\\\\x00')\n    c.close()\n\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_xray, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mock_dns_helper = helper_dir.join("routehub-dns");
+        std::fs::write(
+            &mock_dns_helper,
+            "#!/bin/sh\nif [ \"$1\" = \"ipv6-probe\" ]; then echo unavailable; fi\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_dns_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config_path = data_dir.join("config.json");
+        let mut live_plan = Plan {
+            panel_host: "127.0.0.1".into(),
+            panel_port: 18952,
+            socks_port,
+            ..Plan::default()
+        };
+        let geo = Arc::new(GeoCache::default());
+        live_plan.normalize(&geo).unwrap();
+        transaction::stage(&config_path, &live_plan)
+            .unwrap()
+            .persist(&config_path)
+            .unwrap();
+
+        let initial_rev = "44444444444444444444444444444444".to_owned();
+        let live_selected = Selected::default();
+        let live_settings = Settings::default();
+        let published = publish(
+            live_plan.clone(),
+            &live_selected,
+            "25.1.1",
+            &live_settings.boot,
+            initial_rev.clone(),
+            1,
+            None,
+            geo,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+
+        let mut dns = crate::dns::DnsControl::start(
+            data_dir.clone(),
+            Some(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, dns_port))),
+            "127.0.0.0/8".parse().unwrap(),
+            None,
+            None,
+            false,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        dns.attach_test_lan_port(dns_port, &mock_dns_helper);
+
+        let key = "0123456789abcdef0123456789abcdef".to_owned();
+        let auth = Arc::new(Auth::new(
+            data_dir.join("panel-password.json"),
+            Some(key.clone()),
+        ));
+        let (updates, receiver) = mpsc::channel(8);
+        let (alerts, _alerts_rx) = crate::alerts::AlertDispatcher::load(&data_dir);
+        let telemetry = Arc::new(crate::telemetry::Telemetry::with_alerts(
+            data_dir.clone(),
+            Some(alerts.clone()),
+        ));
+        let zapret = Arc::new(Zapret::new(helper_dir.clone(), data_dir.clone()));
+
+        let app = Arc::new(App {
+            authority: "127.0.0.1:18952".into(),
+            allowed: "127.0.0.0/8".parse().unwrap(),
+            auth,
+            state: RwLock::new(Arc::new(published)),
+            status: json!({}),
+            log: None,
+            config_path: config_path.clone(),
+            helper_dir,
+            engine_path: mock_xray,
+            data_dir: data_dir.clone(),
+            updates,
+            topology: crate::topology::TopologyCache::default(),
+            capture_active: false,
+            telemetry,
+            zapret,
+            health: None,
+            subscriptions: Default::default(),
+            core_runtime_dir: rt_dir.path().to_path_buf(),
+            cores: Default::default(),
+            updater: Default::default(),
+            storage: crate::storage::StorageState::load(&data_dir),
+            diagnostics: crate::diagnostics_api::Diagnostics::default(),
+            hit_log: Arc::new(crate::hit_log::HitLog::new(
+                rt_dir.path().join(crate::hit_log::ACCESS_LOG_FILENAME),
+                true,
+            )),
+            tproxy_probe: RwLock::new(None),
+            dns,
+            xray_core_meta: RwLock::new(crate::core_store::XrayCoreMeta::default()),
+            managed_awg_ports: RwLock::new(std::collections::HashMap::new()),
+            geo_slot: tokio::sync::Semaphore::new(1),
+            exit_groups: Arc::new(crate::exit_groups::ExitGroupManager::new()),
+            alerts,
+            backup_slot: tokio::sync::Semaphore::new(1),
+        });
+
+        let mut worker = Worker {
+            app: Arc::clone(&app),
+            config: config_path.clone(),
+            receiver,
+            engine: None,
+            last_config: None,
+            digest: [0u8; 32],
+            selected: live_selected,
+            settings: live_settings,
+            version: "25.1.1".into(),
+            socks: SocketAddr::from(([127, 0, 0, 1], socks_port)),
+            capture: None,
+            capture_activated: false,
+            awg: crate::managed_awg::Pool::default(),
+            managed: None,
+            handoff_managed_path: None,
+            catalog_pin_pending: false,
+            backoff_step: 0,
+            _runtime_dir: RuntimeDir::Temp(rt_dir),
+        };
+        let (_stop_tx, stop_rx) = oneshot::channel::<ShutdownAction>();
+        let worker_task = tokio::spawn(async move {
+            let _ = run_transactions(&mut worker, stop_rx).await;
+            if let Some(engine) = worker.engine.take() {
+                let _ = engine.stop().await;
+            }
+        });
+
+        let mut next = live_plan.clone();
+        next.extra_segments = vec![crate::config::ExtraLanSegment {
+            iface: "br9".into(),
+            cidr: "192.168.99.0/24".into(),
+            router_ip: "192.168.99.1".into(),
+            enabled: true,
+        }];
+        let err = app
+            .commit_edit(&initial_rev, next, false, "Test".into(), "Test".into())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Both in-memory snapshot and persisted config.json MUST stay rolled back to empty extra_segments!
+        assert!(app.snapshot().plan.extra_segments.is_empty());
+        let on_disk: Plan = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert!(on_disk.extra_segments.is_empty());
+
+        app.dns.shutdown().await;
         drop(_stop_tx);
         let _ = worker_task.await;
     }

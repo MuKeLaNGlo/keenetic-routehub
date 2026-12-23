@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 
 use axum::{
     Json, Router, body,
-    extract::{Request, State},
+    extract::{Path as RoutePath, Request, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use chrono::{DateTime, Utc};
 use routehub_subscriptions::{
@@ -190,6 +190,149 @@ pub(crate) fn router() -> Router<Arc<App>> {
         .route("/api/panel/subscriptions/probe", post(probe_profile))
         .route("/api/runtime/latency", post(probe_stored))
         .route("/api/panel/profiles/import/probe", post(probe_import))
+        .route(
+            "/api/exits/profiles/{id}/awg-params",
+            put(update_awg_params),
+        )
+        .route("/api/exits/profiles/{id}/pause", put(update_profile_pause))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct AwgParamsRequest {
+    revision: Option<String>,
+    mtu: Option<u16>,
+    keepalive_sec: Option<u16>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct ProfilePauseRequest {
+    revision: Option<String>,
+    disabled: bool,
+    paused_until: Option<String>,
+}
+
+async fn update_awg_params(
+    State(app): State<Arc<App>>,
+    RoutePath(id): RoutePath<String>,
+    req: Request,
+) -> Result<Json<Value>, ServerError> {
+    let input: AwgParamsRequest = read_input(&app, req).await?;
+    if let Some(mtu) = input.mtu
+        && !(576..=1500).contains(&mtu)
+    {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "MTU AmneziaWG должен быть в пределах 576–1500",
+        ));
+    }
+    if let Some(ka) = input.keepalive_sec
+        && ka > 3600
+    {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "keepaliveSec должен быть в пределах 0–3600",
+        ));
+    }
+    let active = app.snapshot();
+    if let Some(rev) = input.revision.as_deref()
+        && !rev.is_empty()
+        && rev != active.revision
+    {
+        return Err(conflict());
+    }
+    let mut next = active.plan.clone();
+    let Some(profile) = next.profiles.iter_mut().find(|p| p.id == id) else {
+        return Err(fail(StatusCode::NOT_FOUND, "Профиль VPN не найден"));
+    };
+    if profile.protocol != "amneziawg" || profile.awg_config.is_empty() {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "Настройка MTU и keepalive доступна только для управляемого AmneziaWG",
+        ));
+    }
+    profile.awg_mtu = input.mtu;
+    profile.awg_keepalive_sec = input.keepalive_sec;
+    let out_mtu = profile.effective_awg_mtu();
+    let out_ka = profile.effective_awg_keepalive_sec();
+    let new_rev = app
+        .commit_edit(
+            &active.revision,
+            next,
+            false,
+            "Панель".into(),
+            format!("Обновлены параметры AmneziaWG профиля {id}"),
+        )
+        .await
+        .map_err(map_conflict)?;
+    Ok(Json(json!({
+        "ok": true,
+        "revision": new_rev,
+        "mtu": out_mtu,
+        "keepaliveSec": out_ka,
+    })))
+}
+
+async fn update_profile_pause(
+    State(app): State<Arc<App>>,
+    RoutePath(id): RoutePath<String>,
+    req: Request,
+) -> Result<Json<Value>, ServerError> {
+    let input: ProfilePauseRequest = read_input(&app, req).await?;
+    let normalized_until = if input.disabled {
+        match input
+            .paused_until
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let parsed = DateTime::parse_from_rfc3339(raw).map_err(|_| {
+                    fail(
+                        StatusCode::BAD_REQUEST,
+                        "Некорректный формат времени pausedUntil (ожидается ISO8601 UTC)",
+                    )
+                })?;
+                Some(
+                    parsed
+                        .with_timezone(&Utc)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                )
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let active = app.snapshot();
+    if let Some(rev) = input.revision.as_deref()
+        && !rev.is_empty()
+        && rev != active.revision
+    {
+        return Err(conflict());
+    }
+    let mut next = active.plan.clone();
+    let Some(profile) = next.profiles.iter_mut().find(|p| p.id == id) else {
+        return Err(fail(StatusCode::NOT_FOUND, "Профиль VPN не найден"));
+    };
+    profile.disabled = input.disabled;
+    profile.paused_until = normalized_until.clone();
+    let note = if input.disabled {
+        format!("Пауза профиля {id}")
+    } else {
+        format!("Возобновление профиля {id}")
+    };
+    let new_rev = app
+        .commit_edit(&active.revision, next, false, "Панель".into(), note)
+        .await
+        .map_err(map_conflict)?;
+    Ok(Json(json!({
+        "ok": true,
+        "revision": new_rev,
+        "disabled": input.disabled,
+        "pausedUntil": normalized_until,
+    })))
 }
 
 fn view(app: &App, active: &Published) -> Value {

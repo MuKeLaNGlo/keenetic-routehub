@@ -1,5 +1,6 @@
 import { useId, useState, type ReactNode } from 'react'
 import { ChevronDown, Loader2, Search } from 'lucide-react'
+import { api } from '@/api'
 import type { Proto, TraceQuery, TraceResult } from '@/api/contract'
 import { SimpleSelect } from '@/components/rh/controls'
 import { Coverage } from '@/components/rh/coverage'
@@ -8,6 +9,7 @@ import { StatusBadge } from '@/components/rh/status'
 import { Button } from '@/components/ui/button'
 import { PanelFeature } from '@/components/rh/feature'
 import { Input } from '@/components/ui/input'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { deviceName } from '@/lib/entities'
 import { cn } from '@/lib/utils'
 import {
@@ -16,7 +18,8 @@ import {
 } from '@/screens/trace/components'
 import { useDraft } from '@/state/draft'
 import { useServerConfig, useTopology } from '@/state/resource'
-import { href, navigate } from '@/state/router'
+import { href, navigate, setQuery, useRoute } from '@/state/router'
+import { HitLogPanel } from './HitLogPanel'
 
 const path = '/trace-preview'
 const focus = 'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
@@ -234,6 +237,7 @@ function RouteDetails({ result }: { result: TraceResult }) {
 }
 
 export default function TracePreview() {
+  const route = useRoute()
   const q = useQueryFromUrl()
   const serverConfig = useServerConfig()
   const { error: topologyError } = useTopology()
@@ -243,6 +247,7 @@ export default function TracePreview() {
   const resolved = evaluation.current && !evaluation.error
   const result = resolved ? evaluation.live : null
   const pending = Boolean(q.target.trim()) && sourceReady && !configError && (!evaluation.current || evaluation.busy)
+  const activeTab = api.getHitLog && route.query.get('tab') === 'hit-log' ? 'hit-log' : 'trace'
 
   function run(next: TraceQuery) {
     const to = traceHref(path, next)
@@ -250,11 +255,8 @@ export default function TracePreview() {
     else navigate(to)
   }
 
-  return (
-    <Page className="@container pb-24 md:pb-14">
-      <header className="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        <h1 className="text-[28px] leading-tight font-semibold tracking-tight md:text-[31px]">Проверка маршрута</h1>
-      </header>
+  const traceContent = (
+    <>
       <QueryForm key={evaluation.key} q={q} busy={pending} onSubmit={run} />
 
       <div className="mt-4 space-y-2.5" aria-live="polite" aria-busy={pending}>
@@ -312,6 +314,34 @@ export default function TracePreview() {
           <Disclosure title="Живые соединения"><LiveConnections /></Disclosure>
         </div>
       </div>
+    </>
+  )
+
+  return (
+    <Page className="@container pb-24 md:pb-14">
+      <header className="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <h1 className="text-[28px] leading-tight font-semibold tracking-tight md:text-[31px]">Проверка маршрута</h1>
+      </header>
+      {api.getHitLog ? (
+        <Tabs
+          value={activeTab}
+          onValueChange={(value) => setQuery({ tab: value === 'hit-log' ? 'hit-log' : null }, { replace: true })}
+          className="gap-3.5"
+        >
+          <div className="border-b border-border">
+            <TabsList variant="line" aria-label="Раздел проверки маршрута" className="h-9 p-0">
+              <TabsTrigger className="px-3 after:bottom-[-3px]" value="trace">Проверка маршрута</TabsTrigger>
+              <TabsTrigger className="px-3 after:bottom-[-3px]" value="hit-log">Живой журнал доменов</TabsTrigger>
+            </TabsList>
+          </div>
+          <TabsContent value="trace">{traceContent}</TabsContent>
+          <TabsContent value="hit-log">
+            <PanelFeature name="hitLog">
+              <HitLogPanel active={activeTab === 'hit-log'} />
+            </PanelFeature>
+          </TabsContent>
+        </Tabs>
+      ) : traceContent}
     </Page>
   )
 }

@@ -124,6 +124,7 @@ export default function ZapretPreview() {
     settings.save(id, enable ? { strategyId, enabled: true } : { strategyId }, isCurrent),
   )
   const canCheck = !unavailable && !stale
+  const zeroDowntimeAutoTune = caps.data?.features?.zapretZeroDowntime?.available === true
   const available = (id: ZapretServiceId) => strategies.data?.some((strategy) => strategy.service === id && strategy.readiness !== 'needs-kernel-module')
 
   const strategyConfiguration = (tab: 'settings' | 'checks') => selected && (
@@ -230,7 +231,13 @@ export default function ZapretPreview() {
                   <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
                     <span className="text-muted-foreground">Перехват:</span>
                     <span className="font-medium text-foreground">{coverageLabel}</span>
+                    {zeroDowntimeAutoTune && (
+                      <StatusBadge tone="ok">Очередь 315 · Без обрыва активных соединений</StatusBadge>
+                    )}
                   </div>
+                )}
+                {!coverageLabel && zeroDowntimeAutoTune && (
+                  <StatusBadge tone="ok">Очередь 315 · Без обрыва активных соединений</StatusBadge>
                 )}
               </div>
             )}
@@ -395,6 +402,7 @@ export default function ZapretPreview() {
                 {...checks.state(selected.id)}
                 disabled={!canCheck || !strategies.data || selectedSave?.phase === 'saving'}
                 editable={editable}
+                zeroDowntime={zeroDowntimeAutoTune}
                 error={checks.tasksError}
                 start={(kind) => void checks.start(selected, kind)}
               />

@@ -8,8 +8,10 @@ umask 077
 run=${ROUTEHUB_DNS_RUN:-/opt/var/run/routehub-dns}
 proc=${ROUTEHUB_DNS_PROC:-/proc}
 state=$run/active
+extra_state=$run/extra_segments
 chain=RH_DNS_LAN
 chain6=RH_DNS_LAN6
+extra_segments=${ROUTEHUB_DNS_EXTRA_SEGMENTS:-}
 
 nat() { iptables -w -t nat "$@"; }
 filter6() { ip6tables -w -t filter "$@"; }
@@ -34,14 +36,70 @@ read_state() {
     ipv6_guard=off
     read -r interface source router port owner stamp generation ipv6_guard < "$state"
     [ -n "${ipv6_guard:-}" ] || ipv6_guard=off
+    extra_segments=
+    if [ -s "$extra_state" ]; then
+        while IFS=' ' read -r es_if es_src es_dst; do
+            [ -n "${es_if:-}" ] && [ -n "${es_src:-}" ] && [ -n "${es_dst:-}" ] || continue
+            if [ -n "$extra_segments" ]; then
+                extra_segments="$extra_segments;$es_if:$es_src:$es_dst"
+            else
+                extra_segments="$es_if:$es_src:$es_dst"
+            fi
+        done < "$extra_state"
+    fi
+}
+
+write_extra_state() {
+    if [ -z "${1:-}" ]; then
+        rm -f "$extra_state"
+        return 0
+    fi
+    es_pending=$(mktemp "$run/extra.XXXXXX") || return 1
+    es_noglob=0
+    case $- in *f*) es_noglob=1 ;; esac
+    set -f
+    es_old_ifs=$IFS
+    IFS=';'
+    es_rc=0
+    for es_entry in $1; do
+        [ -n "$es_entry" ] || continue
+        IFS=$es_old_ifs
+        es_if=${es_entry%%:*}
+        es_rest=${es_entry#*:}
+        es_src=${es_rest%%:*}
+        es_dst=${es_rest#*:}
+        if ! printf '%s %s %s\n' "$es_if" "$es_src" "$es_dst" >> "$es_pending"; then
+            es_rc=1
+            break
+        fi
+        IFS=';'
+    done
+    IFS=$es_old_ifs
+    [ "$es_noglob" = 1 ] || set +f
+    if [ "$es_rc" != 0 ]; then
+        rm -f "$es_pending"
+        return "$es_rc"
+    fi
+    if ! mv -f "$es_pending" "$extra_state"; then
+        rm -f "$es_pending"
+        return 1
+    fi
+}
+
+count_extra_segments() {
+    if [ -z "${extra_segments:-}" ]; then
+        printf '0\n'
+        return 0
+    fi
+    printf '%s\n' "$extra_segments" | awk -F';' '{ n=0; for (i=1; i<=NF; i++) if ($i != "") n++; print n }'
 }
 
 owner_alive() {
     [ -n "$stamp" ] && [ "$(start_stamp "$owner")" = "$stamp" ]
 }
 
-valid_scope() {
-    awk -v src="$source" -v dst="$router" '
+valid_scope_for() {
+    awk -v src="$1" -v dst="$2" '
         function address(value, a, i, result) {
             if (split(value,a,".") != 4) return -1
             for (i=1; i<=4; i++) {
@@ -63,10 +121,38 @@ valid_scope() {
         }'
 }
 
-resolver_ready() {
-    owner_alive || return 1
-    rr_endpoint=$(printf '%s\n' "$router" | awk -F. -v port="$port" '{printf "%02X%02X%02X%02X:%04X",$4,$3,$2,$1,port}')
-    rr_links=$(ls -l "$proc/$owner/fd" 2>/dev/null) || return 1
+valid_scope() {
+    valid_scope_for "$source" "$router" || return 1
+    [ -n "${extra_segments:-}" ] || return 0
+    vs_noglob=0
+    case $- in *f*) vs_noglob=1 ;; esac
+    set -f
+    vs_old_ifs=$IFS
+    IFS=';'
+    vs_rc=0
+    for vs_entry in $extra_segments; do
+        [ -n "$vs_entry" ] || continue
+        IFS=$vs_old_ifs
+        vs_if=${vs_entry%%:*}
+        vs_rest=${vs_entry#*:}
+        vs_src=${vs_rest%%:*}
+        vs_dst=${vs_rest#*:}
+        if ! printf '%s\n' "$vs_if" | grep -Eq '^br[0-9]{1,2}$' ||
+            [ "$vs_if" = "$interface" ] ||
+            ! valid_scope_for "$vs_src" "$vs_dst"; then
+            vs_rc=1
+            break
+        fi
+        IFS=';'
+    done
+    IFS=$vs_old_ifs
+    [ "$vs_noglob" = 1 ] || set +f
+    return "$vs_rc"
+}
+
+resolver_bound_on() {
+    rb_ip=$1
+    rr_endpoint=$(printf '%s\n' "$rb_ip" | awk -F. -v port="$port" '{printf "%02X%02X%02X%02X:%04X",$4,$3,$2,$1,port}')
     printf '%s\n' "$rr_links" | awk -v endpoint="$rr_endpoint" '
         FNR==NR {
             if (match($0,/socket:\[[0-9]+\]$/)) owned[substr($0,RSTART+8,RLENGTH-9)]=1
@@ -80,16 +166,67 @@ resolver_ready() {
     ' - "$proc/$owner/net/tcp" "$proc/$owner/net/udp" 2>/dev/null
 }
 
+resolver_ready() {
+    owner_alive || return 1
+    rr_links=$(ls -l "$proc/$owner/fd" 2>/dev/null) || return 1
+    resolver_bound_on "$router" || return 1
+    [ -n "${extra_segments:-}" ] || return 0
+    rr_noglob=0
+    case $- in *f*) rr_noglob=1 ;; esac
+    set -f
+    rr_old_ifs=$IFS
+    IFS=';'
+    rr_rc=0
+    for rr_entry in $extra_segments; do
+        [ -n "$rr_entry" ] || continue
+        IFS=$rr_old_ifs
+        rr_rest=${rr_entry#*:}
+        rr_dst=${rr_rest#*:}
+        if ! resolver_bound_on "$rr_dst"; then
+            rr_rc=1
+            break
+        fi
+        IFS=';'
+    done
+    IFS=$rr_old_ifs
+    [ "$rr_noglob" = 1 ] || set +f
+    return "$rr_rc"
+}
+
+anchor_for() {
+    an_op="$1"
+    an_ch="$2"
+    an_if="$3"
+    an_src="$4"
+    an_dst="$5"
+    an_tr="$6"
+    shift 6
+    nat "$an_op" PREROUTING "$@" -i "$an_if" -s "$an_src" -d "$an_dst" \
+        -p "$an_tr" --dport 53 -j "$an_ch"
+}
+
 anchor() {
     an_op="$1"
     an_tr="$2"
     shift 2
-    nat "$an_op" PREROUTING "$@" -i "$interface" -s "$source" -d "$router" \
-        -p "$an_tr" --dport 53 -j "$chain"
+    anchor_for "$an_op" "$chain" "$interface" "$source" "$router" "$an_tr" "$@"
+}
+
+redirect_for() {
+    nat "$1" "$2" -p "$3" --dport 53 -j DNAT --to-destination "$4:$port"
 }
 
 redirect() {
-    nat "$1" "$chain" -p "$2" --dport 53 -j DNAT --to-destination "$router:$port"
+    redirect_for "$1" "$chain" "$2" "$router"
+}
+
+anchor6_for() {
+    op6="$1"
+    hook6="$2"
+    if6="$3"
+    transport6="$4"
+    shift 4
+    filter6 "$op6" "$hook6" "$@" -i "$if6" -p "$transport6" --dport 53 -j "$chain6"
 }
 
 anchor6() {
@@ -97,7 +234,7 @@ anchor6() {
     hook6="$2"
     transport6="$3"
     shift 3
-    filter6 "$op6" "$hook6" "$@" -i "$interface" -p "$transport6" --dport 53 -j "$chain6"
+    anchor6_for "$op6" "$hook6" "$interface" "$transport6" "$@"
 }
 
 reject6() {
@@ -119,6 +256,36 @@ rules6_ready() {
         anchor6 -C INPUT "$t6" >/dev/null 2>&1 &&
             anchor6 -C FORWARD "$t6" >/dev/null 2>&1 || return 1
     done
+    expected6=$(( (1 + $(count_extra_segments)) * 2 ))
+    for hook6 in INPUT FORWARD; do
+        h6_rules=$(filter6 -S "$hook6" 2>/dev/null) || return 1
+        actual6=$(printf '%s\n' "$h6_rules" | awk -v target="$chain6" '/^-A / && $NF == target && $(NF-1) == "-j" { n++ } END { print n+0 }')
+        [ "$actual6" = "$expected6" ] || return 1
+    done
+    [ -n "${extra_segments:-}" ] || return 0
+    r6_noglob=0
+    case $- in *f*) r6_noglob=1 ;; esac
+    set -f
+    r6_old_ifs=$IFS
+    IFS=';'
+    r6_rc=0
+    for r6_entry in $extra_segments; do
+        [ -n "$r6_entry" ] || continue
+        IFS=$r6_old_ifs
+        r6_if=${r6_entry%%:*}
+        for t6 in tcp udp; do
+            if ! { anchor6_for -C INPUT "$r6_if" "$t6" >/dev/null 2>&1 &&
+                anchor6_for -C FORWARD "$r6_if" "$t6" >/dev/null 2>&1; }; then
+                r6_rc=1
+                break
+            fi
+        done
+        [ "$r6_rc" = 0 ] || break
+        IFS=';'
+    done
+    IFS=$r6_old_ifs
+    [ "$r6_noglob" = 1 ] || set +f
+    return "$r6_rc"
 }
 
 detach6() {
@@ -130,6 +297,32 @@ detach6() {
             done
         done
     done
+    [ -n "${extra_segments:-}" ] || return 0
+    d6_noglob=0
+    case $- in *f*) d6_noglob=1 ;; esac
+    set -f
+    d6_old_ifs=$IFS
+    IFS=';'
+    d6_rc=0
+    for d6_entry in $extra_segments; do
+        [ -n "$d6_entry" ] || continue
+        IFS=$d6_old_ifs
+        d6_if=${d6_entry%%:*}
+        for hook6 in INPUT FORWARD; do
+            for t6 in tcp udp; do
+                while anchor6_for -C "$hook6" "$d6_if" "$t6" >/dev/null 2>&1; do
+                    if ! anchor6_for -D "$hook6" "$d6_if" "$t6"; then
+                        d6_rc=1
+                        break 3
+                    fi
+                done
+            done
+        done
+        IFS=';'
+    done
+    IFS=$d6_old_ifs
+    [ "$d6_noglob" = 1 ] || set +f
+    return "$d6_rc"
 }
 
 cleanup_orphan_chain6() {
@@ -168,7 +361,7 @@ attach6() {
     fi
     has_ip6_filter || return 0
     rules6_ready && return 0
-    detach6 || return 1
+    cleanup_orphan_chain6 || return 1
     if filter6 -S "$chain6" >/dev/null 2>&1; then
         filter6 -F "$chain6" || return 1
     else
@@ -182,14 +375,72 @@ attach6() {
             anchor6 -I "$hook6" "$t6" 1 || return 1
         done
     done
+    [ -n "${extra_segments:-}" ] || return 0
+    a6_noglob=0
+    case $- in *f*) a6_noglob=1 ;; esac
+    set -f
+    a6_old_ifs=$IFS
+    IFS=';'
+    a6_rc=0
+    for a6_entry in $extra_segments; do
+        [ -n "$a6_entry" ] || continue
+        IFS=$a6_old_ifs
+        a6_if=${a6_entry%%:*}
+        for hook6 in INPUT FORWARD; do
+            for t6 in tcp udp; do
+                if ! anchor6_for -I "$hook6" "$a6_if" "$t6" 1; then
+                    a6_rc=1
+                    break 3
+                fi
+            done
+        done
+        IFS=';'
+    done
+    IFS=$a6_old_ifs
+    [ "$a6_noglob" = 1 ] || set +f
+    return "$a6_rc"
+}
+
+rules_ready_for() {
+    rf_ch=$1 rf_if=$2 rf_src=$3 rf_dst=$4
+    rr_rules=$(nat -S "$rf_ch" 2>/dev/null) || return 1
+    [ "$(printf '%s\n' "$rr_rules" | awk '/^-A / {n++} END {print n+0}')" = 2 ] || return 1
+    for rr_tr in tcp udp; do
+        anchor_for -C "$rf_ch" "$rf_if" "$rf_src" "$rf_dst" "$rr_tr" >/dev/null 2>&1 &&
+            redirect_for -C "$rf_ch" "$rr_tr" "$rf_dst" >/dev/null 2>&1 || return 1
+    done
 }
 
 rules_ready() {
-    rr_rules=$(nat -S "$chain" 2>/dev/null) || return 1
-    [ "$(printf '%s\n' "$rr_rules" | awk '/^-A / {n++} END {print n+0}')" = 2 ] || return 1
-    for rr_tr in tcp udp; do
-        anchor -C "$rr_tr" >/dev/null 2>&1 && redirect -C "$rr_tr" >/dev/null 2>&1 || return 1
-    done
+    rules_ready_for "$chain" "$interface" "$source" "$router" || return 1
+    expected_extra=$(count_extra_segments)
+    nat_dump=$(nat -S 2>/dev/null) || return 1
+    actual_extra=$(printf '%s\n' "$nat_dump" | awk -v pfx="${chain}_" '$1 == "-N" && index($2, pfx) == 1 { n++ } END { print n+0 }')
+    [ "$actual_extra" = "$expected_extra" ] || return 1
+    if [ -n "${extra_segments:-}" ]; then
+        re_noglob=0
+        case $- in *f*) re_noglob=1 ;; esac
+        set -f
+        re_old_ifs=$IFS
+        IFS=';'
+        re_rc=0
+        for re_entry in $extra_segments; do
+            [ -n "$re_entry" ] || continue
+            IFS=$re_old_ifs
+            re_if=${re_entry%%:*}
+            re_rest=${re_entry#*:}
+            re_src=${re_rest%%:*}
+            re_dst=${re_rest#*:}
+            if ! rules_ready_for "${chain}_${re_if}" "$re_if" "$re_src" "$re_dst"; then
+                re_rc=1
+                break
+            fi
+            IFS=';'
+        done
+        IFS=$re_old_ifs
+        [ "$re_noglob" = 1 ] || set +f
+        [ "$re_rc" = 0 ] || return "$re_rc"
+    fi
     rules6_ready
 }
 
@@ -199,6 +450,33 @@ detach() {
             anchor -D "$dt_tr" || return 1
         done
     done
+    [ -n "${extra_segments:-}" ] || return 0
+    de_noglob=0
+    case $- in *f*) de_noglob=1 ;; esac
+    set -f
+    de_old_ifs=$IFS
+    IFS=';'
+    de_rc=0
+    for de_entry in $extra_segments; do
+        [ -n "$de_entry" ] || continue
+        IFS=$de_old_ifs
+        de_if=${de_entry%%:*}
+        de_rest=${de_entry#*:}
+        de_src=${de_rest%%:*}
+        de_dst=${de_rest#*:}
+        for dt_tr in tcp udp; do
+            while anchor_for -C "${chain}_${de_if}" "$de_if" "$de_src" "$de_dst" "$dt_tr" >/dev/null 2>&1; do
+                if ! anchor_for -D "${chain}_${de_if}" "$de_if" "$de_src" "$de_dst" "$dt_tr"; then
+                    de_rc=1
+                    break 3
+                fi
+            done
+        done
+        IFS=';'
+    done
+    IFS=$de_old_ifs
+    [ "$de_noglob" = 1 ] || set +f
+    return "$de_rc"
 }
 
 forget_redirected_sessions() {
@@ -208,6 +486,26 @@ forget_redirected_sessions() {
         conntrack -D -f ipv4 -p "$fr_tr" --orig-src "$source" --orig-dst "$router" \
             --orig-port-dst 53 --reply-src "$router" --reply-port-src "$port" >/dev/null 2>&1 || true
     done
+    [ -n "${extra_segments:-}" ] || return 0
+    fe_noglob=0
+    case $- in *f*) fe_noglob=1 ;; esac
+    set -f
+    fe_old_ifs=$IFS
+    IFS=';'
+    for fe_entry in $extra_segments; do
+        [ -n "$fe_entry" ] || continue
+        IFS=$fe_old_ifs
+        fe_rest=${fe_entry#*:}
+        fe_src=${fe_rest%%:*}
+        fe_dst=${fe_rest#*:}
+        for fr_tr in tcp udp; do
+            conntrack -D -f ipv4 -p "$fr_tr" --orig-src "$fe_src" --orig-dst "$fe_dst" \
+                --orig-port-dst 53 --reply-src "$fe_dst" --reply-port-src "$port" >/dev/null 2>&1 || true
+        done
+        IFS=';'
+    done
+    IFS=$fe_old_ifs
+    [ "$fe_noglob" = 1 ] || set +f
 }
 
 cleanup_orphan_chain() {
@@ -220,7 +518,7 @@ cleanup_orphan_chain() {
 '
     for co_line in $co_rules; do
         case "$co_line" in
-            "-A PREROUTING "*" -j $chain"|"-A PREROUTING "*" -j $chain "*)
+            "-A PREROUTING "*" -j $chain"|"-A PREROUTING "*" -j $chain "*|"-A PREROUTING "*" -j ${chain}_"*)
                 IFS=$co_old_ifs
                 # shellcheck disable=SC2086
                 if ! nat -D PREROUTING ${co_line#-A PREROUTING }; then
@@ -237,6 +535,19 @@ cleanup_orphan_chain() {
     if nat -S "$chain" >/dev/null 2>&1; then
         nat -F "$chain" && nat -X "$chain" || return 1
     fi
+    co_chains=$(nat -S 2>/dev/null | awk -v pfx="${chain}_" '$1 == "-N" && index($2, pfx) == 1 { print $2 }')
+    co_ch_noglob=0
+    case $- in *f*) co_ch_noglob=1 ;; esac
+    set -f
+    co_ch_rc=0
+    for co_ch in $co_chains; do
+        if ! { nat -F "$co_ch" && nat -X "$co_ch"; }; then
+            co_ch_rc=1
+            break
+        fi
+    done
+    [ "$co_ch_noglob" = 1 ] || set +f
+    return "$co_ch_rc"
 }
 
 cleanup() {
@@ -244,8 +555,10 @@ cleanup() {
     if [ -n "${interface:-}" ] && [ -n "${source:-}" ] && [ -n "${router:-}" ]; then
         detach || return 1
     fi
-    if printf '%s\n' "$cl_rules" | awk -v owned="$chain" '$1=="-N" && $2==owned {found=1} END {exit !found}'; then
-        if ! (nat -F "$chain" && nat -X "$chain"); then
+    if printf '%s\n' "$cl_rules" | awk -v owned="$chain" '$1=="-N" && ($2==owned || index($2, owned "_") == 1) {found=1} END {exit !found}'; then
+        if ! (nat -F "$chain" 2>/dev/null && nat -X "$chain" 2>/dev/null); then
+            cleanup_orphan_chain || return 1
+        else
             cleanup_orphan_chain || return 1
         fi
     fi
@@ -253,24 +566,53 @@ cleanup() {
         forget_redirected_sessions
     fi
     cleanup_orphan_chain6 || true
-    rm -f "$state"
+    rm -f "$state" "$extra_state"
+}
+
+attach_chain() {
+    ac_ch=$1 ac_if=$2 ac_src=$3 ac_dst=$4
+    if nat -S "$ac_ch" >/dev/null 2>&1; then
+        nat -F "$ac_ch" || return 1
+    else
+        nat -N "$ac_ch" || return 1
+    fi
+    for at_tr in tcp udp; do
+        redirect_for -A "$ac_ch" "$at_tr" "$ac_dst" || return 1
+    done
+    for at_tr in tcp udp; do
+        anchor_for -I "$ac_ch" "$ac_if" "$ac_src" "$ac_dst" "$at_tr" 1 || return 1
+    done
 }
 
 attach() {
     rules_ready && return 0
     nat -S >/dev/null || return 1
-    detach || return 1
-    if nat -S "$chain" >/dev/null 2>&1; then
-        nat -F "$chain" || return 1
-    else
-        nat -N "$chain" || return 1
+    cleanup_orphan_chain || return 1
+    attach_chain "$chain" "$interface" "$source" "$router" || return 1
+    if [ -n "${extra_segments:-}" ]; then
+        ae_noglob=0
+        case $- in *f*) ae_noglob=1 ;; esac
+        set -f
+        ae_old_ifs=$IFS
+        IFS=';'
+        ae_rc=0
+        for ae_entry in $extra_segments; do
+            [ -n "$ae_entry" ] || continue
+            IFS=$ae_old_ifs
+            ae_if=${ae_entry%%:*}
+            ae_rest=${ae_entry#*:}
+            ae_src=${ae_rest%%:*}
+            ae_dst=${ae_rest#*:}
+            if ! attach_chain "${chain}_${ae_if}" "$ae_if" "$ae_src" "$ae_dst"; then
+                ae_rc=1
+                break
+            fi
+            IFS=';'
+        done
+        IFS=$ae_old_ifs
+        [ "$ae_noglob" = 1 ] || set +f
+        [ "$ae_rc" = 0 ] || return "$ae_rc"
     fi
-    for at_tr in tcp udp; do
-        redirect -A "$at_tr" || return 1
-    done
-    for at_tr in tcp udp; do
-        anchor -I "$at_tr" 1 || return 1
-    done
     attach6
 }
 
@@ -337,6 +679,8 @@ case "$action" in
             off|vpn-only|all-external) ;;
             *) exit 2 ;;
         esac
+        req_extra_segments=${ROUTEHUB_DNS_EXTRA_SEGMENTS:-}
+        extra_segments=$req_extra_segments
         ipv6_guard=$req_ipv6_guard
         printf '%s\n' "$interface" | grep -Eq '^[[:alnum:]_][[:alnum:]_.-]{0,14}$'
         printf '%s\n' "$port" "$owner" | awk '!/^[1-9][0-9]*$/ {exit 1}'
@@ -344,6 +688,30 @@ case "$action" in
         valid_scope
         ip -4 -o addr show dev "$interface" | awk -v expected="$router" '
             $3=="inet" {split($4,a,"/"); if (a[1]==expected) assigned=1} END {exit !assigned}'
+        if [ -n "$extra_segments" ]; then
+            ip_noglob=0
+            case $- in *f*) ip_noglob=1 ;; esac
+            set -f
+            ip_old_ifs=$IFS
+            IFS=';'
+            ip_rc=0
+            for ip_entry in $extra_segments; do
+                [ -n "$ip_entry" ] || continue
+                IFS=$ip_old_ifs
+                ip_if=${ip_entry%%:*}
+                ip_rest=${ip_entry#*:}
+                ip_dst=${ip_rest#*:}
+                if ! ip -4 -o addr show dev "$ip_if" | awk -v expected="$ip_dst" '
+                    $3=="inet" {split($4,a,"/"); if (a[1]==expected) assigned=1} END {exit !assigned}'; then
+                    ip_rc=1
+                    break
+                fi
+                IFS=';'
+            done
+            IFS=$ip_old_ifs
+            [ "$ip_noglob" = 1 ] || set +f
+            [ "$ip_rc" = 0 ] || exit 1
+        fi
         stamp=$(start_stamp "$owner")
         resolver_ready
         if [ -s "$state" ]; then
@@ -356,6 +724,12 @@ case "$action" in
                     printf '%s %s %s %s %s %s %s %s\n' "$interface" "$source" "$router" "$port" "$owner" "$stamp" "$generation" "$ipv6_guard" > "$pending"
                     mv "$pending" "$state"
                 fi
+                if [ "$extra_segments" != "$req_extra_segments" ]; then
+                    extra_segments=$req_extra_segments
+                    write_extra_state "$extra_segments"
+                    cleanup_orphan_chain || { cleanup; exit 1; }
+                    cleanup_orphan_chain6 || true
+                fi
                 attach || { cleanup; exit 1; }
                 exit 0
             fi
@@ -364,8 +738,8 @@ case "$action" in
                 exit 1
             fi
             cleanup || cleanup_orphan_chain
-            rm -f "$state"
-            interface=$2 source=$3 router=$4 port=$5 owner=$6 ipv6_guard=$req_ipv6_guard
+            rm -f "$state" "$extra_state"
+            interface=$2 source=$3 router=$4 port=$5 owner=$6 ipv6_guard=$req_ipv6_guard extra_segments=$req_extra_segments
             stamp=$(start_stamp "$owner")
         fi
         if nat -S "$chain" >/dev/null 2>&1; then
@@ -374,6 +748,7 @@ case "$action" in
                 exit 1
             }
         fi
+        write_extra_state "$extra_segments"
         pending=$(mktemp "$run/pending.XXXXXX")
         generation=${pending##*.}
         trap 'rm -f "$pending"' EXIT

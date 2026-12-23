@@ -1,8 +1,9 @@
 use crate::{
     config::{Plan, ZapretServices},
-    exit_groups::resolve_group_target,
+    exit_groups::resolve_group_target_with_profiles,
 };
 use anyhow::{Context, Result, ensure};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashMap, fs::File, io::Read, os::unix::fs::PermissionsExt, path::Path};
@@ -158,7 +159,24 @@ impl Selected {
         if matches!(base, "direct" | "zapret" | "@block" | "") {
             return base;
         }
-        resolve_group_target(base, &plan.exit_groups, active_groups)
+        let now = Utc::now();
+        let resolved = resolve_group_target_with_profiles(
+            base,
+            &plan.exit_groups,
+            active_groups,
+            &plan.profiles,
+            now,
+        );
+        if !matches!(resolved, "direct" | "zapret" | "@block" | "")
+            && plan
+                .profiles
+                .iter()
+                .find(|p| p.id == resolved)
+                .is_some_and(|p| p.is_paused(now))
+        {
+            return "@block";
+        }
+        resolved
     }
 
     pub fn apply(&self, plan: Plan) -> Plan {
@@ -171,27 +189,50 @@ impl Selected {
         mut plan: Plan,
         active_groups: &HashMap<String, String>,
     ) -> Plan {
+        let now = Utc::now();
         plan.exit_group_active = active_groups.clone();
         if self.vpn {
-            let resolved_health =
-                resolve_group_target(&self.profile, &plan.exit_groups, active_groups);
-            plan.health_target = if matches!(resolved_health, "direct" | "zapret" | "@block") {
-                String::new()
-            } else {
-                resolved_health.to_owned()
-            };
+            let resolved_health = resolve_group_target_with_profiles(
+                &self.profile,
+                &plan.exit_groups,
+                active_groups,
+                &plan.profiles,
+                now,
+            );
+            let paused = plan
+                .profiles
+                .iter()
+                .find(|p| p.id == resolved_health)
+                .is_some_and(|p| p.is_paused(now));
+            plan.health_target =
+                if paused || matches!(resolved_health, "direct" | "zapret" | "@block" | "") {
+                    String::new()
+                } else {
+                    resolved_health.to_owned()
+                };
         }
         let default_resolved = self
             .resolve_target(&plan.default_target, &plan, active_groups)
             .to_owned();
         plan.default_target = default_resolved;
         let groups = plan.exit_groups.clone();
+        let profiles = plan.profiles.clone();
         let map_target = |raw: &str| -> String {
             let base = self.target(raw);
             if matches!(base, "direct" | "zapret" | "@block" | "") {
                 return base.to_owned();
             }
-            resolve_group_target(base, &groups, active_groups).to_owned()
+            let resolved =
+                resolve_group_target_with_profiles(base, &groups, active_groups, &profiles, now);
+            if !matches!(resolved, "direct" | "zapret" | "@block" | "")
+                && profiles
+                    .iter()
+                    .find(|p| p.id == resolved)
+                    .is_some_and(|p| p.is_paused(now))
+            {
+                return "@block".to_owned();
+            }
+            resolved.to_owned()
         };
         for rule in &mut plan.rules {
             rule.target = map_target(&rule.target);

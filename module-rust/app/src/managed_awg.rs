@@ -47,16 +47,26 @@ impl Pool {
             }))
             .chain(selected.vpn.then_some(selected.profile.as_str()))
             .collect();
+        let now = chrono::Utc::now();
         let mut active = HashMap::new();
         for profile in plan.profiles.iter().filter(|profile| {
             profile.protocol == "amneziawg"
                 && !profile.awg_config.is_empty()
+                && !profile.is_paused(now)
                 && referenced.contains(profile.id.as_str())
         }) {
             let mut hash = Sha256::new();
             hash.update(profile.awg_version.as_bytes());
             hash.update([0]);
             hash.update(profile.awg_config.as_bytes());
+            hash.update([0]);
+            if let Some(mtu) = profile.awg_mtu {
+                hash.update(mtu.to_le_bytes());
+            }
+            hash.update([0]);
+            if let Some(ka) = profile.awg_keepalive_sec {
+                hash.update(ka.to_le_bytes());
+            }
             let signature = hash.finalize().into();
             let proxy = match self
                 .active
@@ -79,6 +89,33 @@ impl Pool {
     }
 }
 
+pub fn apply_awg_overrides(
+    config: &mut routehub_imports::ManagedAwg,
+    mtu: Option<u16>,
+    keepalive_sec: Option<u16>,
+) {
+    if let Some(mtu) = mtu {
+        config.mtu = mtu;
+    }
+    if let Some(keepalive) = keepalive_sec {
+        let mut lines: Vec<&str> = config
+            .parameters
+            .lines()
+            .filter(|line| !line.starts_with("persistent_keepalive_interval="))
+            .collect();
+        let owned;
+        if keepalive > 0 {
+            owned = format!("persistent_keepalive_interval={keepalive}");
+            lines.push(owned.as_str());
+        }
+        let mut rebuilt = lines.join("\n");
+        if !rebuilt.is_empty() {
+            rebuilt.push('\n');
+        }
+        config.parameters = rebuilt;
+    }
+}
+
 impl Proxy {
     #[cfg(feature = "native-awg")]
     async fn start(
@@ -86,8 +123,10 @@ impl Proxy {
         fingerprint: [u8; 32],
     ) -> Result<Self> {
         use anyhow::Context;
-        let config = routehub_imports::parse_managed_awg(&profile.awg_config, &profile.awg_version)
-            .map_err(anyhow::Error::msg)?;
+        let mut config =
+            routehub_imports::parse_managed_awg(&profile.awg_config, &profile.awg_version)
+                .map_err(anyhow::Error::msg)?;
+        apply_awg_overrides(&mut config, profile.awg_mtu, profile.awg_keepalive_sec);
         let tunnel = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             routehub_native_awg::Tunnel::start(&config),
@@ -157,5 +196,39 @@ mod tests {
             pool.ports().is_empty(),
             "idle managed_awg standby must NOT be started; preserves SIGUSR2 adoption"
         );
+    }
+
+    #[test]
+    fn apply_awg_overrides_updates_mtu_and_keepalive_parameters() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let key = STANDARD.encode([7u8; 32]);
+        let mut cfg = routehub_imports::parse_managed_awg(
+            &format!(
+                "[Interface]\nPrivateKey={key}\nAddress=10.0.0.2/32\nMTU=1280\n[Peer]\nPublicKey={key}\nEndpoint=198.51.100.1:51820\nAllowedIPs=0.0.0.0/0\nPersistentKeepalive=15\n"
+            ),
+            "2.0",
+        )
+        .unwrap();
+        assert_eq!(cfg.mtu, 1280);
+        assert!(
+            cfg.parameters
+                .contains("persistent_keepalive_interval=15\n")
+        );
+
+        apply_awg_overrides(&mut cfg, Some(1380), Some(30));
+        assert_eq!(cfg.mtu, 1380);
+        assert!(
+            cfg.parameters
+                .contains("persistent_keepalive_interval=30\n")
+        );
+        assert!(
+            !cfg.parameters
+                .contains("persistent_keepalive_interval=15\n")
+        );
+
+        // Setting keepaliveSec = 0 removes persistent_keepalive_interval cleanly.
+        apply_awg_overrides(&mut cfg, None, Some(0));
+        assert_eq!(cfg.mtu, 1380);
+        assert!(!cfg.parameters.contains("persistent_keepalive_interval="));
     }
 }

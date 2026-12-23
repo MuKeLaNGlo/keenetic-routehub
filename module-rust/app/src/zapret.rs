@@ -15,7 +15,7 @@ use tokio::{process::Command, time::timeout};
 use crate::runtime::Selected;
 
 const TRIAL_BIT: u32 = 0x02000000;
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const TEST_BIT: u32 = 0x00100000;
 
 const STRATEGIES: [&str; 4] = ["custom", "variant-1", "variant-2", "variant-3"];
@@ -342,13 +342,51 @@ impl Zapret {
         Ok(())
     }
 
+    pub async fn cleanup_trial(&self) -> Result<()> {
+        let output = timeout(Duration::from_secs(6), self.helper("trial-stop").output())
+            .await
+            .context("Zapret не ответил при очистке пробной очереди")??;
+        ensure!(
+            output.status.success(),
+            "Не удалось очистить пробную очередь Zapret"
+        );
+        Ok(())
+    }
+
+    async fn run_trial(&self, action: &str, service: &str, id: &str) -> Result<()> {
+        let args = self.trial_args(service, id)?;
+        let mut command = self.helper(action);
+        let mut staged = NamedTempFile::new()?;
+        for arg in &args {
+            writeln!(staged, "{arg}")?;
+        }
+        command
+            .env("ROUTEHUB_ZAPRET_ARGS", staged.path())
+            .env("ROUTEHUB_ZAPRET_MANAGED", "1");
+        let output = timeout(Duration::from_secs(8), command.output())
+            .await
+            .context("Zapret не ответил вовремя")??;
+        drop(staged);
+        ensure!(
+            output.status.success()
+                && !(action == "trial-check"
+                    && output.stdout.as_slice().trim_ascii() == b"disabled"),
+            "Zapret не подтвердил готовность пробной стратегии"
+        );
+        Ok(())
+    }
+
     pub async fn check_ready(&self, choice: &Selected) -> Result<()> {
         self.run("check", choice, None).await
     }
 
     pub async fn test(&self, service: &str) -> Result<Value, ()> {
         let _permit = self.probe_slot.try_acquire().map_err(|_| ())?;
-        Ok(self.test_marked(service, 0, Duration::from_secs(7)).await)
+        let mut result = self
+            .test_marked_via(service, 0, Duration::from_secs(7), "diagnostic")
+            .await;
+        result["zeroInterruption"] = json!(true);
+        Ok(result)
     }
 
     pub async fn auto(
@@ -368,41 +406,37 @@ impl Zapret {
         let started = std::time::Instant::now();
         let mut outcomes = Vec::new();
         let mut best = None;
+        // Zero-interruption parallel trial on queue 315: active queue 314 is NEVER stopped.
         for id in STRATEGIES.into_iter().filter(|id| *id != "custom") {
             if started.elapsed() >= Duration::from_secs(23) {
-                outcomes.push(json!({"id":id,"status":"canceled","message":"Проверка завершилась до запуска варианта."}));
+                outcomes.push(json!({"id":id,"status":"canceled","zeroInterruption":true,"message":"Проверка завершилась до запуска варианта."}));
                 continue;
             }
             if !self.has_strategy(service, id) {
-                outcomes.push(json!({"id":id,"status":"unavailable","message":"Файл стратегии не установлен."}));
+                outcomes.push(json!({"id":id,"status":"unavailable","zeroInterruption":true,"message":"Файл стратегии не установлен."}));
                 continue;
             }
-            let trial = Some((service, id));
-            if let Err(error) = self.run("check", selected, trial).await {
-                outcomes.push(json!({"id":id,"status":"unavailable","message":error.to_string()}));
+            if let Err(error) = self.run_trial("trial-check", service, id).await {
+                outcomes.push(json!({"id":id,"status":"unavailable","zeroInterruption":true,"message":error.to_string()}));
                 continue;
             }
-            if selected.zapret_active() {
-                self.run("stop", selected, None).await?;
-            }
-            let mut outcome = if self.run("start", selected, trial).await.is_ok() {
-                self.test_marked(service, TRIAL_BIT, Duration::from_secs(4))
-                    .await
+            let mut outcome = if self.run_trial("trial-start", service, id).await.is_ok() {
+                self.test_marked_via(
+                    service,
+                    TRIAL_BIT,
+                    Duration::from_secs(4),
+                    "trial-diagnostic",
+                )
+                .await
             } else {
                 json!({"status":"unavailable","message":"Не удалось открыть пробную очередь Zapret."})
             };
-            self.run("stop", selected, None)
-                .await
-                .context("не удалось снять временную конфигурацию Zapret")?;
-            if selected.zapret_active() {
-                self.run("start", selected, None)
-                    .await
-                    .context("не удалось восстановить прежнюю очередь Zapret")?;
-            }
+            let _ = self.cleanup_trial().await;
             let object = outcome.as_object_mut().expect("результат проверки Zapret");
             object.remove("service");
             object.remove("httpStatus");
             outcome["id"] = json!(id);
+            outcome["zeroInterruption"] = json!(true);
             if outcome["status"] == "verified"
                 && let Some(ms) = outcome["latencyMs"].as_u64()
                 && best.is_none_or(|(_, time)| ms < time)
@@ -414,8 +448,8 @@ impl Zapret {
         Ok((outcomes, best.map(|(id, _)| id.to_owned())))
     }
 
-    async fn runtime_sample(&self) -> Option<(u16, u64)> {
-        let output = timeout(Duration::from_secs(2), self.helper("diagnostic").output())
+    async fn runtime_sample(&self, action: &str) -> Option<(u16, u64)> {
+        let output = timeout(Duration::from_secs(2), self.helper(action).output())
             .await
             .ok()?
             .ok()?;
@@ -432,13 +466,19 @@ impl Zapret {
         fields.next().is_none().then_some((queue, packets))
     }
 
-    async fn test_marked(&self, service: &str, extra_mark: u32, limit: Duration) -> Value {
+    async fn test_marked_via(
+        &self,
+        service: &str,
+        extra_mark: u32,
+        limit: Duration,
+        diagnostic_action: &str,
+    ) -> Value {
         let unavailable = || {
             json!({"service":service,"status":"unavailable",
             "message":"Служба Zapret RouteHub не подтвердила готовность очереди."})
         };
         timeout(limit,async {
-            let Some((queue,packets))=self.runtime_sample().await else { return unavailable(); };
+            let Some((queue,packets))=self.runtime_sample(diagnostic_action).await else { return unavailable(); };
             let before = queue_sample(queue);
             let started = std::time::Instant::now();
             let http=marked_https(service,extra_mark).await;
@@ -453,7 +493,7 @@ impl Zapret {
                 Err(ProbeError::Connection) => return json!({"service":service,"status":"failed","latencyMs":latency,
                     "message":"HTTPS-проверка с меткой Zapret завершилась ошибкой или истекло время ожидания."}),
             };
-            let after = self.runtime_sample().await;
+            let after = self.runtime_sample(diagnostic_action).await;
             let counters=before.zip(queue_sample(queue)).is_some_and(|((pid,seq),(after_pid,after_seq))|
                 pid==after_pid && after_seq>seq);
             if counters && after.is_some_and(|(q,current)|q==queue && current>packets) {
@@ -506,6 +546,37 @@ impl Zapret {
         file.take((32 << 10) + 1).read_to_string(&mut data)?;
         ensure!(data.len() <= 32 << 10, "файл стратегии превышает 32 КиБ");
         Ok(data)
+    }
+
+    fn trial_args(&self, service: &str, id: &str) -> Result<Vec<String>> {
+        let domains = match service {
+            "youtube" => YOUTUBE_DOMAINS,
+            "discord" => DISCORD_DOMAINS,
+            _ => bail!("неизвестный сервис Zapret"),
+        };
+        let data = self.strategy(service, id)?;
+        let (init, recipe) = parse_managed(&data)?;
+        let mut shared = Vec::new();
+        for argument in init {
+            let provisioned = ["zapret-lib.lua", "zapret-antidpi.lua"]
+                .iter()
+                .find(|name| {
+                    argument == format!("--lua-init=@/opt/lib/routehub/zapret2/lua/{name}")
+                })
+                .map(|name| {
+                    format!(
+                        "--lua-init=@{}",
+                        self.helper_dir.join("zapret2/lua").join(name).display()
+                    )
+                })
+                .unwrap_or_else(|| argument.to_owned());
+            if !shared.contains(&provisioned) {
+                shared.push(provisioned);
+            }
+        }
+        shared.push(format!("--hostlist-domains={domains}"));
+        shared.extend(recipe.into_iter().map(str::to_owned));
+        Ok(shared)
     }
 
     fn args(&self, selection: &Selected, trial: Option<(&str, &str)>) -> Result<Vec<String>> {
@@ -771,6 +842,15 @@ enum ProbeError {
     Connection,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const fn probe_socket_mark(extra: u32) -> u32 {
+    if extra != 0 {
+        TEST_BIT | extra
+    } else {
+        0x51000 | TEST_BIT
+    }
+}
+
 #[cfg(target_os = "linux")]
 async fn marked_https(service: &str, extra: u32) -> Result<u16, ProbeError> {
     use std::{
@@ -802,7 +882,7 @@ async fn marked_https(service: &str, extra: u32) -> Result<u16, ProbeError> {
         })
         .ok_or(ProbeError::Connection)?;
     let socket = TcpSocket::new_v4().map_err(failed)?;
-    let mark = 0x51000 | TEST_BIT | extra;
+    let mark = probe_socket_mark(extra);
     // SAFETY: mark is a live u32 and the fd belongs to the unconnected IPv4 socket.
     let result = unsafe {
         libc::setsockopt(
@@ -1105,5 +1185,70 @@ num   pkts bytes target     prot opt in     out     source               destina
         assert_eq!(counters.diag_packets, 3);
         assert!(counters.packets_seen);
         assert!(counters.udp_reachable);
+    }
+
+    #[tokio::test]
+    async fn auto_uses_parallel_trial_without_stopping_active_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper_dir = dir.path().join("helpers");
+        let data_dir = dir.path().join("data");
+        let strategies = data_dir.join("zapret-strategies");
+        let calls_log = dir.path().join("calls.log");
+        std::fs::create_dir_all(&helper_dir).unwrap();
+        std::fs::create_dir_all(&strategies).unwrap();
+
+        let p = strategies.join("youtube-variant-1.args");
+        std::fs::write(
+            &p,
+            "--filter-tcp=443\n--filter-l7=tls\n--payload=tls_client_hello\n--lua-desync=fake\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let helper = helper_dir.join("routehub-zapret");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\ncase \"$1\" in\n  trial-diagnostic) printf 'running queue=315 packets=0\\n' ;;\n  trial-check|trial-start|trial-stop) exit 0 ;;\n  *) exit 1 ;;\nesac\n",
+                calls_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let zapret = Zapret::new(helper_dir, data_dir);
+        let selected = Selected {
+            youtube: true,
+            youtube_strategy: "variant-1".into(),
+            ..Default::default()
+        };
+        let (outcomes, _best) = zapret.auto(&selected, "youtube").await.unwrap();
+        assert_eq!(outcomes.len(), 3);
+        assert!(outcomes.iter().all(|o| o["zeroInterruption"] == true));
+
+        let log = std::fs::read_to_string(&calls_log).unwrap();
+        let cmds: Vec<&str> = log.lines().collect();
+        assert!(cmds.contains(&"trial-check"));
+        assert!(cmds.contains(&"trial-start"));
+        assert!(cmds.contains(&"trial-stop"));
+        // Active queue 314 MUST NEVER be stopped or restarted during auto-tune!
+        assert!(!cmds.contains(&"stop"));
+        assert!(!cmds.contains(&"start"));
+    }
+
+    #[test]
+    fn trial_probe_mark_never_carries_active_zapret_outbound_mark() {
+        let active_mark = probe_socket_mark(0);
+        assert_eq!(active_mark, 0x51000 | TEST_BIT);
+        assert_eq!(active_mark & 0xff000, 0x51000);
+
+        let trial_mark = probe_socket_mark(TRIAL_BIT);
+        assert_eq!(trial_mark, TEST_BIT | TRIAL_BIT);
+        assert_eq!(trial_mark, 0x0210_0000);
+        assert_eq!(
+            trial_mark & 0xff000,
+            0,
+            "trial packets must not match active RH_ZAPRET_OUT outbound mark 0x51000/0xff000"
+        );
     }
 }

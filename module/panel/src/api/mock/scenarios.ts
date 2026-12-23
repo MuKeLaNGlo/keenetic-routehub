@@ -101,7 +101,8 @@ function overlayDns(out: Runtime, flags: ScenarioFlags, config: Pick<Config, 'dn
     }
 
     if (policy.fallback && fallback) {
-      const directBlocked = policy.primary.via.kind === 'vpn' && policy.fallback.via.kind === 'direct' && !policy.fallbackDirectAllowed
+      const allowDirect = policy.fallbackDirect ?? policy.fallbackDirectAllowed
+      const directBlocked = policy.primary.via.kind === 'vpn' && policy.fallback.via.kind === 'direct' && !allowDirect
       if (directBlocked || routeUnavailable(policy.fallback.via)) {
         fallback.state = directBlocked ? 'disabled' : 'down'
         fallback.failStage = 'connect'
@@ -111,6 +112,9 @@ function overlayDns(out: Runtime, flags: ScenarioFlags, config: Pick<Config, 'dn
     }
 
     const active = !primaryDown ? 'primary' : fallback?.state === 'ok' ? 'fallback' : 'none'
+    const vpnFallbackCount = brokenRoute && policy.viaVpn && (policy.fallbackDirect ?? true)
+      ? Math.max(3, base?.vpnFallbackCount ?? 0)
+      : base?.vpnFallbackCount
     out.dns[policy.id] = {
       primary,
       fallback,
@@ -118,6 +122,7 @@ function overlayDns(out: Runtime, flags: ScenarioFlags, config: Pick<Config, 'dn
       since: primaryDown ? ago(4) : base?.since,
       ipv6Guard: policy.ipv6Guard ?? 'off',
       ipv6DnsMode: base?.ipv6DnsMode ?? 'nat6',
+      ...(vpnFallbackCount !== undefined ? { vpnFallbackCount } : {}),
       ...(base?.blocklist ? { blocklist: base.blocklist } : {}),
     }
     if (active === 'fallback' && policy.fallback) fallbackHost = serverHost(policy.fallback.address)

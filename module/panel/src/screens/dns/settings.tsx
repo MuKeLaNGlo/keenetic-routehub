@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ArrowRight, Plus, RefreshCw, X } from 'lucide-react'
+import { ArrowRight, Plus, RefreshCw, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/api'
 import type { DnsPolicy, DnsRewrite, DnsRewriteMatch, Ipv6DnsMode, Ipv6GuardMode } from '@/api/contract'
@@ -7,6 +7,7 @@ import { isDemo } from '@/api/mode'
 import { Input } from '@/components/ui/input'
 import { SavingSwitch } from '@/components/ui/switch'
 import { Button } from '@/components/ui/button'
+import { Textarea } from '@/components/ui/textarea'
 import { Mono, SimpleSelect, TimeAgo, WriteButton } from '@/components/rh/controls'
 import { Notice, Rows } from '@/components/rh/layout'
 import { StatusBadge } from '@/components/rh/status'
@@ -357,6 +358,199 @@ const IPV6_DNS_MODE_META: Record<Ipv6DnsMode, { label: string; tone: 'ok' | 'war
   unavailable: { label: 'IPv6 DNS: недоступен', tone: 'muted' },
 }
 
+const MAX_CUSTOM_BLACKLIST = 512
+
+function normalizeBlockedDomain(raw: string): string {
+  let value = raw.trim().toLowerCase()
+  value = value.replace(/^[a-z]+:\/\//, '')
+  value = value.split(/[/?#]/, 1)[0]
+  value = value.replace(/^\*\./, '').replace(/\.$/, '')
+  return value
+}
+
+function CustomBlacklistEditor({
+  items,
+  disabled,
+  compact = false,
+  onSave,
+}: {
+  items: string[]
+  disabled: boolean
+  compact?: boolean
+  onSave: (next: string[], label: string) => Promise<boolean>
+}) {
+  const [draftInput, setDraftInput] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [expanded, setExpanded] = useState(false)
+
+  const handleAdd = async () => {
+    if (saving || disabled) return
+    const tokens = draftInput
+      .split(/[\n,;\s]+/)
+      .map(normalizeBlockedDomain)
+      .filter(Boolean)
+    if (!tokens.length) return
+
+    const invalid = tokens.filter((d) => !isValidDomain(d))
+    if (invalid.length) {
+      setError(`Некорректный домен: ${invalid.slice(0, 3).join(', ')}`)
+      return
+    }
+
+    const existing = new Set(items.map((d) => d.toLowerCase()))
+    const uniqueNew: string[] = []
+    for (const token of tokens) {
+      if (!existing.has(token)) {
+        existing.add(token)
+        uniqueNew.push(token)
+      }
+    }
+    if (!uniqueNew.length) {
+      setError('Указанные домены уже есть в чёрном списке')
+      return
+    }
+    if (items.length + uniqueNew.length > MAX_CUSTOM_BLACKLIST) {
+      setError(`Превышен лимит ${MAX_CUSTOM_BLACKLIST} доменов (доступно ещё ${Math.max(0, MAX_CUSTOM_BLACKLIST - items.length)}).`)
+      return
+    }
+
+    setSaving(true)
+    setError(null)
+    try {
+      const next = [...items, ...uniqueNew]
+      const label = uniqueNew.length === 1
+        ? `добавлен в чёрный список «${uniqueNew[0]}»`
+        : `добавлено в чёрный список: ${uniqueNew.length}`
+      const ok = await onSave(next, label)
+      if (ok) setDraftInput('')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleRemove = async (domain: string) => {
+    if (saving || disabled) return
+    setSaving(true)
+    setError(null)
+    try {
+      await onSave(
+        items.filter((item) => item !== domain),
+        `удалён из чёрного списка «${domain}»`,
+      )
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleClear = async () => {
+    if (saving || disabled || !items.length) return
+    setSaving(true)
+    setError(null)
+    try {
+      await onSave([], 'очищен пользовательский чёрный список')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const visibleItems = expanded || items.length <= 24 ? items : items.slice(0, 24)
+
+  return (
+    <div className={cn('space-y-2.5 bg-card', compact ? 'px-3.5 py-2.5' : 'px-4 py-3')}>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <span className="text-[13px] font-medium">Пользовательский чёрный список доменов</span>
+        <div className="flex items-center gap-2">
+          <span className={cn('tabular text-[11.5px]', items.length >= MAX_CUSTOM_BLACKLIST ? 'font-medium text-warn' : 'text-muted-foreground')}>
+            {items.length} / {MAX_CUSTOM_BLACKLIST}
+          </span>
+          {items.length > 0 && (
+            <button
+              type="button"
+              disabled={disabled || saving}
+              onClick={() => void handleClear()}
+              className="inline-flex items-center gap-1 text-[11.5px] text-muted-foreground hover:text-foreground disabled:opacity-40"
+            >
+              <Trash2 className="size-3" aria-hidden="true" />
+              Очистить
+            </button>
+          )}
+        </div>
+      </div>
+      <p className="text-[12px] leading-relaxed text-muted-foreground">
+        Указанные домены и их поддомены всегда блокируются на уровне DNS независимо от списков HaGeZi. Можно вставить несколько доменов через пробел, запятую или с новой строки.
+      </p>
+
+      {items.length > 0 && (
+        <div className="space-y-1.5">
+          <ul className="flex flex-wrap gap-1.5">
+            {visibleItems.map((domain) => (
+              <li key={domain} className={compact ? 'min-w-0 max-w-full' : undefined}>
+                <span className={cn('inline-flex items-center gap-1 rounded-full bg-bad/10 pr-1 pl-3 ring-1 ring-bad/20 ring-inset', compact ? 'min-h-7 max-w-full' : 'h-7')}>
+                  <Mono className={cn('text-[12px]', compact && 'min-w-0 [overflow-wrap:anywhere]')}>{domain}</Mono>
+                  <button
+                    type="button"
+                    disabled={disabled || saving}
+                    onClick={() => void handleRemove(domain)}
+                    aria-label={`Убрать «${domain}» из чёрного списка`}
+                    className="pressable inline-flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground outline-none hover:bg-background hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-40"
+                  >
+                    <X className="size-3" />
+                  </button>
+                </span>
+              </li>
+            ))}
+          </ul>
+          {items.length > 24 && (
+            <button
+              type="button"
+              onClick={() => setExpanded((prev) => !prev)}
+              className="text-[11.5px] font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+            >
+              {expanded ? 'Свернуть список' : `Показать все (${items.length})`}
+            </button>
+          )}
+        </div>
+      )}
+
+      <form
+        className="space-y-2"
+        onSubmit={(e) => {
+          e.preventDefault()
+          void handleAdd()
+        }}
+      >
+        <Textarea
+          value={draftInput}
+          onChange={(e) => {
+            setDraftInput(e.target.value)
+            if (error) setError(null)
+          }}
+          rows={2}
+          placeholder="telemetry.example.com&#10;ads.tracker.net"
+          disabled={disabled || saving || items.length >= MAX_CUSTOM_BLACKLIST}
+          aria-invalid={error ? true : undefined}
+          aria-label="Домены для пользовательского чёрного списка"
+          spellCheck={false}
+          className="font-mono text-[12px]"
+        />
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <WriteButton
+            type="submit"
+            variant="outline"
+            size="sm"
+            disabled={disabled || saving || !draftInput.trim() || items.length >= MAX_CUSTOM_BLACKLIST}
+          >
+            <Plus aria-hidden="true" />
+            {saving ? 'Сохраняем…' : 'Добавить домены'}
+          </WriteButton>
+          {error && <p role="alert" className="text-[12px] text-bad">{error}</p>}
+        </div>
+      </form>
+    </div>
+  )
+}
+
 export function PolicySettings({ policy, compact = false, disabled = false }: { policy: DnsPolicy; compact?: boolean; disabled?: boolean }) {
   const { edit } = useDraft()
   const canWrite = useCanWrite()
@@ -367,7 +561,12 @@ export function PolicySettings({ policy, compact = false, disabled = false }: { 
   const [refreshingBlocklist, setRefreshingBlocklist] = useState(false)
   const editable = canWrite && policy.managed && !disabled
   const dnsLAN = caps?.features?.dnsLAN
+  const canDnsViaVpn = caps?.features?.dnsViaVpn?.available !== false
+  const canCustomBlacklist = caps?.features?.dnsCustomBlacklist?.available !== false
   const lanChecked = policy.lan ?? false
+  const viaVpnChecked = Boolean(policy.viaVpn)
+  const fallbackDirectChecked = policy.fallbackDirect ?? true
+  const vpnFallbackCount = runtime.data?.dns[policy.id]?.vpnFallbackCount ?? 0
   const ipv6Guard: Ipv6GuardMode = policy.ipv6Guard ?? 'off'
   const ipv6DnsMode = runtime.data?.dns[policy.id]?.ipv6DnsMode
   const filteringEnabled = policy.filteringEnabled ?? policy.blocklists.length > 0
@@ -403,15 +602,42 @@ export function PolicySettings({ policy, compact = false, disabled = false }: { 
 
   return (
     <Rows>
-      {isDemo && <ToggleRow
-        compact={compact}
-        label="Резерв может идти напрямую"
-        hint={compact ? 'Разрешает прямой маршрут резерва при основном DNS через VPN.' : 'Когда основной идёт через VPN, резервный разрешено выпускать напрямую — он продолжит работать при отказе VPN.'}
-        disabled={!editable || !policy.fallback}
-        disabledReason={!policy.fallback ? (compact ? 'Резервный сервер не настроен.' : 'Резервный сервер не настроен — переключать нечего.') : undefined}
-        checked={policy.fallbackDirectAllowed}
-        onChange={(on) => mutate(on ? 'резерв разрешён напрямую' : 'резерв только через VPN', (target) => { target.fallbackDirectAllowed = on })}
-      />}
+      {canDnsViaVpn && (
+        <>
+          <ToggleRow
+            compact={compact}
+            label="DNS через VPN"
+            hint="Направляет запросы к upstream DNS через активный VPN-туннель. Для надёжного bootstrap без циклического разрешения используйте IP-адрес или встроенный провайдер (Quad9, Cloudflare, Google, AdGuard, Yandex DoT)."
+            disabled={!editable}
+            checked={viaVpnChecked}
+            onChange={(on) => mutate(on ? 'DNS через VPN включён' : 'DNS через VPN выключен', (target) => {
+              target.viaVpn = on
+              if (target.fallbackDirect === undefined) target.fallbackDirect = true
+            })}
+          />
+          <ToggleRow
+            compact={compact}
+            label="Откат на прямой канал при сбое VPN"
+            hint="Если VPN-туннель недоступен, временно отправляет DNS-запросы напрямую через WAN, чтобы устройства не теряли разрешение имён."
+            disabled={!editable || !viaVpnChecked}
+            disabledReason={!viaVpnChecked ? 'Включите «DNS через VPN» выше, чтобы управлять откатом.' : undefined}
+            checked={fallbackDirectChecked}
+            onChange={(on) => mutate(on ? 'разрешён откат DNS на прямой канал' : 'откат DNS на прямой канал запрещён', (target) => {
+              target.fallbackDirect = on
+            })}
+          />
+          {vpnFallbackCount > 0 && (
+            <div className={cn('flex flex-wrap items-center gap-2 bg-card', compact ? 'px-3.5 py-2' : 'px-4 py-2.5')}>
+              <StatusBadge tone="warn">
+                Откатов на прямой WAN: {vpnFallbackCount.toLocaleString('ru-RU')}
+              </StatusBadge>
+              <span className="text-[12px] text-muted-foreground">
+                Часть DNS-запросов отправлялась напрямую из-за недоступности VPN-туннеля.
+              </span>
+            </div>
+          )}
+        </>
+      )}
       {!isDemo && <ToggleRow
         compact={compact}
         label="Подключить домашнюю сеть"
@@ -570,6 +796,14 @@ export function PolicySettings({ policy, compact = false, disabled = false }: { 
         })}
         onRemove={(value) => mutate(`удалено исключение «${value}»`, (target) => { target.exceptions = target.exceptions.filter((item) => item !== value) })}
       />
+      {canCustomBlacklist && (
+        <CustomBlacklistEditor
+          compact={compact}
+          items={policy.blockedDomains ?? []}
+          disabled={!editable}
+          onSave={(next, label) => mutate(label, (target) => { target.blockedDomains = next })}
+        />
+      )}
       <RewritesEditor
         compact={compact}
         items={policy.rewrites ?? []}

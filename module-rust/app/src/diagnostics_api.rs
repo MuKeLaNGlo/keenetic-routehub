@@ -11,7 +11,7 @@ use std::{
 use axum::{
     Json, Router, body,
     extract::{Request, State},
-    http::{Method, StatusCode, header},
+    http::{Method, StatusCode, Uri, header},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -210,6 +210,67 @@ pub(crate) fn router() -> Router<Arc<App>> {
         .route("/api/panel/support-report", get(support_report))
         .route("/api/panel/real-test", post(real_test))
         .route("/api/panel/connections/observe", post(connections::observe))
+        .route("/api/panel/hit-log", get(hit_log))
+        .route("/api/panel/hit-log/clear", post(hit_log_clear))
+}
+
+async fn hit_log(State(app): State<Arc<App>>, uri: Uri) -> Json<crate::hit_log::HitLogSnapshot> {
+    let mut limit: usize = 200;
+    let mut search: Option<String> = None;
+    let mut action: Option<String> = None;
+    let mut device: Option<String> = None;
+    if let Some(query) = uri.query() {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+            let k = percent_encoding::percent_decode_str(raw_k).decode_utf8_lossy();
+            let v = percent_encoding::percent_decode_str(&raw_v.replace('+', " "))
+                .decode_utf8_lossy()
+                .into_owned();
+            match k.as_ref() {
+                "limit" => {
+                    if let Ok(parsed) = v.parse::<usize>() {
+                        limit = parsed;
+                    }
+                }
+                "search" | "q" => {
+                    if !v.trim().is_empty() {
+                        search = Some(v);
+                    }
+                }
+                "action" => {
+                    if !v.trim().is_empty() {
+                        action = Some(v);
+                    }
+                }
+                "device" => {
+                    if !v.trim().is_empty() {
+                        device = Some(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Json(app.hit_log.snapshot(
+        limit,
+        search.as_deref(),
+        action.as_deref(),
+        device.as_deref(),
+    ))
+}
+
+async fn hit_log_clear(State(app): State<Arc<App>>, request: Request) -> Response {
+    if !app.auth.can_edit()
+        || !Auth::same_origin(request.headers())
+        || !app.auth.authorized(request.headers())
+    {
+        return error(StatusCode::FORBIDDEN, "Доступ к управлению запрещён");
+    }
+    let cleared = app.hit_log.clear();
+    Json(json!({"cleared": cleared})).into_response()
 }
 
 async fn events(State(app): State<Arc<App>>) -> Json<Vec<Event>> {

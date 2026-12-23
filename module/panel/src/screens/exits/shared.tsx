@@ -64,8 +64,32 @@ export function originLabel(p: Profile, config: Config): string {
 
 export const isPaused = (p: Profile) => !!p.pausedUntil && new Date(p.pausedUntil).getTime() > Date.now()
 
+export const isProfileDisabled = (p: Profile) => p.disabled === true || !p.enabled
+
+export function tomorrowPauseIso(): string {
+  const now = new Date()
+  const target = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9, 0, 0, 0)
+  if (target.getTime() - now.getTime() < 2 * 3600_000) {
+    target.setDate(target.getDate() + 1)
+  }
+  return target.toISOString()
+}
+
+export function formatPauseCountdown(pausedUntil?: string | null): string | null {
+  if (!pausedUntil) return null
+  const diffMs = Date.parse(pausedUntil) - Date.now()
+  if (!Number.isFinite(diffMs) || diffMs <= 0) return null
+  const totalMin = Math.ceil(diffMs / 60_000)
+  if (totalMin < 60) return `осталось ${totalMin} мин`
+  const hours = Math.floor(totalMin / 60)
+  const mins = totalMin % 60
+  if (hours < 24) return mins > 0 ? `осталось ${hours} ч ${mins} мин` : `осталось ${hours} ч`
+  const dt = new Date(pausedUntil)
+  return `до ${dt.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' })} ${dt.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}`
+}
+
 export function probeableProfiles(profiles: Profile[] = []) {
-  return profiles.filter((profile) => profile.enabled && !isPaused(profile) && profile.lifecycle !== 'missing-upstream')
+  return profiles.filter((profile) => !isProfileDisabled(profile) && !isPaused(profile) && profile.lifecycle !== 'missing-upstream')
 }
 
 export function hasActiveProfileProbe(tasks?: Task[]) {
@@ -76,7 +100,7 @@ export function hasActiveProfileProbe(tasks?: Task[]) {
 export function effectiveProbe(p: Profile, rt: Runtime | undefined): ProbeResult {
   const raw: ProbeResult = rt?.profiles[p.id] ?? { state: 'untested', method: 'https' }
   if (p.lifecycle === 'missing-upstream') return { ...raw, state: 'missing' }
-  if (!p.enabled || isPaused(p)) return { ...raw, state: 'disabled', medianMs: undefined, jitterMs: undefined, lossPct: undefined }
+  if (isProfileDisabled(p) || isPaused(p)) return { ...raw, state: 'disabled', medianMs: undefined, jitterMs: undefined, lossPct: undefined }
   return raw
 }
 

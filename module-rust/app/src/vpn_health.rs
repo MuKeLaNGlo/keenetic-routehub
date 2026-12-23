@@ -20,7 +20,7 @@ use url::Url;
 use crate::{
     alerts::{AlertDispatcher, AlertKind},
     config::Plan,
-    exit_groups::resolve_group_target,
+    exit_groups::resolve_group_target_with_profiles,
     runtime::Selected,
 };
 
@@ -249,20 +249,23 @@ impl Health {
 
     pub fn append_config(&self, config: &mut Value, plan: &Plan) -> Result<()> {
         const ID: &str = "routehub-vpn-health";
+        let now = Utc::now();
         let resolved_health = if plan.health_target.is_empty() {
             ""
         } else {
-            resolve_group_target(
+            resolve_group_target_with_profiles(
                 &plan.health_target,
                 &plan.exit_groups,
                 &plan.exit_group_active,
+                &plan.profiles,
+                now,
             )
         };
         let selected = (!resolved_health.is_empty())
             .then(|| {
                 plan.profiles
                     .iter()
-                    .find(|profile| profile.id == resolved_health)
+                    .find(|profile| profile.id == resolved_health && !profile.is_paused(now))
             })
             .flatten();
         let route = match selected {
@@ -370,17 +373,20 @@ impl Health {
     }
 
     pub fn select(&self, choice: Option<(&Selected, &Plan)>) {
+        let now = Utc::now();
         let next = choice
             .filter(|(choice, _)| choice.vpn)
             .and_then(|(choice, plan)| {
-                let resolved = resolve_group_target(
+                let resolved = resolve_group_target_with_profiles(
                     &choice.profile,
                     &plan.exit_groups,
                     &plan.exit_group_active,
+                    &plan.profiles,
+                    now,
                 );
                 plan.profiles
                     .iter()
-                    .find(|profile| profile.id == resolved)
+                    .find(|profile| profile.id == resolved && !profile.is_paused(now))
                     .map(|profile| Active {
                         id: profile.id.clone(),
                         group: profile.xray_group.is_some(),
@@ -657,5 +663,122 @@ mod tests {
         assert_eq!(summary.uptime24h_pct, Some(98.89));
         assert!(summary.avg_latency_ms.is_some());
         assert!(summary.p95_latency_ms.unwrap() >= summary.avg_latency_ms.unwrap());
+    }
+
+    #[test]
+    fn select_and_append_config_respect_paused_profiles_and_exit_groups() {
+        let health = Health::from_adopted(19999, "u".into(), "p".into()).unwrap();
+
+        // 1. Single active profile: active -> paused -> unpaused
+        let mut plan = Plan {
+            health_target: "vpn-1".into(),
+            profiles: vec![Profile {
+                id: "vpn-1".into(),
+                protocol: "vless".into(),
+                disabled: false,
+                ..Default::default()
+            }],
+            ..Plan::default()
+        };
+        let choice = Selected {
+            vpn: true,
+            profile: "vpn-1".into(),
+            ..Default::default()
+        };
+        health.select(Some((&choice, &plan)));
+        assert!(health.socks_fallback().is_some());
+        assert_eq!(
+            health.selection.borrow().as_ref().map(|a| a.id.as_str()),
+            Some("vpn-1")
+        );
+
+        plan.profiles[0].disabled = true;
+        health.select(Some((&choice, &plan)));
+        assert!(
+            health.socks_fallback().is_none(),
+            "paused active profile must clear socks_fallback"
+        );
+        assert!(health.selection.borrow().is_none());
+
+        let mut cfg_paused = json!({
+            "inbounds": [],
+            "outbounds": [{"tag": "vpn-1", "protocol": "vless"}],
+            "routing": {"rules": []}
+        });
+        health.append_config(&mut cfg_paused, &plan).unwrap();
+        let rules = cfg_paused["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules[1]["outboundTag"], "@block");
+
+        // 2. Exit group: pausing active member switches Health to next unpaused member;
+        // pausing all members clears Health selection completely.
+        let mut group_plan = Plan {
+            health_target: "grp".into(),
+            profiles: vec![
+                Profile {
+                    id: "vpn-a".into(),
+                    protocol: "vless".into(),
+                    disabled: true,
+                    ..Default::default()
+                },
+                Profile {
+                    id: "vpn-b".into(),
+                    protocol: "vless".into(),
+                    disabled: false,
+                    ..Default::default()
+                },
+            ],
+            exit_groups: vec![ExitGroup {
+                id: "grp".into(),
+                member_ids: vec!["vpn-a".into(), "vpn-b".into()],
+                ..Default::default()
+            }],
+            exit_group_active: std::collections::HashMap::from([("grp".into(), "vpn-a".into())]),
+            ..Plan::default()
+        };
+        let group_choice = Selected {
+            vpn: true,
+            profile: "grp".into(),
+            ..Default::default()
+        };
+        health.select(Some((&group_choice, &group_plan)));
+        assert_eq!(
+            health.selection.borrow().as_ref().map(|a| a.id.as_str()),
+            Some("vpn-b")
+        );
+        assert!(health.socks_fallback().is_some());
+
+        let mut cfg_group = json!({
+            "inbounds": [],
+            "outbounds": [
+                {"tag": "vpn-a", "protocol": "vless"},
+                {"tag": "vpn-b", "protocol": "vless"}
+            ],
+            "routing": {"rules": []}
+        });
+        health.append_config(&mut cfg_group, &group_plan).unwrap();
+        let group_rules = cfg_group["routing"]["rules"].as_array().unwrap();
+        assert_eq!(group_rules.last().unwrap()["outboundTag"], "vpn-b");
+
+        // Pause remaining member with a future paused_until -> selection clears
+        group_plan.profiles[1].disabled = true;
+        group_plan.profiles[1].paused_until = Some(
+            (Utc::now() + chrono::TimeDelta::hours(1))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        );
+        health.select(Some((&group_choice, &group_plan)));
+        assert!(health.selection.borrow().is_none());
+        assert!(health.socks_fallback().is_none());
+
+        // Expired paused_until resumes selection automatically
+        group_plan.profiles[1].paused_until = Some(
+            (Utc::now() - chrono::TimeDelta::minutes(1))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        );
+        health.select(Some((&group_choice, &group_plan)));
+        assert_eq!(
+            health.selection.borrow().as_ref().map(|a| a.id.as_str()),
+            Some("vpn-b")
+        );
+        assert!(health.socks_fallback().is_some());
     }
 }

@@ -5,9 +5,106 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
 use tokio::{process::Command, time::timeout};
 
-use crate::config::Plan;
+use crate::config::{ExtraLanSegment, Plan};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TproxyProbe {
+    pub supported: bool,
+    pub xt_tproxy: bool,
+    pub xt_socket: bool,
+    pub detail: String,
+    pub checked_at: String,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HelperProbeOutput {
+    supported: bool,
+    xt_tproxy: bool,
+    xt_socket: bool,
+    detail: String,
+}
+
+pub async fn probe_tproxy(helper_dir: &Path) -> TproxyProbe {
+    let checked_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = helper_dir;
+        TproxyProbe {
+            supported: false,
+            xt_tproxy: false,
+            xt_socket: false,
+            detail: "Проверка модулей TPROXY доступна только на Linux".into(),
+            checked_at,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let helper = helper_dir.join("routehub-transparent");
+        if let Ok(Ok(output)) = timeout(
+            Duration::from_secs(3),
+            Command::new(&helper)
+                .arg("probe")
+                .kill_on_drop(true)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output(),
+        )
+        .await
+            && output.status.success()
+            && let Ok(parsed) = serde_json::from_slice::<HelperProbeOutput>(&output.stdout)
+        {
+            return TproxyProbe {
+                supported: parsed.supported,
+                xt_tproxy: parsed.xt_tproxy,
+                xt_socket: parsed.xt_socket,
+                detail: parsed.detail,
+                checked_at,
+            };
+        }
+        probe_tproxy_proc(&checked_at)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_tproxy_proc(checked_at: &str) -> TproxyProbe {
+    let xt_tproxy = std::fs::read_to_string("/proc/net/ip_tables_targets")
+        .is_ok_and(|s| s.lines().any(|l| l.trim() == "TPROXY"));
+    let xt_socket = std::fs::read_to_string("/proc/net/ip_tables_matches")
+        .is_ok_and(|s| s.lines().any(|l| l.trim() == "socket"));
+    let supported = xt_tproxy && xt_socket;
+    let detail = if supported {
+        "Модули ядра xt_TPROXY и xt_socket доступны"
+    } else if !xt_tproxy && !xt_socket {
+        "В ядре отсутствуют xt_TPROXY и xt_socket"
+    } else if !xt_tproxy {
+        "В ядре отсутствует цель xt_TPROXY"
+    } else {
+        "В ядре отсутствует модуль совпадений xt_socket"
+    };
+    TproxyProbe {
+        supported,
+        xt_tproxy,
+        xt_socket,
+        detail: detail.into(),
+        checked_at: checked_at.to_owned(),
+    }
+}
+
+fn format_extra_segments_env(segments: &[ExtraLanSegment]) -> String {
+    segments
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| format!("{}:{}:{}", s.iface, s.cidr, s.router_ip))
+        .collect::<Vec<_>>()
+        .join(";")
+}
 
 pub struct Capture {
     helper: PathBuf,
@@ -16,6 +113,7 @@ pub struct Capture {
     listener: String,
     port: String,
     mode: Mode,
+    extra_segments: Vec<ExtraLanSegment>,
 }
 
 #[derive(Clone, Copy)]
@@ -64,7 +162,41 @@ impl Capture {
             interface: transparent.interface.clone(),
             source: transparent.source.clone(),
             port: transparent.port.to_string(),
+            extra_segments: plan.extra_segments.clone(),
         })
+    }
+
+    pub async fn reconfigure_extra_segments(
+        &mut self,
+        segments: Vec<ExtraLanSegment>,
+        engine_pid: Option<u32>,
+    ) -> Result<()> {
+        if self.extra_segments == segments {
+            return Ok(());
+        }
+        let prev_segments = self.extra_segments.clone();
+        self.extra_segments = segments;
+        if matches!(self.mode, Mode::Redirect) {
+            let _ = self.cleanup().await;
+            let apply_result = async {
+                self.prepare().await?;
+                if let Some(pid) = engine_pid {
+                    self.activate(pid).await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            if let Err(err) = apply_result {
+                let _ = self.cleanup().await;
+                self.extra_segments = prev_segments;
+                let _ = self.prepare().await;
+                if let Some(pid) = engine_pid {
+                    let _ = self.activate(pid).await;
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     pub fn name(&self) -> &'static str {
@@ -122,10 +254,12 @@ impl Capture {
     }
 
     async fn run(&self, args: &[&str]) -> Result<()> {
+        let extra_env = format_extra_segments_env(&self.extra_segments);
         let status = timeout(
             Duration::from_secs(6),
             Command::new(&self.helper)
                 .args(args)
+                .env("ROUTEHUB_EXTRA_SEGMENTS", &extra_env)
                 .kill_on_drop(true)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -174,6 +308,7 @@ mod tests {
             listener: "192.168.10.1".into(),
             port: "18954".into(),
             mode: Mode::Redirect,
+            extra_segments: Vec::new(),
         };
         capture.refresh().await.unwrap();
         assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "refresh");
@@ -194,5 +329,110 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn routehub_transparent_probe_outputs_expected_json_for_present_and_missing_modules() {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../module/redirect/routehub-transparent");
+        assert!(script.is_file());
+        let dir = tempfile::tempdir().unwrap();
+        let proc_dir = dir.path().join("proc/net");
+        let empty_mods = dir.path().join("mods");
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        std::fs::create_dir_all(&empty_mods).unwrap();
+
+        // Both present
+        std::fs::write(proc_dir.join("ip_tables_targets"), "DNAT\nTPROXY\n").unwrap();
+        std::fs::write(proc_dir.join("ip_tables_matches"), "conntrack\nsocket\n").unwrap();
+        let out_ok = std::process::Command::new("sh")
+            .arg(&script)
+            .arg("probe")
+            .env("ROUTEHUB_TPROXY_PROC", dir.path().join("proc"))
+            .env("ROUTEHUB_TPROXY_MODULES", &empty_mods)
+            .output()
+            .unwrap();
+        assert!(out_ok.status.success());
+        let parsed: serde_json::Value = serde_json::from_slice(&out_ok.stdout).unwrap();
+        assert_eq!(parsed["supported"], true);
+        assert_eq!(parsed["xtTproxy"], true);
+        assert_eq!(parsed["xtSocket"], true);
+
+        // Missing TPROXY
+        std::fs::write(proc_dir.join("ip_tables_targets"), "DNAT\n").unwrap();
+        let out_missing = std::process::Command::new("sh")
+            .arg(&script)
+            .arg("probe")
+            .env("ROUTEHUB_TPROXY_PROC", dir.path().join("proc"))
+            .env("ROUTEHUB_TPROXY_MODULES", &empty_mods)
+            .output()
+            .unwrap();
+        assert!(out_missing.status.success());
+        let parsed2: serde_json::Value = serde_json::from_slice(&out_missing.stdout).unwrap();
+        assert_eq!(parsed2["supported"], false);
+        assert_eq!(parsed2["xtTproxy"], false);
+        assert_eq!(parsed2["xtSocket"], true);
+    }
+
+    #[tokio::test]
+    async fn reconfigure_extra_segments_rolls_back_and_restores_previous_capture_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls.log");
+        let helper = dir.path().join("routehub-redirect-tcp");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s\\n' \"$1\" \"${{ROUTEHUB_EXTRA_SEGMENTS:-}}\" >> '{}'\nif [ \"$1\" = \"prepare\" ] && printf '%s' \"${{ROUTEHUB_EXTRA_SEGMENTS:-}}\" | grep -q 'br9'; then\n  exit 1\nfi\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&helper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&helper, perms).unwrap();
+
+        let prev = vec![ExtraLanSegment {
+            iface: "br2".into(),
+            cidr: "192.168.2.0/24".into(),
+            router_ip: "192.168.2.1".into(),
+            enabled: true,
+        }];
+        let bad = vec![ExtraLanSegment {
+            iface: "br9".into(),
+            cidr: "192.168.9.0/24".into(),
+            router_ip: "192.168.9.1".into(),
+            enabled: true,
+        }];
+        let mut capture = Capture {
+            helper,
+            interface: "br0".into(),
+            source: "192.168.10.0/24".into(),
+            listener: "192.168.10.1".into(),
+            port: "18954".into(),
+            mode: Mode::Redirect,
+            extra_segments: prev.clone(),
+        };
+
+        let err = capture
+            .reconfigure_extra_segments(bad, Some(4242))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("prepare"));
+        assert_eq!(capture.extra_segments, prev);
+
+        let entries: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        // Expect: stop (new), prepare (br9 -> fails), stop (cleanup), prepare (br2), activate (br2)
+        assert_eq!(
+            entries.len(),
+            5,
+            "unexpected helper call trace: {entries:?}"
+        );
+        assert!(entries[1].starts_with("prepare|br9:"));
+        assert_eq!(entries[3], "prepare|br2:192.168.2.0/24:192.168.2.1");
+        assert_eq!(entries[4], "activate|br2:192.168.2.0/24:192.168.2.1");
     }
 }

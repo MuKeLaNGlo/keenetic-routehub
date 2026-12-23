@@ -91,7 +91,7 @@ export function useStrategyChecks(
   return { state, start, tasksError: tasks.error }
 }
 
-export function StrategyChecks({ service, strategies, run, task, busy, disabled, editable, error, start }: {
+export function StrategyChecks({ service, strategies, run, task, busy, disabled, editable, zeroDowntime = false, error, start }: {
   service: ZapretService
   strategies: ZapretStrategy[]
   run?: Run
@@ -99,6 +99,7 @@ export function StrategyChecks({ service, strategies, run, task, busy, disabled,
   busy: boolean
   disabled: boolean
   editable: boolean
+  zeroDowntime?: boolean
   error: string | null
   start: (kind: CheckKind) => void
 }) {
@@ -119,6 +120,14 @@ export function StrategyChecks({ service, strategies, run, task, busy, disabled,
 
   return (
     <div className="min-w-0 space-y-3">
+      {zeroDowntime && (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-ok/25 bg-ok/6 px-3 py-2 text-[12px]">
+          <StatusBadge tone="ok">Очередь 315 · Без обрыва активных соединений</StatusBadge>
+          <span className="text-muted-foreground">
+            Автоподбор тестирует стратегии в параллельной пробной очереди NFQUEUE 315 без прерывания текущих сессий.
+          </span>
+        </div>
+      )}
       <div className="flex flex-wrap gap-2">
         <Button variant="outline" size="sm" className="min-h-9" disabled={disabled || busy || !selected} onClick={() => start('selected')}>Проверить выбранную</Button>
         <Button size="sm" className="min-h-9" disabled={disabled || busy || !editable || !available.length} onClick={() => start('auto')}>Подобрать автоматически</Button>

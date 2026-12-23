@@ -14,8 +14,28 @@ pub const SETTINGS_LIMIT: usize = 64 << 10;
 pub const BLOCKLIST_LIMIT: u64 = 16 << 20;
 const MAX_DOMAINS: usize = 550_000;
 const MAX_REWRITES: usize = 128;
+const MAX_BLOCKED_DOMAINS: usize = 512;
 const MAX_LINE: u64 = 65_536;
 const DEFAULT_LISTEN_PORT: u16 = 18955;
+
+pub fn bootstrap_ip_for_host(host: &str) -> Option<IpAddr> {
+    match canonical_name(host).as_str() {
+        "dns.quad9.net" => Some(IpAddr::V4(std::net::Ipv4Addr::new(9, 9, 9, 9))),
+        "cloudflare-dns.com" => Some(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))),
+        "dns.google" => Some(IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8))),
+        "dns.adguard-dns.com" => Some(IpAddr::V4(std::net::Ipv4Addr::new(94, 140, 14, 14))),
+        "common.dot.dns.yandex.net" => Some(IpAddr::V4(std::net::Ipv4Addr::new(77, 88, 8, 8))),
+        _ => None,
+    }
+}
+
+pub const BOOTSTRAP_HOSTS: [(&str, [u8; 4]); 5] = [
+    ("dns.quad9.net", [9, 9, 9, 9]),
+    ("cloudflare-dns.com", [1, 1, 1, 1]),
+    ("dns.google", [8, 8, 8, 8]),
+    ("dns.adguard-dns.com", [94, 140, 14, 14]),
+    ("common.dot.dns.yandex.net", [77, 88, 8, 8]),
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -62,7 +82,7 @@ pub struct DnsRewrite {
 }
 
 // Partial JSON requests start with Go-compatible zero values.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub protocol: String,
@@ -90,10 +110,53 @@ pub struct Settings {
         skip_serializing_if = "Ipv6GuardMode::is_off"
     )]
     pub ipv6_guard: Ipv6GuardMode,
+    #[serde(
+        rename = "blockedDomains",
+        default,
+        deserialize_with = "null_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub blocked_domains: Vec<String>,
+    #[serde(rename = "viaVpn", default, skip_serializing_if = "is_false")]
+    pub via_vpn: bool,
+    #[serde(
+        rename = "fallbackDirect",
+        default = "default_true",
+        skip_serializing_if = "is_true"
+    )]
+    pub fallback_direct: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            protocol: String::new(),
+            primary: String::new(),
+            secondary: String::new(),
+            cache: false,
+            adblock: false,
+            lan: false,
+            lists: Vec::new(),
+            exceptions: Vec::new(),
+            rewrites: Vec::new(),
+            ipv6_guard: Ipv6GuardMode::Off,
+            blocked_domains: Vec::new(),
+            via_vpn: false,
+            fallback_direct: true,
+        }
+    }
 }
 
 fn is_false(flag: &bool) -> bool {
     !flag
+}
+
+fn is_true(flag: &bool) -> bool {
+    *flag
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn null_list<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
@@ -212,7 +275,59 @@ impl Settings {
             }
         }
         self.rewrites = rewrites;
+        ensure!(
+            self.blocked_domains.len() <= MAX_BLOCKED_DOMAINS,
+            "поддерживается до {MAX_BLOCKED_DOMAINS} пользовательских заблокированных доменов"
+        );
+        let mut blocked_domains = Vec::with_capacity(self.blocked_domains.len());
+        for raw in self.blocked_domains {
+            let domain = canonical_name(&raw);
+            ensure!(
+                domain.contains('.') && domain_ok(&domain),
+                "укажите домен чёрного списка без схемы, звёздочки и пути"
+            );
+            if !blocked_domains.contains(&domain) {
+                blocked_domains.push(domain);
+            }
+        }
+        self.blocked_domains = blocked_domains;
+        if self.via_vpn {
+            validate_via_vpn_endpoint(&self.protocol, &self.primary)?;
+            if !self.secondary.is_empty() {
+                validate_via_vpn_endpoint(&self.protocol, &self.secondary)?;
+            }
+        }
         Ok(self)
+    }
+}
+
+fn validate_via_vpn_endpoint(protocol: &str, value: &str) -> Result<()> {
+    match protocol {
+        "plain" => Ok(()),
+        "dot" => {
+            if value.parse::<SocketAddr>().is_ok()
+                || strip_ipv6_brackets(value).parse::<IpAddr>().is_ok()
+            {
+                return Ok(());
+            }
+            let (host, _) = value.rsplit_once(':').unwrap_or((value, "853"));
+            ensure!(
+                bootstrap_ip_for_host(host).is_some(),
+                "для DNS через VPN укажите IP-адрес или известный DoT-сервер с bootstrap IP (Quad9, Cloudflare, Google, AdGuard, Yandex)"
+            );
+            Ok(())
+        }
+        "doh" => {
+            let url = Url::parse(value).context("некорректный адрес DoH-сервера")?;
+            match url.host() {
+                Some(Host::Ipv4(_) | Host::Ipv6(_)) => Ok(()),
+                Some(Host::Domain(domain)) if bootstrap_ip_for_host(domain).is_some() => Ok(()),
+                _ => bail!(
+                    "для DNS через VPN укажите IP-адрес или известный DoH-сервер с bootstrap IP (Quad9, Cloudflare, Google, AdGuard, Yandex)"
+                ),
+            }
+        }
+        _ => bail!("неизвестный протокол DNS"),
     }
 }
 
@@ -642,5 +757,79 @@ mod tests {
             })
             .collect();
         assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn blocked_domains_and_via_vpn_bootstrap_validation_and_default_serialization() {
+        // Default settings MUST omit blockedDomains, viaVpn, fallbackDirect (dns-defaults.body byte-for-byte!)
+        let fallback_json = serde_json::to_value(Settings::fallback()).unwrap();
+        assert!(fallback_json.get("blockedDomains").is_none());
+        assert!(fallback_json.get("viaVpn").is_none());
+        assert!(fallback_json.get("fallbackDirect").is_none());
+
+        // blockedDomains normalizes lowercase, deduplicates, and caps at 512.
+        let normalized = Settings {
+            blocked_domains: vec![
+                " Ads.Example.COM. ".into(),
+                "ads.example.com".into(),
+                "tracker.test".into(),
+            ],
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(
+            normalized.blocked_domains,
+            vec!["ads.example.com", "tracker.test"]
+        );
+
+        let too_many_blocked = Settings {
+            blocked_domains: (0..513).map(|i| format!("bad{i}.example")).collect(),
+            ..Settings::fallback()
+        };
+        assert!(too_many_blocked.validate().is_err());
+
+        // Critic B4: viaVpn=true accepts bootstrap hosts & IP literals, rejects unknown hostnames!
+        let valid_doh_bootstrap = Settings {
+            via_vpn: true,
+            ..Settings::fallback()
+        };
+        assert!(valid_doh_bootstrap.validate().is_ok());
+
+        let valid_dot_bootstrap = Settings {
+            protocol: "dot".into(),
+            primary: "dns.adguard-dns.com".into(),
+            secondary: "common.dot.dns.yandex.net:853".into(),
+            via_vpn: true,
+            ..Settings::fallback()
+        };
+        assert!(valid_dot_bootstrap.validate().is_ok());
+
+        let valid_ip_literal = Settings {
+            protocol: "doh".into(),
+            primary: "https://1.1.1.1/dns-query".into(),
+            secondary: String::new(),
+            via_vpn: true,
+            ..Settings::fallback()
+        };
+        assert!(valid_ip_literal.validate().is_ok());
+
+        let unknown_doh = Settings {
+            protocol: "doh".into(),
+            primary: "https://custom-doh.example/dns-query".into(),
+            secondary: String::new(),
+            via_vpn: true,
+            ..Settings::fallback()
+        };
+        assert!(unknown_doh.validate().is_err());
+
+        let unknown_dot = Settings {
+            protocol: "dot".into(),
+            primary: "custom-dot.example:853".into(),
+            secondary: String::new(),
+            via_vpn: true,
+            ..Settings::fallback()
+        };
+        assert!(unknown_dot.validate().is_err());
     }
 }

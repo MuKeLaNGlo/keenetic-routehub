@@ -1,12 +1,12 @@
 import { diffConfig } from '@/lib/configDiff'
 import { subscriptionPreviewFailure } from '@/lib/subscriptions'
 import type {
-  AlertSettings, AlertTestResult, ApplyPlan, ApplyResult, Capabilities, ChangeTopic, CheckComparison, Config, ConnectionObservation, DnsBlocklistState, DnsCheckResult, DnsLogResponse, DnsState,
-  EncryptedBackupExportRequest, EncryptedBackupRestoreRequest, EncryptedBackupRestoreResult, EngineInfo, ExitGroupRuntime,
-  GeoSource, GeoSourceInput, GeoSourceStatus, GeoUpdateResult, JournalEvent, ProfileImportCandidate, ProfileImportOptions, ProbeResult, ProfileProbeUpdate, Proto, Revision, RouteHubApi,
-  RouterResources, RuleImportOptions, RuleImportPreview, Runtime, ServiceCheckItem, ServiceLogStorage, StorageCleanupRequest, StorageCleanupResult, StorageSettingsRequest, SubscriptionInput, SubscriptionPreview, SubscriptionStatus, SupportReport,
+  AlertSettings, AlertTestResult, ApplyPlan, ApplyResult, AwgParamsResponse, AwgParamsUpdate, Capabilities, ChangeTopic, CheckComparison, Config, ConnectionObservation, DnsBlocklistState, DnsCheckResult, DnsLogResponse, DnsState,
+  EncryptedBackupExportRequest, EncryptedBackupRestoreRequest, EncryptedBackupRestoreResult, EngineInfo, ExitGroupRuntime, ExtraLanSegment, ExtraSegmentsResponse,
+  GeoSource, GeoSourceInput, GeoSourceStatus, GeoUpdateResult, HitLogQuery, HitLogResponse, JournalEvent, ProfileImportCandidate, ProfileImportOptions, ProfilePauseResponse, ProfilePauseUpdate, ProbeResult, ProfileProbeUpdate, Proto, Revision, RouteHubApi,
+  RouterResources, RuleImportOptions, RuleImportPreview, Runtime, SaveExtraSegmentsResponse, ServiceCheckItem, ServiceLogStorage, StorageCleanupRequest, StorageCleanupResult, StorageSettingsRequest, SubscriptionInput, SubscriptionPreview, SubscriptionStatus, SupportReport,
   SystemLogResponse, SystemLogSource, SystemStorageReport, SystemUpdateActionResponse, SystemUpdateChannel, SystemUpdateStatus,
-  Task, TaskKind, Topology, TraceQuery, TraceResult, TrafficPeriod, TrafficSeries, UpdateComponent, UpdateInfo, VpnHistoryResponse,
+  Task, TaskKind, Topology, TproxyProbe, TraceQuery, TraceResult, TrafficPeriod, TrafficSeries, UpdateComponent, UpdateInfo, VpnHistoryResponse,
   ZapretAutoSelectResult, ZapretCheckResult, ZapretServiceId, ZapretStrategy, ZapretTelemetry,
 } from './contract'
 import {
@@ -150,7 +150,7 @@ function toProbe(reply: CheckResponse): ProbeResult {
 }
 
 function dnsFingerprint(dns: LegacyDNS): string {
-  return JSON.stringify([dns.protocol, dns.primary, dns.secondary ?? '', Boolean(dns.lan), Boolean(dns.adblock)])
+  return JSON.stringify([dns.protocol, dns.primary, dns.secondary ?? '', Boolean(dns.lan), Boolean(dns.adblock), Boolean(dns.viaVpn), dns.fallbackDirect ?? true])
 }
 
 function parseDnsStatus(raw: unknown, protocol: LegacyDNS['protocol']): ProbeResult | null {
@@ -528,6 +528,9 @@ export class HttpRouteHub implements RouteHubApi {
           ...((dns.ipv6Guard ?? dns.ipv6GuardMode) ? { ipv6Guard: dns.ipv6Guard ?? dns.ipv6GuardMode } : {}),
           ...(dns.ipv6DnsMode ? { ipv6DnsMode: dns.ipv6DnsMode } : {}),
           error: dnsError,
+          ...(typeof dns.vpnFallbackCount === 'number' && Number.isFinite(dns.vpnFallbackCount) && dns.vpnFallbackCount >= 0
+            ? { vpnFallbackCount: dns.vpnFallbackCount }
+            : {}),
           ...(blocklist ? { blocklist } : {}),
           ...(dns.rewrites !== undefined ? { rewrites: dns.rewrites } : {}),
         },
@@ -650,6 +653,54 @@ export class HttpRouteHub implements RouteHubApi {
 
   clearDnsLog(): Promise<{ cleared: boolean }> {
     return json<{ cleared: boolean }>('/api/dns/log/clear', 'POST', {})
+  }
+
+  getHitLog(params?: HitLogQuery): Promise<HitLogResponse> {
+    const qs = new URLSearchParams()
+    qs.set('limit', String(params?.limit && params.limit > 0 ? params.limit : 200))
+    if (params?.search?.trim()) qs.set('search', params.search.trim())
+    if (params?.action) qs.set('action', params.action)
+    if (params?.device?.trim()) qs.set('device', params.device.trim())
+    return json<HitLogResponse>(`/api/panel/hit-log?${qs.toString()}`)
+  }
+
+  clearHitLog(): Promise<{ cleared: number }> {
+    return json<{ cleared: number }>('/api/panel/hit-log/clear', 'POST', {})
+  }
+
+  async updateAwgParams(profileId: string, params: AwgParamsUpdate): Promise<AwgParamsResponse> {
+    const revision = params.revision ?? this.snapshot?.plan.revision
+    const body = revision ? { ...params, revision } : params
+    const result = await json<AwgParamsResponse>(`/api/exits/profiles/${encodeURIComponent(profileId)}/awg-params`, 'PUT', body)
+    this.cacheUntil = 0
+    this.publish('config', 'runtime', 'events')
+    return result
+  }
+
+  async setProfilePause(profileId: string, params: ProfilePauseUpdate): Promise<ProfilePauseResponse> {
+    const revision = params.revision ?? this.snapshot?.plan.revision
+    const body = revision ? { ...params, revision } : params
+    const result = await json<ProfilePauseResponse>(`/api/exits/profiles/${encodeURIComponent(profileId)}/pause`, 'PUT', body)
+    this.cacheUntil = 0
+    this.publish('config', 'runtime', 'events')
+    return result
+  }
+
+  getExtraSegments(): Promise<ExtraSegmentsResponse> {
+    return json<ExtraSegmentsResponse>('/api/network/extra-segments')
+  }
+
+  async saveExtraSegments(segments: ExtraLanSegment[]): Promise<SaveExtraSegmentsResponse> {
+    const revision = this.snapshot?.plan.revision
+    const body = revision ? { segments, revision } : { segments }
+    const result = await json<SaveExtraSegmentsResponse>('/api/network/extra-segments', 'PUT', body)
+    this.cacheUntil = 0
+    this.publish('config', 'topology', 'runtime', 'events')
+    return result
+  }
+
+  probeTproxy(): Promise<TproxyProbe> {
+    return json<TproxyProbe>('/api/network/tproxy-probe', 'POST', {})
   }
 
   async getTraffic(period: TrafficPeriod): Promise<TrafficSeries> {
@@ -1631,7 +1682,11 @@ export class HttpRouteHub implements RouteHubApi {
     const fingerprint = dnsFingerprint(dns)
     return this.runTask('dns-check', 'Проверить DNS', 'Резолвер RouteHub', async (): Promise<DnsCheckResult> => {
       const { servers } = await json<{ servers: CheckResponse[] }>('/api/dns/test', 'POST', {
-        protocol: dns.protocol, primary: dns.primary, secondary: dns.secondary ?? '',
+        protocol: dns.protocol,
+        primary: dns.primary,
+        secondary: dns.secondary ?? '',
+        viaVpn: Boolean(dns.viaVpn),
+        fallbackDirect: dns.fallbackDirect ?? true,
       })
       const primary = servers.find(({ role }) => role === 'primary')
       const fallback = servers.find(({ role }) => role === 'secondary')

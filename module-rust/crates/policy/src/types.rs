@@ -116,6 +116,7 @@ pub type GeoSiteDatabase = HashMap<String, HashMap<String, Arc<DomainSet>>>;
 pub struct Options {
     pub targets: HashMap<String, String>,
     pub lan: Option<IpNet>,
+    pub extra_lans: Vec<IpNet>,
     pub router_ip: Option<IpAddr>,
     /// None trusts explicit administrator assignments. Some, including an empty
     /// snapshot, requires a confirmed unique owner for each address.

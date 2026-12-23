@@ -11,6 +11,7 @@ import { devicesInSegment } from '@/screens/networks/helpers'
 import { TemplatesSection } from '@/screens/networks/templates'
 import { useCaps, useServerConfig, useTopology } from '@/state/resource'
 import { href, useRoute } from '@/state/router'
+import { ExtraSegmentsCard } from './ExtraSegmentsCard'
 import { SegmentPreviewSheet } from './SegmentSheet'
 
 const previewPath = '/networks-preview'
@@ -141,21 +142,24 @@ export default function NetworksPreview() {
         config && <PanelFeature name="segments"><TemplatesSection compact /></PanelFeature>
       ) : (
         config && networks && (
-          networks.segments.length ? (
-            <ul aria-label="Сегменты сети" className="grid gap-px overflow-hidden rounded-xl border border-border bg-border @min-[660px]:grid-cols-2">
-              {networks.segments.map((segment) => (
-                <NetworkLink
-                  key={segment.id}
-                  segment={segment}
-                  topology={networks}
-                  config={config}
-                  capabilities={capabilities}
-                />
-              ))}
-            </ul>
-          ) : (
-            <EmptyState title="Нет сетей">Проверьте список сегментов в KeeneticOS.</EmptyState>
-          )
+          <>
+            {networks.segments.length ? (
+              <ul aria-label="Сегменты сети" className="grid gap-px overflow-hidden rounded-xl border border-border bg-border @min-[660px]:grid-cols-2">
+                {networks.segments.map((segment) => (
+                  <NetworkLink
+                    key={segment.id}
+                    segment={segment}
+                    topology={networks}
+                    config={config}
+                    capabilities={capabilities}
+                  />
+                ))}
+              </ul>
+            ) : (
+              <EmptyState title="Нет сетей">Проверьте список сегментов в KeeneticOS.</EmptyState>
+            )}
+            <ExtraSegmentsCard />
+          </>
         )
       )}
       {networks && config && <SegmentPreviewSheet segmentId={route.query.get('s')} />}

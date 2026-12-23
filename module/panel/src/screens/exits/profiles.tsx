@@ -1,8 +1,9 @@
 import { useState, type ReactNode } from 'react'
-import { Activity, AlertTriangle, ArrowRight, ChevronRight, Ghost, PauseCircle, Play, RefreshCw, Route, Search, Star } from 'lucide-react'
+import { Activity, AlertTriangle, ArrowRight, ChevronRight, Ghost, Loader2, PauseCircle, Play, RefreshCw, Route, Search, Star } from 'lucide-react'
+import { toast } from 'sonner'
 import type { EngineId, Profile } from '@/api/contract'
 import { api } from '@/api'
-import { useCaps, useCanWrite, useRuntime, useTask, useTasks } from '@/state/resource'
+import { useCaps, useCanWrite, useRuntime, useServerConfig, useTask, useTasks } from '@/state/resource'
 import { useDraft, useDrafted } from '@/state/draft'
 import { closeQuery, href, setQuery, useRoute } from '@/state/router'
 import { EmptyState, KV, Notice, Panel, Section } from '@/components/rh/layout'
@@ -17,7 +18,7 @@ import { ENGINE_LABEL, COUNTRY_FLAG, profileFormatLabel, profileFormatSummary } 
 import { count } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import ImportModal from './import'
-import { ProfileConnection } from './profile-connection'
+import { AwgParamsEditor, ProfileConnection } from './profile-connection'
 import { ProfileRemove } from './profile-remove'
 import { ExitDisclosure } from './disclosure'
 import { ExitSettingRow } from './setting-row'
@@ -26,8 +27,10 @@ import {
   ProbeProgressStrip,
   effectiveProbe,
   engineName,
+  formatPauseCountdown,
   hasActiveProfileProbe,
   isPaused,
+  isProfileDisabled,
   isVisibleProfile,
   originLabel,
   probeVerified,
@@ -35,6 +38,7 @@ import {
   profileLabel,
   referencedMissingProfiles,
   startOperation,
+  tomorrowPauseIso,
 } from './shared'
 
 /* ═══════════════════════ вкладка ═══════════════════════ */
@@ -66,7 +70,7 @@ export default function ProfilesTab({ compact = false }: { compact?: boolean }) 
   const groupsOf = (id: string) => config.exitGroups.filter((g) => g.memberIds.includes(id))
   const problems = (p: Profile) => {
     const s = effectiveProbe(p, rt).state
-    return p.lifecycle !== 'active' || isPaused(p) || s === 'down' || s === 'degraded' || s === 'stale' || s === 'missing' || s === 'incompatible'
+    return p.lifecycle !== 'active' || isPaused(p) || isProfileDisabled(p) || s === 'down' || s === 'degraded' || s === 'stale' || s === 'missing' || s === 'incompatible'
   }
 
   const list = visibleProfiles.filter((p) => {
@@ -226,6 +230,8 @@ function ProfileRow({ profile: p, groups, canProbe, onProbe, onOpen, compact }: 
   const life = LIFECYCLE_META[p.lifecycle]
   const probe = effectiveProbe(p, rt)
   const paused = isPaused(p)
+  const disabledProfile = isProfileDisabled(p)
+  const pauseCountdown = formatPauseCountdown(p.pausedUntil)
   const isPrimary = config.primaryProfileId === p.id
   const primarySaved = server?.primaryProfileId === p.id
   const rowProbing = probe.state === 'probing' || probe.state === 'pending'
@@ -255,10 +261,15 @@ function ProfileRow({ profile: p, groups, canProbe, onProbe, onOpen, compact }: 
             {p.xrayGroup && <StatusBadge tone="info">Авто{p.groupSize ? ` · ${p.groupSize}` : ''}</StatusBadge>}
             {primarySaved && <StatusBadge tone="ok">Основной</StatusBadge>}
             {isPrimary && !primarySaved && <StatusBadge tone="draft">Основной в черновике</StatusBadge>}
+            {paused && <StatusBadge tone="warn" icon={<PauseCircle />}>Пауза{pauseCountdown ? ` · ${pauseCountdown}` : ''}</StatusBadge>}
+            {!paused && disabledProfile && <StatusBadge tone="muted" icon={<PauseCircle />}>На паузе</StatusBadge>}
             <DraftMark change={change} />
           </span>
           <span className="block text-[11.5px] text-muted-foreground [overflow-wrap:anywhere]">
-            {profileFormatSummary(p)}{paused ? ' · На паузе' : ''}
+            {profileFormatSummary(p)}
+            {p.protocol === 'awg' && p.adapter.engine === 'awg-routehub' && (p.awgMtu != null || p.awgKeepaliveSec != null) && (
+              <> · {[p.awgMtu != null ? `MTU ${p.awgMtu}` : null, p.awgKeepaliveSec != null ? `KA ${p.awgKeepaliveSec}с` : null].filter(Boolean).join(', ')}</>
+            )}
           </span>
         </span>
         <span className="shrink-0 text-[12px]" title={probe.note}><ProbeBadge probe={probe} compact /></span>
@@ -290,10 +301,10 @@ function ProfileRow({ profile: p, groups, canProbe, onProbe, onOpen, compact }: 
             )}
             {paused && (
               <StatusBadge tone="warn" icon={<PauseCircle />}>
-                пауза до <TimeAgo at={p.pausedUntil} />
+                пауза{pauseCountdown ? ` · ${pauseCountdown}` : <> до <TimeAgo at={p.pausedUntil ?? undefined} /></>}
               </StatusBadge>
             )}
-            {!p.enabled && !paused && (
+            {disabledProfile && !paused && (
               <StatusBadge tone="muted" icon={<PauseCircle />}>
                 отключён
               </StatusBadge>
@@ -368,11 +379,14 @@ function ProfileLadder({ profile: p }: { profile: Profile }) {
 
 function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boolean }) {
   const { config, server, edit } = useDraft()
-  const { data: rt } = useRuntime()
+  const serverConfig = useServerConfig()
+  const runtime = useRuntime()
+  const rt = runtime.data
   const { data: caps } = useCaps()
   const can = useCanWrite()
   const [aliasDraft, setAliasDraft] = useState<string | null>(null)
-  const [openSetting, setOpenSetting] = useState<'alias' | 'adapter' | 'participation' | 'connection' | null>(null)
+  const [openSetting, setOpenSetting] = useState<'alias' | 'adapter' | 'participation' | 'connection' | 'awg' | null>(null)
+  const [pauseBusy, setPauseBusy] = useState(false)
   const [taskId, setTaskId] = useState<string | null>(null)
   const [measuring, setMeasuring] = useState(false)
   const measureTask = useTask(taskId)
@@ -393,6 +407,11 @@ function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boo
       .map((r) => ({ ruleId: r.id, rule: r.name, policyId: pol.id, policy: pol.name, viaPrimary: r.action.kind === 'vpn' && r.action.target.type === 'primary' })),
   )
   const paused = isPaused(p)
+  const disabledProfile = isProfileDisabled(p)
+  const isSuspended = paused || disabledProfile
+  const pauseCountdown = formatPauseCountdown(p.pausedUntil)
+  const canPauseFeature = caps?.features?.profilePause?.available !== false
+  const canAwgTuning = p.protocol === 'awg' && p.adapter.engine === 'awg-routehub' && caps?.features?.awgTuning?.available !== false && Boolean(api.updateAwgParams)
   const engineOptions = [
     { value: 'auto', label: 'Автоматически', hint: 'Проверить протокол, транспорт и установленное ядро при применении' },
     ...(rt?.engines ?? []).map((e) => ({
@@ -405,13 +424,29 @@ function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boo
   ]
   const udpTransport = p.protocol === 'awg' || p.protocol === 'hysteria2' || /QUIC|UDP/i.test(p.transport)
 
-  const setPaused = (minutes: number | null) =>
-    edit(minutes ? `Пауза профиля «${label}»` : `Профиль «${label}» снова активен`, (c) => {
+  const applyPause = async (disabled: boolean, pausedUntil: string | null, summary: string) => {
+    if (pauseBusy) return
+    if (api.setProfilePause) {
+      setPauseBusy(true)
+      try {
+        await api.setProfilePause(p.id, { disabled, pausedUntil })
+        await Promise.all([serverConfig.refetch(), runtime.refetch()])
+        toast.success(summary)
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Не удалось обновить статус паузы профиля.')
+      } finally {
+        setPauseBusy(false)
+      }
+      return
+    }
+    await edit(summary, (c) => {
       const x = c.profiles.find((q) => q.id === p.id)
       if (!x) return
-      if (minutes) x.pausedUntil = new Date(Date.now() + minutes * 60_000).toISOString()
-      else delete x.pausedUntil
+      x.disabled = disabled
+      x.enabled = !disabled
+      x.pausedUntil = pausedUntil
     })
+  }
 
   const commitAlias = () => {
     if (aliasDraft === null) return
@@ -439,9 +474,10 @@ function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boo
         </Notice>
       )}
 
-      {!p.enabled && (
-        <Notice tone="muted" title="Профиль отключён" icon={<PauseCircle />}>
-          Он остаётся в каталоге и в группах, но не используется для новых подключений. <TimeAgo at={probe.measuredAt} /> — последний замер.
+      {disabledProfile && (
+        <Notice tone="muted" title={paused ? 'Профиль на паузе' : 'Профиль отключён'} icon={<PauseCircle />}>
+          Он остаётся в каталоге и в группах, но не используется для новых подключений.
+          {pauseCountdown ? ` (${pauseCountdown})` : ''}
         </Notice>
       )}
     </>
@@ -551,50 +587,69 @@ function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boo
 
   const participation = (
     <>
-      <Section title={compact ? undefined : 'Включение и пауза'}>
-        <div className={compact ? 'divide-y' : 'divide-y overflow-hidden rounded-xl ring-1 ring-border'}>
-          <div className={compact ? 'flex flex-wrap items-center justify-between gap-2 pb-2.5' : 'flex items-center justify-between gap-3 bg-card px-3.5 py-3'}>
-            <span>
-              <span className="block text-[13.5px]">{compact ? 'Участие в маршрутизации' : 'Профиль участвует в работе'}</span>
-              {!compact && <span className="block text-[12px] text-muted-foreground">Выключенный профиль остаётся в каталоге и группах, но не используется</span>}
-            </span>
+      <Section title={compact ? undefined : 'Пауза и участие в маршрутизации'}>
+        <div className={compact ? 'space-y-3' : 'space-y-3 rounded-xl bg-card p-3.5 ring-1 ring-border'}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span className="block text-[13px] font-medium">
+                {isSuspended
+                  ? paused
+                    ? `На паузе${pauseCountdown ? ` (${pauseCountdown})` : ''}`
+                    : 'На паузе бессрочно'
+                  : 'Профиль активен'}
+              </span>
+              <span className="block text-[12px] text-muted-foreground">
+                {isSuspended
+                  ? 'Профиль остаётся в каталоге и группах, но не используется для новых соединений.'
+                  : 'Приостановите профиль временно или бессрочно без удаления из групп и правил.'}
+              </span>
+            </div>
+            {isSuspended && (
+              <WriteButton
+                size="sm"
+                disabled={pauseBusy || p.lifecycle === 'missing-upstream'}
+                reason={p.lifecycle === 'missing-upstream' ? 'Профиль исчез из подписки' : undefined}
+                onClick={() => void applyPause(false, null, `Профиль «${label}» возобновлён`)}
+              >
+                {pauseBusy ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <Play aria-hidden="true" />}
+                Возобновить
+              </WriteButton>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-border pt-2.5">
+            <span className="mr-1 text-[12px] text-muted-foreground">Пауза:</span>
             <WriteButton
               size="sm"
               variant="outline"
-              disabled={p.lifecycle === 'missing-upstream'}
-              reason="Профиль исчез из подписки — включать нечего"
-              onClick={() =>
-                edit(`${p.enabled ? 'Выключен' : 'Включён'} профиль «${label}»`, (c) => {
-                  const x = c.profiles.find((q) => q.id === p.id)
-                  if (x) x.enabled = !x.enabled
-                })
-              }
+              disabled={pauseBusy || p.lifecycle === 'missing-upstream'}
+              onClick={() => void applyPause(true, new Date(Date.now() + 15 * 60_000).toISOString(), `Профиль «${label}» на паузе (15 мин)`)}
             >
-              {p.enabled ? <PauseCircle /> : <Play />}
-              {p.enabled ? 'Отключить' : 'Включить'}
+              15 мин
             </WriteButton>
-          </div>
-          <div className={compact ? 'flex flex-wrap items-center justify-between gap-2 pt-2.5' : 'flex flex-wrap items-center justify-between gap-3 bg-card px-3.5 py-3'}>
-            <span>
-              <span className="block text-[13.5px]">Временная пауза</span>
-              {!compact && <span className="block text-[12px] text-muted-foreground">{paused ? <>Снимется автоматически <TimeAgo at={p.pausedUntil} /></> : 'Не использовать профиль ограниченное время, не выключая его в группах'}</span>}
-            </span>
-            <div className="flex flex-wrap gap-1.5">
-              {paused ? (
-                <WriteButton size="sm" variant="outline" onClick={() => setPaused(null)}>
-                  Снять паузу
-                </WriteButton>
-              ) : (
-                <>
-                  <WriteButton size="sm" variant="outline" onClick={() => setPaused(15)}>
-                    15 мин
-                  </WriteButton>
-                  <WriteButton size="sm" variant="outline" onClick={() => setPaused(60)}>
-                    1 час
-                  </WriteButton>
-                </>
-              )}
-            </div>
+            <WriteButton
+              size="sm"
+              variant="outline"
+              disabled={pauseBusy || p.lifecycle === 'missing-upstream'}
+              onClick={() => void applyPause(true, new Date(Date.now() + 60 * 60_000).toISOString(), `Профиль «${label}» на паузе (1 час)`)}
+            >
+              1 час
+            </WriteButton>
+            <WriteButton
+              size="sm"
+              variant="outline"
+              disabled={pauseBusy || p.lifecycle === 'missing-upstream'}
+              onClick={() => void applyPause(true, tomorrowPauseIso(), `Профиль «${label}» на паузе до завтра`)}
+            >
+              До завтра
+            </WriteButton>
+            <WriteButton
+              size="sm"
+              variant="outline"
+              disabled={pauseBusy || p.lifecycle === 'missing-upstream'}
+              onClick={() => void applyPause(true, null, `Профиль «${label}» поставлен на бессрочную паузу`)}
+            >
+              Бессрочно
+            </WriteButton>
           </div>
         </div>
       </Section>
@@ -612,8 +667,8 @@ function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boo
         ) : (
           <WriteButton
             variant="outline"
-            disabled={!p.enabled}
-            reason="Отключённый профиль не может быть основным"
+            disabled={isSuspended}
+            reason="Приостановленный профиль не может быть основным"
             onClick={() => edit(`Основной профиль: «${label}»`, (c) => void (c.primaryProfileId = p.id))}
           >
             <Star /> Сделать основным
@@ -695,14 +750,14 @@ function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boo
 
   if (!compact) return (
     <div className="space-y-7">
-      {notices}{state}{host}{adapter}{name}{participation}{primary}{usage}{coverage}{trace}
+      {notices}{state}{host}{canAwgTuning && <Section title="Параметры AWG (MTU / Keepalive)"><Panel className="p-3.5"><AwgParamsEditor key={`${p.id}-${p.awgMtu ?? ''}-${p.awgKeepaliveSec ?? ''}`} profile={p} /></Panel></Section>}{adapter}{name}{canPauseFeature && participation}{primary}{usage}{coverage}{trace}
     </div>
   )
 
   const availability = probe.state === 'incompatible' ? 'Профиль несовместим с ядром'
     : p.lifecycle === 'missing-upstream' ? 'Профиль исчез из подписки'
     : paused ? 'Профиль на паузе'
-    : !p.enabled ? 'Профиль отключён'
+    : disabledProfile ? 'Профиль на паузе бессрочно'
     : rt?.engines.some((engine) => engine.id === p.adapter.engine && !engine.installed) ? 'Ядро не установлено'
     : undefined
   const persisted = server?.profiles.some((item) => item.id === p.id)
@@ -727,10 +782,12 @@ function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boo
           {probe.state === 'stale' && <span className="text-xs text-warn">Замер устарел</span>}
           {primarySaved && <StatusBadge tone="ok">Основной</StatusBadge>}
           {primaryInDraft && <StatusBadge tone="draft">Основной в черновике</StatusBadge>}
+          {paused && <StatusBadge tone="warn" icon={<PauseCircle />}>Пауза{pauseCountdown ? ` · ${pauseCountdown}` : ''}</StatusBadge>}
+          {!paused && disabledProfile && <StatusBadge tone="muted" icon={<PauseCircle />}>Пауза бессрочно</StatusBadge>}
           {!!change && <StatusBadge tone="draft">Черновик</StatusBadge>}
         </div>
         {probe.note && <p className="text-xs text-muted-foreground">{probe.note}</p>}
-        {availability && <p className="text-xs text-muted-foreground">{availability}{paused && <> до <TimeAgo at={p.pausedUntil} /></>}</p>}
+        {availability && <p className="text-xs text-muted-foreground">{availability}{paused && pauseCountdown ? ` (${pauseCountdown})` : ''}</p>}
         {p.lifecycle === 'ambiguous-replacement' && <p className="text-xs text-warn">Выберите замену в предпросмотре подписки.</p>}
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="outline" className="min-h-8" disabled={!persisted || !!availability || measuringNow} onClick={() => void measure()}>
@@ -740,7 +797,12 @@ function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boo
           {!isPrimary && <WriteButton size="sm" className="min-h-8" disabled={!!availability} reason={availability}
             onClick={() => edit(`Основной профиль: «${label}»`, (current) => void (current.primaryProfileId = p.id))}
           ><Star aria-hidden="true" /> Сделать основным</WriteButton>}
-          {paused && <WriteButton variant="outline" size="sm" className="min-h-8" onClick={() => setPaused(null)}>Снять паузу</WriteButton>}
+          {canPauseFeature && isSuspended && (
+            <WriteButton size="sm" variant="outline" className="min-h-8" disabled={pauseBusy} onClick={() => void applyPause(false, null, `Профиль «${label}» возобновлён`)}>
+              {pauseBusy ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <Play aria-hidden="true" />}
+              Возобновить
+            </WriteButton>
+          )}
         </div>
         {!persisted && <p className="text-xs text-muted-foreground">Измерение доступно после применения профиля.</p>}
       </Panel>
@@ -749,6 +811,18 @@ function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boo
         <ExitSettingRow label="Псевдоним" value={p.alias || 'Не задан'} open={can && openSetting === 'alias'} onToggle={() => toggleSetting('alias')}>
           {name}
         </ExitSettingRow>
+        {canAwgTuning && <ExitSettingRow
+          label="Параметры AWG (MTU / Keepalive)"
+          value={
+            p.awgMtu != null || p.awgKeepaliveSec != null
+              ? [p.awgMtu != null ? `MTU ${p.awgMtu}` : null, p.awgKeepaliveSec != null ? `Keepalive ${p.awgKeepaliveSec} с` : null].filter(Boolean).join(' · ')
+              : 'По умолчанию'
+          }
+          open={can && openSetting === 'awg'}
+          onToggle={() => toggleSetting('awg')}
+        >
+          <AwgParamsEditor key={`${p.id}-${p.awgMtu ?? ''}-${p.awgKeepaliveSec ?? ''}`} profile={p} />
+        </ExitSettingRow>}
         {persisted && p.origin.type !== 'subscription' && api.replaceProfileConnection && <ExitSettingRow
           label="Параметры подключения"
           value={profileFormatLabel(p)}
@@ -765,9 +839,9 @@ function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boo
         >
           {adapter}
         </ExitSettingRow>}
-        {caps?.features?.profilePause?.available !== false && <ExitSettingRow
-          label="Включение и пауза"
-          value={<>{p.enabled ? 'Включён' : 'Отключён'}{paused && <> · пауза <TimeAgo at={p.pausedUntil} /></>}</>}
+        {canPauseFeature && <ExitSettingRow
+          label="Пауза профиля"
+          value={isSuspended ? (paused ? `Пауза · ${pauseCountdown ?? 'временно'}` : 'Пауза бессрочно') : 'Активен'}
           open={can && openSetting === 'participation'}
           onToggle={() => toggleSetting('participation')}
         >

@@ -238,6 +238,7 @@ fn compile_with_assets(
         json!({"tag":"local-socks","listen":"127.0.0.1","port":plan.socks_port,
         "protocol":"socks","settings":{"auth":"noauth","udp":true,"ip":"127.0.0.1"}}),
     ];
+    let mut lan_inbound_tags: Vec<String> = Vec::new();
     if lan {
         let capture = plan
             .transparent
@@ -254,20 +255,45 @@ fn compile_with_assets(
             "streamSettings":{"sockopt":{"tproxy":mode}},
             "sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}),
         );
+        lan_inbound_tags.push("lan-transparent".to_owned());
+        // Critic B5: Emit ONE dokodemo-door inbound per enabled extra segment bound strictly
+        // to that segment's router_ip (NEVER 0.0.0.0!). Extra segments are only supported in
+        // redirect-tcp mode; do not emit dead per-segment inbounds in tproxy mode.
+        if capture.mode == "redirect-tcp" {
+            for seg in plan.extra_segments.iter().filter(|s| s.enabled) {
+                let tag = format!("lan-transparent-{}", seg.iface);
+                inbounds.push(
+                    json!({"tag":tag,"listen":seg.router_ip,"port":capture.port,
+                    "protocol":"dokodemo-door","settings":{"network":network,"followRedirect":true},
+                    "streamSettings":{"sockopt":{"tproxy":mode}},
+                    "sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}),
+                );
+                lan_inbound_tags.push(tag);
+            }
+        }
     }
-    let mut rules =
-        policy.xray_rules_with_assets(if lan { "lan-transparent" } else { "" }, file_name);
+    let emitted_outbounds: HashSet<String> = outbounds
+        .iter()
+        .filter_map(|o| o.get("tag").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    let tag_refs: Vec<&str> = lan_inbound_tags.iter().map(String::as_str).collect();
+    let mut rules = policy.xray_rules_with_inbounds(&tag_refs, file_name);
     for rule in &mut rules {
         if let Some(tag) = rule
             .get("outboundTag")
             .and_then(Value::as_str)
-            .and_then(|id| groups.get(id))
+            .map(str::to_owned)
         {
-            let object = rule
-                .as_object_mut()
-                .context("правило Xray должно быть объектом")?;
-            object.remove("outboundTag");
-            object.insert("balancerTag".into(), json!(tag));
+            if let Some(balancer) = groups.get(&tag) {
+                let object = rule
+                    .as_object_mut()
+                    .context("правило Xray должно быть объектом")?;
+                object.remove("outboundTag");
+                object.insert("balancerTag".into(), json!(balancer));
+            } else if !emitted_outbounds.contains(&tag) {
+                // Critic M2 defense-in-depth: never emit a dangling outboundTag.
+                rule["outboundTag"] = json!("@block");
+            }
         }
     }
     let mut result = json!({"log":{"loglevel":"warning"},"inbounds":inbounds,"outbounds":outbounds,
@@ -393,10 +419,27 @@ struct AssetFiles {
     versions: Vec<(String, String)>,
 }
 
+pub fn set_access_log(config: &mut Value, path: &Path) {
+    if let Some(log) = config.get_mut("log").and_then(Value::as_object_mut) {
+        log.insert("access".into(), json!(path.to_string_lossy()));
+    } else {
+        config["log"] = json!({"loglevel":"warning","access":path.to_string_lossy()});
+    }
+}
+
+fn config_has_access_log(config: &Value) -> bool {
+    config
+        .get("log")
+        .and_then(|log| log.get("access"))
+        .and_then(Value::as_str)
+        .is_some_and(|path| !path.is_empty() && path != "none")
+}
+
 pub struct ConfigFile {
     file: OwnedFile,
     assets: Option<Arc<AssetFiles>>,
     non_rule_digest: Option<[u8; 32]>,
+    has_access_log: bool,
 }
 
 impl RuntimeConfig {
@@ -426,6 +469,7 @@ impl RuntimeConfig {
             file: OwnedFile::Temp(write_private(&self.json, root)?),
             assets,
             non_rule_digest: non_rule_digest(&self.json)?,
+            has_access_log: config_has_access_log(&self.json),
         })
     }
 }
@@ -452,6 +496,7 @@ impl ConfigFile {
         let file = File::open(&config_path)?;
         let json: Value = serde_json::from_reader(std::io::BufReader::new(file))?;
         let non_rule_digest = non_rule_digest(&json)?;
+        let has_access_log = config_has_access_log(&json);
         let assets = assets_dir.map(|(dir, versions)| {
             Arc::new(AssetFiles {
                 dir: OwnedDir::Adopted(dir),
@@ -462,7 +507,12 @@ impl ConfigFile {
             file: OwnedFile::Adopted(config_path),
             assets,
             non_rule_digest,
+            has_access_log,
         })
+    }
+
+    pub fn has_access_log(&self) -> bool {
+        self.has_access_log
     }
 
     pub fn assets_handoff(&self) -> Option<(PathBuf, Vec<(String, String)>)> {
@@ -500,6 +550,7 @@ pub fn private_config(value: &Value) -> Result<ConfigFile> {
         file: OwnedFile::Temp(write_private(value, &std::env::temp_dir())?),
         assets: None,
         non_rule_digest: None,
+        has_access_log: config_has_access_log(value),
     })
 }
 
@@ -531,6 +582,7 @@ pub fn private_copy(previous: &ConfigFile) -> Result<ConfigFile> {
         file: OwnedFile::Temp(file),
         assets: previous.assets.clone(),
         non_rule_digest: previous.non_rule_digest,
+        has_access_log: previous.has_access_log,
     })
 }
 
@@ -892,6 +944,7 @@ mod tests {
                 versions: vec![("rkn".into(), "aaa".into())],
             })),
             non_rule_digest: non_rule_digest(&cfg1).unwrap(),
+            has_access_log: false,
         };
         let f2 = ConfigFile {
             file: OwnedFile::Temp(write_private(&cfg2, dir.path()).unwrap()),
@@ -900,11 +953,13 @@ mod tests {
                 versions: vec![("rkn".into(), "bbb".into())],
             })),
             non_rule_digest: non_rule_digest(&cfg2).unwrap(),
+            has_access_log: false,
         };
         let f3 = ConfigFile {
             file: OwnedFile::Temp(write_private(&cfg3, dir.path()).unwrap()),
             assets: None,
             non_rule_digest: non_rule_digest(&cfg3).unwrap(),
+            has_access_log: false,
         };
         assert!(f1.changes_only_rules(&f2));
         assert_ne!(f1.fingerprint().unwrap(), f2.fingerprint().unwrap());
@@ -987,5 +1042,120 @@ mod tests {
         );
         // Prevent Adopted drop from trying to delete api_dir before tempdir cleans up
         let _ = engine.into_handoff();
+    }
+
+    #[test]
+    fn multi_segment_emits_per_segment_dokodemo_door_strictly_bound_to_router_ip() {
+        use crate::config::{ExtraLanSegment, Transparent};
+
+        let mut plan = Plan {
+            panel_host: "192.168.1.1".into(),
+            panel_network: "192.168.1.0/24".into(),
+            transparent: Some(Transparent {
+                interface: "br0".into(),
+                source: "192.168.1.0/24".into(),
+                port: 18954,
+                mode: "redirect-tcp".into(),
+            }),
+            extra_segments: vec![
+                ExtraLanSegment {
+                    iface: "br2".into(),
+                    cidr: "192.168.2.0/24".into(),
+                    router_ip: "192.168.2.1".into(),
+                    enabled: true,
+                },
+                ExtraLanSegment {
+                    iface: "br3".into(),
+                    cidr: "192.168.3.0/24".into(),
+                    router_ip: "192.168.3.1".into(),
+                    enabled: false,
+                },
+            ],
+            ..Plan::default()
+        };
+        let geo = GeoCache::default();
+        plan.normalize(&geo).unwrap();
+        let policy = plan.policy(true, None, &geo).unwrap();
+        let cfg = compile(&plan, true, &policy, &HashMap::new()).unwrap();
+        let inbounds = cfg["inbounds"].as_array().unwrap();
+
+        let br0 = inbounds
+            .iter()
+            .find(|i| i["tag"] == "lan-transparent")
+            .unwrap();
+        assert_eq!(br0["listen"], "192.168.1.1");
+
+        let br2 = inbounds
+            .iter()
+            .find(|i| i["tag"] == "lan-transparent-br2")
+            .unwrap();
+        assert_eq!(br2["listen"], "192.168.2.1");
+        assert_eq!(br2["port"], 18954);
+        assert_eq!(br2["protocol"], "dokodemo-door");
+
+        // Disabled br3 must NOT emit an inbound, and NO inbound may bind 0.0.0.0.
+        assert!(!inbounds.iter().any(|i| i["tag"] == "lan-transparent-br3"));
+        assert!(!inbounds.iter().any(|i| i["listen"] == "0.0.0.0"));
+
+        // TPROXY mode must NOT emit dead per-segment dokodemo-door inbounds.
+        plan.transparent.as_mut().unwrap().mode = "tproxy".into();
+        let tproxy_policy = plan.policy(true, None, &geo).unwrap();
+        let tproxy_cfg = compile(&plan, true, &tproxy_policy, &HashMap::new()).unwrap();
+        let tproxy_inbounds = tproxy_cfg["inbounds"].as_array().unwrap();
+        assert!(
+            tproxy_inbounds
+                .iter()
+                .any(|i| i["tag"] == "lan-transparent")
+        );
+        assert!(
+            !tproxy_inbounds
+                .iter()
+                .any(|i| i["tag"] == "lan-transparent-br2"),
+            "tproxy mode must not emit dead per-segment inbound"
+        );
+    }
+
+    #[test]
+    fn access_log_flag_detected_on_adopt_and_paused_profile_maps_to_block() {
+        use crate::runtime::Selected;
+        use routehub_policy::Rule;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut plan = Plan {
+            default_target: "direct".into(),
+            profiles: vec![Profile {
+                id: "vpn-1".into(),
+                protocol: "vless".into(),
+                uri: "vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443".into(),
+                disabled: true,
+                ..Default::default()
+            }],
+            rules: vec![Rule {
+                name: "Blocked via paused".into(),
+                domain: "example.com".into(),
+                target: "vpn-1".into(),
+                ..Default::default()
+            }],
+            ..Plan::default()
+        };
+        let geo = GeoCache::default();
+        plan.normalize(&geo).unwrap();
+        let selected = Selected {
+            vpn: true,
+            profile: "vpn-1".into(),
+            ..Default::default()
+        };
+        let applied = selected.apply_with_groups(plan, &HashMap::new());
+        assert_eq!(applied.rules[0].target, "@block");
+        assert!(applied.health_target.is_empty());
+
+        let policy = applied.policy(false, None, &geo).unwrap();
+        let mut rt = compile_runtime(&applied, false, &policy, &HashMap::new(), &geo).unwrap();
+        let without_log = rt.write(dir.path(), &geo, None).unwrap();
+        assert!(!without_log.has_access_log());
+
+        set_access_log(&mut rt.json, &dir.path().join("xray-access.log"));
+        let with_log = rt.write(dir.path(), &geo, None).unwrap();
+        assert!(with_log.has_access_log());
     }
 }

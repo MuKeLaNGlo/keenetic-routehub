@@ -10,6 +10,8 @@ import type {
   AlertTestResult,
   ApplyPlan,
   ApplyResult,
+  AwgParamsResponse,
+  AwgParamsUpdate,
   ChangeTopic,
   CheckComparison,
   Config,
@@ -21,17 +23,25 @@ import type {
   EncryptedBackupRestoreRequest,
   EncryptedBackupRestoreResult,
   EntityChange,
+  ExtraLanSegment,
+  ExtraSegmentsResponse,
   GeoSource,
   GeoSourceInput,
   GeoUpdateResult,
+  HitLogEntry,
+  HitLogQuery,
+  HitLogResponse,
   JournalEvent,
   ProfileImportCandidate,
+  ProfilePauseResponse,
+  ProfilePauseUpdate,
   Revision,
   RouteHubApi,
   RouterResources,
   RuleImportPreview,
   RuleImportRow,
   Runtime,
+  SaveExtraSegmentsResponse,
   ServiceCheckItem,
   StorageCleanupRequest,
   StorageCleanupResult,
@@ -50,6 +60,7 @@ import type {
   Task,
   TaskKind,
   TaskStep,
+  TproxyProbe,
   TraceQuery,
   UpdateComponent,
   UpdateInfo,
@@ -70,8 +81,10 @@ import {
   seedConfig,
   seedDnsLog,
   seedEvents,
+  seedExtraSegments,
   seedFlows,
   seedGeo,
+  seedHitLog,
   seedRevisions,
   seedRouterResources,
   seedRuntime,
@@ -81,6 +94,7 @@ import {
   seedSystemStorage,
   seedSystemUpdate,
   seedTopology,
+  seedTproxyProbe,
   seedUpdates,
   seedVpnHistory,
 } from './seed'
@@ -102,6 +116,9 @@ interface ServerState {
   systemStorage: SystemStorageReport
   systemUpdateStartedAt: string
   dnsLog: DnsLogEntry[]
+  hitLog: HitLogEntry[]
+  extraSegments: ExtraLanSegment[]
+  tproxyProbe: TproxyProbe
   alerts: AlertSettings
   flags: ScenarioFlags
   /** Config to restore if a trial expires. */
@@ -136,6 +153,9 @@ function fresh(): ServerState {
     systemStorage: seedSystemStorage(),
     systemUpdateStartedAt: new Date(Date.now() - 3 * 86_400_000).toISOString(),
     dnsLog: seedDnsLog(),
+    hitLog: seedHitLog(),
+    extraSegments: seedExtraSegments(),
+    tproxyProbe: seedTproxyProbe(),
     alerts: seedAlertSettings(),
     flags: { ...DEFAULT_FLAGS },
     trialPrev: null,
@@ -600,6 +620,124 @@ export class MockRouteHub implements RouteHubApi {
     this.save()
     return { cleared: true }
   }
+  async getHitLog(params?: HitLogQuery): Promise<HitLogResponse> {
+    await this.latency(60, 140)
+    if (!Array.isArray(this.s.hitLog)) this.s.hitLog = seedHitLog()
+    const limit = params?.limit && params.limit > 0 ? params.limit : 200
+    const search = params?.search?.trim().toLowerCase() ?? ''
+    const action = params?.action || ''
+    const device = params?.device?.trim().toLowerCase() ?? ''
+    const entries = this.s.hitLog
+      .filter((entry) => {
+        if (action && entry.action !== action) return false
+        if (device) {
+          const matchesDevice = entry.deviceId?.toLowerCase() === device
+            || entry.clientIp.toLowerCase() === device
+            || entry.deviceName?.toLowerCase().includes(device)
+          if (!matchesDevice) return false
+        }
+        if (search) {
+          const hay = `${entry.domain} ${entry.clientIp} ${entry.deviceName ?? ''} ${entry.outboundTag} ${entry.matchedRuleName ?? ''}`.toLowerCase()
+          if (!hay.includes(search)) return false
+        }
+        return true
+      })
+      .slice(0, limit)
+    return {
+      enabled: true,
+      pendingRestart: false,
+      entries: clone(entries),
+    }
+  }
+  async clearHitLog(): Promise<{ cleared: number }> {
+    await this.latency(90, 180)
+    this.requireWrite()
+    const cleared = Array.isArray(this.s.hitLog) ? this.s.hitLog.length : 0
+    this.s.hitLog = []
+    this.save()
+    return { cleared }
+  }
+  async updateAwgParams(profileId: string, params: AwgParamsUpdate): Promise<AwgParamsResponse> {
+    await this.latency(140, 260)
+    this.requireWrite()
+    const profile = this.s.config.profiles.find((p) => p.id === profileId)
+    if (!profile) throw new Error('Профиль не найден.')
+    if (profile.protocol !== 'awg' || profile.adapter.engine !== 'awg-routehub') {
+      throw new Error('Параметры MTU и Keepalive доступны только для управляемых профилей AmneziaWG (RouteHub).')
+    }
+    if (params.mtu !== undefined && params.mtu !== null && (!Number.isInteger(params.mtu) || params.mtu < 576 || params.mtu > 1500)) {
+      throw new Error('MTU должен быть целым числом от 576 до 1500.')
+    }
+    if (params.keepaliveSec !== undefined && params.keepaliveSec !== null && (!Number.isInteger(params.keepaliveSec) || params.keepaliveSec < 0 || params.keepaliveSec > 3600)) {
+      throw new Error('Keepalive должен быть целым числом от 0 до 3600 секунд.')
+    }
+    const next = clone(this.s.config)
+    const target = next.profiles.find((p) => p.id === profileId)!
+    target.awgMtu = params.mtu ?? null
+    target.awgKeepaliveSec = params.keepaliveSec ?? null
+    this.commit(next, 'Панель · AWG параметры', `AWG «${target.alias ?? target.name}»: MTU/Keepalive`, 'ok', true)
+    return {
+      ok: true,
+      revision: String(this.s.config.revision),
+      mtu: target.awgMtu ?? null,
+      keepaliveSec: target.awgKeepaliveSec ?? null,
+    }
+  }
+  async setProfilePause(profileId: string, params: ProfilePauseUpdate): Promise<ProfilePauseResponse> {
+    await this.latency(120, 240)
+    this.requireWrite()
+    const profile = this.s.config.profiles.find((p) => p.id === profileId)
+    if (!profile) throw new Error('Профиль не найден.')
+    const next = clone(this.s.config)
+    const target = next.profiles.find((p) => p.id === profileId)!
+    target.disabled = Boolean(params.disabled)
+    target.enabled = !params.disabled
+    target.pausedUntil = params.disabled ? (params.pausedUntil ?? null) : null
+    const label = target.alias ?? target.name
+    this.commit(next, 'Панель · пауза профиля', params.disabled ? `Пауза профиля «${label}»` : `Возобновлён профиль «${label}»`, 'ok', true)
+    return {
+      ok: true,
+      revision: String(this.s.config.revision),
+      disabled: target.disabled,
+      pausedUntil: target.pausedUntil ?? null,
+    }
+  }
+  async getExtraSegments(): Promise<ExtraSegmentsResponse> {
+    await this.latency(80, 160)
+    if (!Array.isArray(this.s.extraSegments)) this.s.extraSegments = seedExtraSegments()
+    if (!this.s.tproxyProbe) this.s.tproxyProbe = seedTproxyProbe()
+    return {
+      segments: clone(this.s.extraSegments),
+      tproxy: clone(this.s.tproxyProbe),
+    }
+  }
+  async saveExtraSegments(segments: ExtraLanSegment[]): Promise<SaveExtraSegmentsResponse> {
+    await this.latency(150, 280)
+    this.requireWrite()
+    this.s.extraSegments = clone(segments)
+    if (!this.s.tproxyProbe) this.s.tproxyProbe = seedTproxyProbe()
+    this.event({
+      type: 'apply',
+      severity: 'ok',
+      object: { kind: 'component', name: 'Дополнительные сегменты LAN' },
+      title: `Сохранены дополнительные сегменты (${segments.filter((s) => s.enabled).length} активных)`,
+    })
+    this.emit('topology')
+    return {
+      ok: true,
+      revision: String(this.s.config.revision),
+      segments: clone(this.s.extraSegments),
+      tproxy: clone(this.s.tproxyProbe),
+    }
+  }
+  async probeTproxy(): Promise<TproxyProbe> {
+    await this.latency(220, 420)
+    this.requireWrite()
+    const base = this.s.tproxyProbe ?? seedTproxyProbe()
+    this.s.tproxyProbe = { ...base, checkedAt: new Date().toISOString() }
+    this.save()
+    return clone(this.s.tproxyProbe)
+  }
   async getTasks() {
     return clone(this.s.tasks)
   }
@@ -916,6 +1054,9 @@ export class MockRouteHub implements RouteHubApi {
       lists: policy?.blocklists ?? [],
       exceptions: policy?.exceptions ?? [],
       rewrites: policy?.rewrites ?? [],
+      viaVpn: policy?.viaVpn,
+      fallbackDirect: policy?.fallbackDirect,
+      vpnFallbackCount: policy ? this.s.runtime.dns[policy.id]?.vpnFallbackCount : undefined,
       enabled: policy?.managed ?? true,
       blocklistEntries: entries,
       sampleBlocked: true,

@@ -1,7 +1,10 @@
 use std::{
     collections::{HashMap, VecDeque},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
+    sync::{
+        Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -31,7 +34,11 @@ use tokio_rustls::{
     rustls::{ClientConfig, RootCertStore, crypto::ring, pki_types::ServerName, version},
 };
 
-use super::settings::{Blocklist, Ipv6GuardMode, RewriteMatch, Settings, canonical_name};
+use super::settings::{
+    BOOTSTRAP_HOSTS, Blocklist, Ipv6GuardMode, RewriteMatch, Settings, bootstrap_ip_for_host,
+    canonical_name,
+};
+use crate::vpn_health::SocksFallback;
 
 #[derive(Clone)]
 pub struct LivePolicy {
@@ -375,9 +382,13 @@ fn build_rewrite_reply(request: &Message, question: &Query, ip: IpAddr) -> Messa
     reply
 }
 
+type VpnHttpCacheKey = (SocketAddrV4, String, String);
+
 pub(super) struct Exchange {
     pub http: reqwest::Client,
     tls: TlsConnector,
+    vpn_http: Mutex<Option<(VpnHttpCacheKey, reqwest::Client)>>,
+    last_fallback_warn: Mutex<Option<Instant>>,
 }
 
 pub(super) fn parse_plain_target(endpoint: &str) -> Result<SocketAddr> {
@@ -402,6 +413,81 @@ fn parse_dot_target(endpoint: &str) -> Result<(String, u16)> {
     Ok((host.to_owned(), port.parse::<u16>()?))
 }
 
+async fn socks5_connect(
+    socks: &SocksFallback,
+    target_ip: IpAddr,
+    target_port: u16,
+) -> Result<TcpStream> {
+    let mut stream = TcpStream::connect(socks.address).await?;
+    let user = socks.user.as_bytes();
+    let pass = socks.password.as_bytes();
+    ensure!(
+        !user.is_empty() && user.len() <= 255 && !pass.is_empty() && pass.len() <= 255,
+        "некорректные учётные данные SOCKS5"
+    );
+    // Greeting: SOCKS5, 1 method, username/password (0x02)
+    stream.write_all(&[0x05, 0x01, 0x02]).await?;
+    let mut greeting = [0u8; 2];
+    stream.read_exact(&mut greeting).await?;
+    ensure!(
+        greeting == [0x05, 0x02],
+        "SOCKS5-прокси отклонил метод аутентификации"
+    );
+    // RFC 1929 username/password subnegotiation
+    let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
+    auth.push(0x01);
+    auth.push(user.len() as u8);
+    auth.extend_from_slice(user);
+    auth.push(pass.len() as u8);
+    auth.extend_from_slice(pass);
+    stream.write_all(&auth).await?;
+    let mut auth_reply = [0u8; 2];
+    stream.read_exact(&mut auth_reply).await?;
+    ensure!(
+        auth_reply == [0x01, 0x00],
+        "SOCKS5-прокси отклонил учётные данные"
+    );
+    // SOCKS5 CONNECT to literal IPv4/IPv6 (never invokes system DNS)
+    let mut req = Vec::with_capacity(22);
+    req.extend_from_slice(&[0x05, 0x01, 0x00]);
+    match target_ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            req.push(0x01);
+            req.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            req.push(0x04);
+            req.extend_from_slice(&ip.octets());
+        }
+    }
+    req.extend_from_slice(&target_port.to_be_bytes());
+    stream.write_all(&req).await?;
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).await?;
+    ensure!(
+        header[0] == 0x05 && header[1] == 0x00,
+        "SOCKS5 CONNECT отклонён (код {})",
+        header[1]
+    );
+    match header[3] {
+        0x01 => {
+            let mut skip = [0u8; 6];
+            stream.read_exact(&mut skip).await?;
+        }
+        0x03 => {
+            let len = stream.read_u8().await? as usize;
+            let mut skip = vec![0u8; len + 2];
+            stream.read_exact(&mut skip).await?;
+        }
+        0x04 => {
+            let mut skip = [0u8; 18];
+            stream.read_exact(&mut skip).await?;
+        }
+        _ => return Err(anyhow!("некорректный ответ SOCKS5")),
+    }
+    Ok(stream)
+}
+
 impl Exchange {
     pub fn new() -> Result<Self> {
         let http = reqwest::Client::builder()
@@ -419,7 +505,170 @@ impl Exchange {
         Ok(Self {
             http,
             tls: TlsConnector::from(Arc::new(tls)),
+            vpn_http: Mutex::new(None),
+            last_fallback_warn: Mutex::new(None),
         })
+    }
+
+    fn vpn_http_client(&self, socks: &SocksFallback) -> Result<reqwest::Client> {
+        let key = (socks.address, socks.user.clone(), socks.password.clone());
+        let mut guard = self
+            .vpn_http
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_key, client)) = guard.as_ref()
+            && *cached_key == key
+        {
+            return Ok(client.clone());
+        }
+        let proxy_url = socks.proxy_url()?;
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .proxy(reqwest::Proxy::all(proxy_url)?)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(2)
+            .min_tls_version(reqwest::tls::Version::TLS_1_2);
+        for (host, octets) in BOOTSTRAP_HOSTS {
+            builder = builder.resolve(
+                host,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), 443),
+            );
+        }
+        let client = builder.build()?;
+        *guard = Some((key, client.clone()));
+        Ok(client)
+    }
+
+    async fn send_doh(
+        &self,
+        client: &reqwest::Client,
+        endpoint: &str,
+        wire: Vec<u8>,
+    ) -> Result<Message> {
+        let mut response = client
+            .post(endpoint)
+            .header(reqwest::header::ACCEPT, DNS_MEDIA_TYPE)
+            .header(reqwest::header::CONTENT_TYPE, DNS_MEDIA_TYPE)
+            .body(wire)
+            .send()
+            .await?;
+        let content = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case(DNS_MEDIA_TYPE));
+        ensure!(
+            response.status() == reqwest::StatusCode::OK && content,
+            "сервер DoH не вернул DNS-сообщение"
+        );
+        ensure!(
+            response
+                .content_length()
+                .is_none_or(|size| size <= WIRE_LIMIT as u64),
+            "некорректный размер сообщения DoH"
+        );
+        let mut reply_wire = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                chunk.len() <= WIRE_LIMIT - reply_wire.len(),
+                "некорректный размер сообщения DoH"
+            );
+            reply_wire.extend_from_slice(&chunk);
+        }
+        Ok(Message::from_vec(&reply_wire)?)
+    }
+
+    pub async fn send_via_vpn(
+        &self,
+        protocol: &str,
+        endpoint: &str,
+        question: &Message,
+        socks: &SocksFallback,
+    ) -> Result<Message> {
+        let id = if protocol == "doh" { 0 } else { random_id()? };
+        let mut out = question.clone();
+        out.metadata.id = id;
+        let wire = out.to_vec()?;
+        let reply = match protocol {
+            "plain" => {
+                let target = parse_plain_target(endpoint)?;
+                let mut stream = socks5_connect(socks, target.ip(), target.port()).await?;
+                stream_exchange(&mut stream, &wire).await?
+            }
+            "dot" => {
+                let (host, port) = parse_dot_target(endpoint)?;
+                let target_ip = host
+                    .parse::<IpAddr>()
+                    .ok()
+                    .or_else(|| bootstrap_ip_for_host(&host))
+                    .ok_or_else(|| {
+                        anyhow!("для DoT через VPN требуется IP или известный bootstrap IP")
+                    })?;
+                let connection = socks5_connect(socks, target_ip, port).await?;
+                let mut secured = self
+                    .tls
+                    .connect(ServerName::try_from(host)?, connection)
+                    .await?;
+                stream_exchange(&mut secured, &wire).await?
+            }
+            "doh" => {
+                let client = self.vpn_http_client(socks)?;
+                self.send_doh(&client, endpoint, wire).await?
+            }
+            _ => return Err(anyhow!("неизвестный протокол DNS")),
+        };
+        checked(question, reply, id, false)
+    }
+
+    pub async fn send_with_policy(
+        &self,
+        settings: &Settings,
+        endpoint: &str,
+        question: &Message,
+        socks: Option<&SocksFallback>,
+        fallback_counter: Option<&AtomicU64>,
+    ) -> Result<Message> {
+        if !settings.via_vpn {
+            return self.send(&settings.protocol, endpoint, question).await;
+        }
+        let vpn_err = match socks {
+            Some(socks) => match self
+                .send_via_vpn(&settings.protocol, endpoint, question, socks)
+                .await
+            {
+                Ok(answer) => return Ok(answer),
+                Err(err) => err,
+            },
+            None => anyhow!("VPN-канал недоступен для DNS"),
+        };
+        if settings.fallback_direct {
+            if let Some(counter) = fallback_counter {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            let should_log = {
+                let mut last = self
+                    .last_fallback_warn
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let now = Instant::now();
+                if last.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= Duration::from_secs(60)
+                }) {
+                    *last = Some(now);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_log {
+                eprintln!(
+                    "DNS via VPN failed ({vpn_err}); falling back to direct upstream {endpoint}"
+                );
+            }
+            return self.send(&settings.protocol, endpoint, question).await;
+        }
+        Err(vpn_err)
     }
 
     pub async fn send(
@@ -445,41 +694,7 @@ impl Exchange {
                     .await?;
                 stream_exchange(&mut secured, &wire).await?
             }
-            "doh" => {
-                let mut response = self
-                    .http
-                    .post(endpoint)
-                    .header(reqwest::header::ACCEPT, DNS_MEDIA_TYPE)
-                    .header(reqwest::header::CONTENT_TYPE, DNS_MEDIA_TYPE)
-                    .body(wire)
-                    .send()
-                    .await?;
-                let content = response
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.split(';').next())
-                    .is_some_and(|value| value.trim().eq_ignore_ascii_case(DNS_MEDIA_TYPE));
-                ensure!(
-                    response.status() == reqwest::StatusCode::OK && content,
-                    "сервер DoH не вернул DNS-сообщение"
-                );
-                ensure!(
-                    response
-                        .content_length()
-                        .is_none_or(|size| size <= WIRE_LIMIT as u64),
-                    "некорректный размер сообщения DoH"
-                );
-                let mut wire = Vec::new();
-                while let Some(chunk) = response.chunk().await? {
-                    ensure!(
-                        chunk.len() <= WIRE_LIMIT - wire.len(),
-                        "некорректный размер сообщения DoH"
-                    );
-                    wire.extend_from_slice(&chunk);
-                }
-                Message::from_vec(&wire)?
-            }
+            "doh" => self.send_doh(&self.http, endpoint, wire).await?,
             _ => return Err(anyhow!("неизвестный протокол DNS")),
         };
         checked(question, reply, id, false)
@@ -877,14 +1092,15 @@ impl HealthTracker {
 
 async fn probe_single_upstream(
     exchange: &Exchange,
-    protocol: &str,
+    settings: &Settings,
     endpoint: &str,
     question: &Message,
+    socks: Option<&SocksFallback>,
 ) -> Result<u64, String> {
     let started = Instant::now();
     match timeout(
         Duration::from_secs(3),
-        exchange.send(protocol, endpoint, question),
+        exchange.send_with_policy(settings, endpoint, question, socks, None),
     )
     .await
     {
@@ -898,13 +1114,14 @@ async fn probe_single_upstream(
 pub(super) async fn probe_upstream_health(
     exchange: &Exchange,
     settings: &Settings,
+    socks: Option<&SocksFallback>,
 ) -> HealthTracker {
     let mut tracker = HealthTracker::default();
     let Ok(question) = test_query() else {
         return tracker;
     };
     let now = Instant::now();
-    match probe_single_upstream(exchange, &settings.protocol, &settings.primary, &question).await {
+    match probe_single_upstream(exchange, settings, &settings.primary, &question, socks).await {
         Ok(ms) => {
             tracker.primary.record_success(ms);
             tracker.active = ActiveUpstream::Primary;
@@ -915,8 +1132,7 @@ pub(super) async fn probe_upstream_health(
         }
     }
     if !settings.secondary.is_empty() {
-        match probe_single_upstream(exchange, &settings.protocol, &settings.secondary, &question)
-            .await
+        match probe_single_upstream(exchange, settings, &settings.secondary, &question, socks).await
         {
             Ok(ms) => {
                 tracker.secondary.record_success(ms);
@@ -1102,10 +1318,22 @@ impl Resolver {
         })
     }
 
-    pub fn blocked(&self, name: &str) -> bool {
-        self.settings.adblock
+    pub fn custom_blocked(&self, name: &str) -> bool {
+        !self.settings.blocked_domains.is_empty()
             && !self.excluded(name)
-            && suffix_match(name, |suffix| self.blocklist.contains(suffix))
+            && suffix_match(name, |suffix| {
+                self.settings
+                    .blocked_domains
+                    .iter()
+                    .any(|entry| entry == suffix)
+            })
+    }
+
+    pub fn blocked(&self, name: &str) -> bool {
+        self.custom_blocked(name)
+            || (self.settings.adblock
+                && !self.excluded(name)
+                && suffix_match(name, |suffix| self.blocklist.contains(suffix)))
     }
 
     pub fn sample_blocked(&self) -> bool {
@@ -1118,14 +1346,28 @@ impl Resolver {
 
     #[cfg(test)]
     pub async fn resolve(&self, exchange: &Exchange, request: &Message) -> Message {
-        self.resolve_for(exchange, request, None).await
+        self.resolve_for_with_vpn(exchange, request, None, None, None)
+            .await
     }
 
+    #[cfg(test)]
     pub async fn resolve_for(
         &self,
         exchange: &Exchange,
         request: &Message,
         client: Option<IpAddr>,
+    ) -> Message {
+        self.resolve_for_with_vpn(exchange, request, client, None, None)
+            .await
+    }
+
+    pub async fn resolve_for_with_vpn(
+        &self,
+        exchange: &Exchange,
+        request: &Message,
+        client: Option<IpAddr>,
+        socks: Option<&SocksFallback>,
+        fallback_counter: Option<&AtomicU64>,
     ) -> Message {
         let started = Instant::now();
         let [question] = &request.queries[..] else {
@@ -1240,7 +1482,13 @@ impl Resolver {
             let upstream_started = Instant::now();
             let result = timeout(
                 UPSTREAM_TIMEOUT,
-                exchange.send(&self.settings.protocol, endpoint, request),
+                exchange.send_with_policy(
+                    &self.settings,
+                    endpoint,
+                    request,
+                    socks,
+                    fallback_counter,
+                ),
             )
             .await;
             let answer = match result {
@@ -2143,6 +2391,144 @@ mod tests {
             "direct client must keep ipv6hint"
         );
 
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn custom_blacklist_blocks_exact_and_subdomains_and_via_vpn_fallback_works() {
+        // 1. Direct upstream UDP server returning 93.184.216.34
+        let udp_up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = udp_up.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, src)) = udp_up.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..len]).unwrap();
+                let ans = answer_for(&req, 60);
+                udp_up.send_to(&ans.to_vec().unwrap(), src).await.unwrap();
+            }
+        });
+
+        let settings = Settings {
+            protocol: "plain".into(),
+            primary: direct_addr.to_string(),
+            secondary: String::new(),
+            cache: false,
+            adblock: false,
+            blocked_domains: vec!["blocked.test".into()],
+            via_vpn: true,
+            fallback_direct: true,
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+        let query_log = Arc::new(Mutex::new(DnsQueryLog::default()));
+        let resolver = Resolver::new(
+            settings,
+            Arc::default(),
+            None,
+            Arc::clone(&query_log),
+            Arc::default(),
+        );
+        let exchange = Exchange::new().unwrap();
+
+        // Exact and subdomain match in custom blockedDomains -> NXDomain + logged as blocked
+        for name in ["blocked.test.", "sub.blocked.test."] {
+            let mut req = test_query().unwrap();
+            req.queries[0] = Query::query(Name::from_ascii(name).unwrap(), RecordType::A);
+            let reply = resolver
+                .resolve_for_with_vpn(&exchange, &req, None, None, None)
+                .await;
+            assert_eq!(reply.metadata.response_code, ResponseCode::NXDomain);
+        }
+        let log_snap = query_log.lock().unwrap().snapshot(true, None, None, 10);
+        assert_eq!(log_snap.total_blocked, 2);
+
+        // viaVpn=true + fallbackDirect=true + socks=None -> falls back to direct & increments counter!
+        let counter = AtomicU64::new(0);
+        let allowed_req = test_query().unwrap();
+        let reply = resolver
+            .resolve_for_with_vpn(&exchange, &allowed_req, None, None, Some(&counter))
+            .await;
+        assert!(has_answer(&reply));
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+
+        // viaVpn=true + fallbackDirect=false + socks=None -> fails with ServFail (no direct leak!)
+        let strict_settings = Settings {
+            protocol: "plain".into(),
+            primary: direct_addr.to_string(),
+            secondary: String::new(),
+            cache: false,
+            adblock: false,
+            via_vpn: true,
+            fallback_direct: false,
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+        let strict_resolver = Resolver::new(
+            strict_settings,
+            Arc::default(),
+            None,
+            Arc::new(Mutex::new(DnsQueryLog::default())),
+            Arc::default(),
+        );
+        let strict_reply = strict_resolver
+            .resolve_for_with_vpn(&exchange, &allowed_req, None, None, None)
+            .await;
+        assert_eq!(strict_reply.metadata.response_code, ResponseCode::ServFail);
+
+        // Mock SOCKS5 server (RFC 1928 + RFC 1929 auth + CONNECT) for plain-over-VPN!
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = match socks_listener.local_addr().unwrap() {
+            SocketAddr::V4(v4) => v4,
+            _ => unreachable!(),
+        };
+        let socks_task = tokio::spawn(async move {
+            let (mut stream, _) = socks_listener.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            stream.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, [0x05, 0x01, 0x02]);
+            stream.write_all(&[0x05, 0x02]).await.unwrap();
+            let ver = stream.read_u8().await.unwrap();
+            assert_eq!(ver, 0x01);
+            let ulen = stream.read_u8().await.unwrap() as usize;
+            let mut u = vec![0u8; ulen];
+            stream.read_exact(&mut u).await.unwrap();
+            let plen = stream.read_u8().await.unwrap() as usize;
+            let mut p = vec![0u8; plen];
+            stream.read_exact(&mut p).await.unwrap();
+            assert_eq!(u, b"health-u");
+            assert_eq!(p, b"health-p");
+            stream.write_all(&[0x01, 0x00]).await.unwrap();
+            // Read CONNECT IPv4 (10 bytes: ver, cmd, rsv, atyp=1, 4 ipv4, 2 port)
+            let mut req_hdr = [0u8; 10];
+            stream.read_exact(&mut req_hdr).await.unwrap();
+            assert_eq!(&req_hdr[..4], &[0x05, 0x01, 0x00, 0x01]);
+            stream
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            // Answer DNS over TCP inside SOCKS5 tunnel!
+            let frame = read_frame(&mut stream).await.unwrap();
+            let q = Message::from_vec(&frame).unwrap();
+            let ans = answer_for(&q, 120);
+            write_frame(&mut stream, &ans.to_vec().unwrap())
+                .await
+                .unwrap();
+        });
+
+        let socks = SocksFallback {
+            address: socks_addr,
+            user: "health-u".into(),
+            password: "health-p".into(),
+        };
+        let tunneled = strict_resolver
+            .resolve_for_with_vpn(&exchange, &allowed_req, None, Some(&socks), None)
+            .await;
+        assert!(has_answer(&tunneled));
+        assert_eq!(tunneled.answers[0].ttl, 120);
+
+        socks_task.await.unwrap();
         upstream.abort();
     }
 }

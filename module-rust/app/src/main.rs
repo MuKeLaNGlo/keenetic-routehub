@@ -8,6 +8,7 @@ mod diagnostics_api;
 mod dns;
 mod exit_groups;
 mod geo_cache;
+mod hit_log;
 mod imports_api;
 mod lan;
 mod managed_awg;

@@ -57,6 +57,7 @@ impl WireOptions {
             .collect();
         Options {
             lan: self.lan.map(|lan| lan.parse().expect("valid fixture LAN")),
+            extra_lans: Vec::new(),
             router_ip: self.router_ip,
             targets: self.targets,
             inventory: self.inventory,

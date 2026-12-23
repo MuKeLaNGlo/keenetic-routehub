@@ -47,6 +47,10 @@ export interface LegacyProfile {
   upstreamName?: string
   upstreamKey?: string
   subscriptionMissing?: boolean
+  disabled?: boolean
+  pausedUntil?: string | null
+  awgMtu?: number | null
+  awgKeepaliveSec?: number | null
 }
 
 export interface LegacyGeoSource { id: string; name: string; asset: string; repository: string; frequency: number; auto: boolean }
@@ -166,6 +170,10 @@ export interface LegacyDNS {
   lists: string[]
   exceptions: string[]
   rewrites?: DnsRewrite[]
+  blockedDomains?: string[]
+  viaVpn?: boolean
+  fallbackDirect?: boolean
+  vpnFallbackCount?: number
   enabled: boolean
   lanAvailable: boolean
   lanActive: boolean
@@ -457,7 +465,11 @@ export function fromProfile(source: LegacyProfile): Profile {
       upstreamKey: source.upstreamKey ?? source.id,
     } : { type: 'manual' },
     adapter: { mode: 'auto', engine, reason: 'По типу сохранённого профиля RouteHub' },
-    enabled: true,
+    enabled: !source.disabled,
+    ...(source.disabled !== undefined ? { disabled: source.disabled } : {}),
+    ...(source.pausedUntil !== undefined ? { pausedUntil: source.pausedUntil } : {}),
+    ...(source.awgMtu !== undefined ? { awgMtu: source.awgMtu } : {}),
+    ...(source.awgKeepaliveSec !== undefined ? { awgKeepaliveSec: source.awgKeepaliveSec } : {}),
     favorite: false,
     lifecycle: source.subscriptionMissing ? 'missing-upstream' : 'active',
   }
@@ -568,12 +580,15 @@ export function projectConfig(plan: LegacyPlan, runtime: LegacyRuntime | null, d
     managed: dns.enabled,
     primary: { protocol: dns.protocol === 'plain' ? 'udp' as const : dns.protocol, address: dns.primary, via: directAction },
     fallback: dns.secondary ? { protocol: dns.protocol === 'plain' ? 'udp' as const : dns.protocol, address: dns.secondary, via: directAction } : null,
-    fallbackDirectAllowed: true,
+    fallbackDirectAllowed: dns.fallbackDirect ?? true,
     cache: dns.cache,
     filteringEnabled: dns.adblock,
     blocklists: dns.lists ?? [],
     exceptions: dns.exceptions ?? [],
     ...(dns.rewrites !== undefined ? { rewrites: dns.rewrites } : {}),
+    ...(dns.blockedDomains !== undefined ? { blockedDomains: dns.blockedDomains } : {}),
+    ...(dns.viaVpn !== undefined ? { viaVpn: dns.viaVpn } : {}),
+    ...(dns.fallbackDirect !== undefined ? { fallbackDirect: dns.fallbackDirect } : {}),
     ...((dns.ipv6Guard ?? dns.ipv6GuardMode) && (dns.ipv6Guard ?? dns.ipv6GuardMode) !== 'off'
       ? { ipv6Guard: dns.ipv6Guard ?? dns.ipv6GuardMode }
       : {}),
@@ -701,7 +716,6 @@ function dnsAddress(server: DnsServer) {
 export function encodeDNS(policy: DnsPolicy, previous: DnsPolicy) {
   if (!policy.managed || !same(policy.segmentIds, previous.segmentIds)) throw new Error('DNS действует только в единственной настроенной сети.')
   if (policy.fallback && policy.fallback.protocol !== policy.primary.protocol) throw new Error('Основной и резервный DNS должны использовать один протокол.')
-  if (policy.fallback && !policy.fallbackDirectAllowed) throw new Error('DNS через VPN недоступен в текущем режиме.')
   return {
     protocol: policy.primary.protocol === 'udp' ? 'plain' : policy.primary.protocol,
     primary: dnsAddress(policy.primary),
@@ -712,6 +726,9 @@ export function encodeDNS(policy: DnsPolicy, previous: DnsPolicy) {
     lists: policy.blocklists,
     exceptions: policy.exceptions,
     ...(policy.rewrites !== undefined ? { rewrites: policy.rewrites } : {}),
+    ...(policy.blockedDomains !== undefined ? { blockedDomains: policy.blockedDomains } : {}),
+    ...(policy.viaVpn !== undefined ? { viaVpn: policy.viaVpn } : {}),
+    ...(policy.fallbackDirect !== undefined ? { fallbackDirect: policy.fallbackDirect } : {}),
     ...(policy.ipv6Guard && policy.ipv6Guard !== 'off' ? { ipv6Guard: policy.ipv6Guard } : {}),
   }
 }

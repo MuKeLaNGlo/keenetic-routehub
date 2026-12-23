@@ -390,3 +390,47 @@ async fn reassembles_authenticated_ipv6_udp_across_tunnel_link_mtu() {
     .await
     .unwrap();
 }
+
+#[test]
+fn peer_from_config_extracts_and_applies_persistent_keepalive() {
+    let private = [41u8; 32];
+    let peer_private = StaticSecret::from([81u8; 32]);
+    let peer_public = PublicKey::from(&peer_private);
+
+    let cfg_with_ka = parse_managed_awg(
+        &format!(
+            "[Interface]\nPrivateKey={}\nAddress=10.7.0.2/32\nMTU=1360\n[Peer]\nPublicKey={}\nEndpoint=198.51.100.1:51820\nAllowedIPs=0.0.0.0/0\nPersistentKeepalive=25\n",
+            STANDARD.encode(private),
+            STANDARD.encode(peer_public.as_bytes()),
+        ),
+        "2.0",
+    )
+    .unwrap();
+    let (peer, allowed) = peer_from_config(&cfg_with_ka).unwrap();
+    assert_eq!(allowed.len(), 1);
+    assert_eq!(peer.persistent_keepalive(), Some(25));
+
+    let cfg_zero_ka = parse_managed_awg(
+        &format!(
+            "[Interface]\nPrivateKey={}\nAddress=10.7.0.2/32\n[Peer]\nPublicKey={}\nEndpoint=198.51.100.1:51820\nAllowedIPs=0.0.0.0/0\nPersistentKeepalive=0\n",
+            STANDARD.encode(private),
+            STANDARD.encode(peer_public.as_bytes()),
+        ),
+        "2.0",
+    )
+    .unwrap();
+    let (peer_zero, _) = peer_from_config(&cfg_zero_ka).unwrap();
+    assert_eq!(peer_zero.persistent_keepalive(), None);
+
+    let cfg_no_ka = parse_managed_awg(
+        &format!(
+            "[Interface]\nPrivateKey={}\nAddress=10.7.0.2/32\n[Peer]\nPublicKey={}\nEndpoint=198.51.100.1:51820\nAllowedIPs=0.0.0.0/0\n",
+            STANDARD.encode(private),
+            STANDARD.encode(peer_public.as_bytes()),
+        ),
+        "2.0",
+    )
+    .unwrap();
+    let (peer_none, _) = peer_from_config(&cfg_no_ka).unwrap();
+    assert_eq!(peer_none.persistent_keepalive(), None);
+}

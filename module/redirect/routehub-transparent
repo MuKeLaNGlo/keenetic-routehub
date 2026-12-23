@@ -91,7 +91,47 @@ attach() {
     ipt -I PREROUTING 1 -i "$interface" -s "$source" -j "$chain"
 }
 
+probe_tproxy_kernel() {
+    tproxy_proc=${ROUTEHUB_TPROXY_PROC:-/proc}
+    tproxy_modules=${ROUTEHUB_TPROXY_MODULES:-/lib/modules/$(uname -r 2>/dev/null || echo unknown)}
+    xt_tproxy=false
+    xt_socket=false
+    if [ -r "$tproxy_proc/net/ip_tables_targets" ] && grep -qx TPROXY "$tproxy_proc/net/ip_tables_targets" 2>/dev/null; then
+        xt_tproxy=true
+    elif command -v lsmod >/dev/null 2>&1 && lsmod 2>/dev/null | grep -Eq '^xt_TPROXY([[:space:]]|$)'; then
+        xt_tproxy=true
+    elif [ -d "$tproxy_modules" ] && find "$tproxy_modules" -maxdepth 6 -name 'xt_TPROXY.ko*' 2>/dev/null | grep -q .; then
+        xt_tproxy=true
+    fi
+    if [ -r "$tproxy_proc/net/ip_tables_matches" ] && grep -qx socket "$tproxy_proc/net/ip_tables_matches" 2>/dev/null; then
+        xt_socket=true
+    elif command -v lsmod >/dev/null 2>&1 && lsmod 2>/dev/null | grep -Eq '^xt_socket([[:space:]]|$)'; then
+        xt_socket=true
+    elif [ -d "$tproxy_modules" ] && find "$tproxy_modules" -maxdepth 6 -name 'xt_socket.ko*' 2>/dev/null | grep -q .; then
+        xt_socket=true
+    fi
+    if [ "$xt_tproxy" = true ] && [ "$xt_socket" = true ]; then
+        supported=true
+        detail="Модули ядра xt_TPROXY и xt_socket доступны"
+    elif [ "$xt_tproxy" = false ] && [ "$xt_socket" = false ]; then
+        supported=false
+        detail="В ядре отсутствуют xt_TPROXY и xt_socket"
+    elif [ "$xt_tproxy" = false ]; then
+        supported=false
+        detail="В ядре отсутствует цель xt_TPROXY"
+    else
+        supported=false
+        detail="В ядре отсутствует модуль совпадений xt_socket"
+    fi
+    printf '{"supported":%s,"xtTproxy":%s,"xtSocket":%s,"detail":"%s"}\n' \
+        "$supported" "$xt_tproxy" "$xt_socket" "$detail"
+}
+
 action=${1:-}
+if [ "$action" = probe ]; then
+    probe_tproxy_kernel
+    exit 0
+fi
 if [ "$action" = watch ]; then
     [ -s "$state" ] || exit 0
     gen=${2:-}
@@ -106,7 +146,7 @@ fi
 
 case "$action" in
     start|stop|stop-if|refresh) ;;
-    *) echo 'usage: routehub-transparent start INTERFACE CIDR PORT PID | stop | refresh' >&2; exit 2 ;;
+    *) echo 'usage: routehub-transparent start INTERFACE CIDR PORT PID | stop | refresh | probe' >&2; exit 2 ;;
 esac
 [ "$action" = start ] || [ -s "$state" ] || exit 0
 mkdir -p /opt/var/run

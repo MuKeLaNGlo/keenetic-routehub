@@ -82,6 +82,17 @@ pub fn compile(config: &Config, options: &Options) -> Result<Plan, String> {
         Some(IpNet::V4(network)) if network.addr() == network.network() => Some(network),
         _ => return Err("для правил устройств нужна каноническая IPv4-подсеть LAN".into()),
     };
+    let mut extra_lans = Vec::with_capacity(options.extra_lans.len());
+    for net in &options.extra_lans {
+        match net {
+            IpNet::V4(network) if network.addr() == network.network() => extra_lans.push(*network),
+            _ => {
+                return Err(
+                    "дополнительные сегменты LAN должны быть каноническими IPv4-подсетями".into(),
+                );
+            }
+        }
+    }
     let default = if config.default_target.is_empty() {
         "direct"
     } else {
@@ -93,12 +104,31 @@ pub fn compile(config: &Config, options: &Options) -> Result<Plan, String> {
     let inventory = inventory_owners(options)?;
     let sets = compile_named_sets(&config.named_sets)?;
     let mut plan = Plan {
-        rules: Vec::with_capacity(config.rules.len() + 1),
+        rules: Vec::with_capacity(config.rules.len() + 2),
         targets,
         devices: Vec::with_capacity(config.devices.len()),
         sources: HashMap::new(),
         equipped: HashSet::new(),
     };
+    // Critic B5: Inter-segment LAN traffic must always be treated as local/direct, never VPN.
+    if !extra_lans.is_empty() {
+        let mut local_nets: Vec<IpNet> = Vec::with_capacity(extra_lans.len() + 1);
+        if let Some(primary) = lan {
+            local_nets.push(IpNet::V4(primary));
+        }
+        for seg in &extra_lans {
+            local_nets.push(IpNet::V4(*seg));
+        }
+        plan.rules.push(PlannedRule {
+            name: "Локальные сегменты LAN".into(),
+            target: "direct".into(),
+            matcher: Matcher::Group(Group::Ip(local_nets.into()), None),
+            network: String::new(),
+            port: 0,
+            scope: None,
+            game_preset_id: String::new(),
+        });
+    }
     let mut macs = HashSet::new();
     let mut assigned = HashMap::new();
     let mut game_rules = Vec::new();
@@ -134,6 +164,7 @@ pub fn compile(config: &Config, options: &Options) -> Result<Plan, String> {
             &mac,
             &mut assigned,
             lan,
+            &extra_lans,
             options.router_ip,
         )?;
         let reason = if mode == "global" {
@@ -246,13 +277,17 @@ fn checked_addresses(
     mac: &Arc<str>,
     assigned: &mut HashMap<Ipv4Addr, Arc<str>>,
     lan: Option<Ipv4Net>,
+    extra_lans: &[Ipv4Net],
     router_ip: Option<IpAddr>,
 ) -> Result<Vec<Ipv4Addr>, String> {
     let mut addresses = Vec::with_capacity(configured.len());
     for value in configured {
         let valid = client_ip(value).ok().filter(|address| {
             Some(IpAddr::V4(*address)) != router_ip
-                && lan.is_none_or(|network| lan_host(network, *address))
+                && (lan.is_none_or(|network| lan_host(network, *address))
+                    || extra_lans
+                        .iter()
+                        .any(|network| lan_host(*network, *address)))
         });
         let address =
             valid.ok_or_else(|| format!("некорректный адрес LAN {value:?} устройства {mac}"))?;
@@ -448,7 +483,22 @@ impl Plan {
         self.xray_rules_with_assets(lan_inbound_tag, |_| String::new())
     }
 
-    pub fn xray_rules_with_assets<F>(&self, lan_inbound_tag: &str, mut asset_file: F) -> Vec<Value>
+    pub fn xray_rules_with_assets<F>(&self, lan_inbound_tag: &str, asset_file: F) -> Vec<Value>
+    where
+        F: FnMut(&str) -> String,
+    {
+        if lan_inbound_tag.is_empty() {
+            self.xray_rules_with_inbounds(&[], asset_file)
+        } else {
+            self.xray_rules_with_inbounds(&[lan_inbound_tag], asset_file)
+        }
+    }
+
+    pub fn xray_rules_with_inbounds<F>(
+        &self,
+        lan_inbound_tags: &[&str],
+        mut asset_file: F,
+    ) -> Vec<Value>
     where
         F: FnMut(&str) -> String,
     {
@@ -457,7 +507,7 @@ impl Plan {
             .filter_map(|entry| {
                 let mut rule = json!({"type": "field", "outboundTag": entry.target});
                 if let Some(scope) = &entry.scope {
-                    if lan_inbound_tag.is_empty() {
+                    if lan_inbound_tags.is_empty() {
                         return None;
                     }
                     let sources: Vec<_> = scope
@@ -466,7 +516,7 @@ impl Plan {
                         .map(|ip| format!("{ip}/32"))
                         .collect();
                     rule["sourceIP"] = json!(sources);
-                    rule["inboundTag"] = json!([lan_inbound_tag]);
+                    rule["inboundTag"] = json!(lan_inbound_tags);
                 }
                 match &entry.matcher {
                     Matcher::Any => {}
@@ -644,5 +694,54 @@ mod tests {
         assert!(compile_with_group("bad\ngroup".into()).is_err());
         assert!(compile_with_group("bad\rgroup".into()).is_err());
         assert!(compile_with_group("bad\0group".into()).is_err());
+    }
+
+    #[test]
+    fn extra_lans_route_inter_segment_traffic_directly() {
+        let mut opts = Options::default();
+        opts.targets.insert("vpn-nl".into(), "vless".into());
+        opts.lan = Some("192.168.1.0/24".parse().unwrap());
+        opts.extra_lans = vec![
+            "192.168.2.0/24".parse().unwrap(),
+            "192.168.3.0/24".parse().unwrap(),
+        ];
+        let plan = compile(
+            &Config {
+                default_target: "vpn-nl".into(),
+                ..Config::default()
+            },
+            &opts,
+        )
+        .unwrap();
+
+        let local_br2 = plan
+            .evaluate(&Destination {
+                host: "192.168.2.50".into(),
+                network: "tcp".into(),
+                port: 80,
+                ..Destination::default()
+            })
+            .unwrap();
+        assert_eq!(local_br2.target, "direct");
+
+        let local_br0 = plan
+            .evaluate(&Destination {
+                host: "192.168.1.10".into(),
+                network: "tcp".into(),
+                port: 443,
+                ..Destination::default()
+            })
+            .unwrap();
+        assert_eq!(local_br0.target, "direct");
+
+        let external = plan
+            .evaluate(&Destination {
+                host: "1.1.1.1".into(),
+                network: "tcp".into(),
+                port: 443,
+                ..Destination::default()
+            })
+            .unwrap();
+        assert_eq!(external.target, "vpn-nl");
     }
 }

@@ -386,33 +386,75 @@ pub fn validate_exit_groups(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn resolve_group_target<'a>(
     group_id: &'a str,
     groups: &'a [ExitGroup],
     active_map: &'a HashMap<String, String>,
+) -> &'a str {
+    resolve_group_target_with_profiles(group_id, groups, active_map, &[], Utc::now())
+}
+
+fn is_profile_paused(id: &str, profiles: &[Profile], now: DateTime<Utc>) -> bool {
+    profiles
+        .iter()
+        .find(|p| p.id == id)
+        .is_some_and(|p| p.is_paused(now))
+}
+
+pub fn resolve_group_target_with_profiles<'a>(
+    group_id: &'a str,
+    groups: &'a [ExitGroup],
+    active_map: &'a HashMap<String, String>,
+    profiles: &[Profile],
+    now: DateTime<Utc>,
 ) -> &'a str {
     let mut current = group_id;
     for _ in 0..=groups.len() {
         let Some(group) = groups.iter().find(|g| g.id == current) else {
             return current;
         };
+        let fail_target = |group: &'a ExitGroup| -> Option<&'a str> {
+            match group.fail_action.as_ref() {
+                Some(action) if action.kind == "direct" => Some("direct"),
+                Some(action) if action.kind == "group" && !action.group_id.is_empty() => None,
+                _ => Some("@block"),
+            }
+        };
+        let first_unpaused = || -> Option<&'a str> {
+            if let Some(pinned) = group.active_pin_at(now)
+                && !is_profile_paused(pinned, profiles, now)
+            {
+                return Some(pinned);
+            }
+            group
+                .member_ids
+                .iter()
+                .map(String::as_str)
+                .find(|id| !is_profile_paused(id, profiles, now))
+        };
         let active = active_map.get(current).map(String::as_str);
         match active {
-            Some(FAIL_SENTINEL) => match group.fail_action.as_ref() {
-                Some(action) if action.kind == "direct" => return "direct",
-                Some(action) if action.kind == "group" && !action.group_id.is_empty() => {
-                    current = action.group_id.as_str();
+            Some(FAIL_SENTINEL) => {
+                if let Some(target) = fail_target(group) {
+                    return target;
                 }
-                _ => return "@block",
-            },
-            Some(member_id) if group.member_ids.iter().any(|id| id == member_id) => {
+                current = group.fail_action.as_ref().unwrap().group_id.as_str();
+            }
+            Some(member_id)
+                if group.member_ids.iter().any(|id| id == member_id)
+                    && !is_profile_paused(member_id, profiles, now) =>
+            {
                 return member_id;
             }
             _ => {
-                if let Some(preferred) = group.preferred_member() {
-                    return preferred;
+                if let Some(candidate) = first_unpaused() {
+                    return candidate;
                 }
-                return "@block";
+                if let Some(target) = fail_target(group) {
+                    return target;
+                }
+                current = group.fail_action.as_ref().unwrap().group_id.as_str();
             }
         }
     }
@@ -498,15 +540,20 @@ impl ExitGroupManager {
         let now_utc = Utc::now();
 
         for group in &plan.exit_groups {
-            let active_pin = group.active_pin_at(now_utc).map(str::to_owned);
+            let is_available = |id: &str| !is_profile_paused(id, &plan.profiles, now_utc);
+            let active_pin = group
+                .active_pin_at(now_utc)
+                .filter(|id| is_available(id))
+                .map(str::to_owned);
             let preferred = active_pin
                 .clone()
-                .or_else(|| group.member_ids.first().cloned())
+                .or_else(|| group.member_ids.iter().find(|id| is_available(id)).cloned())
                 .unwrap_or_else(|| FAIL_SENTINEL.to_owned());
             let restored = handoff_active
                 .and_then(|map| map.get(&group.id))
                 .filter(|id| {
-                    id.as_str() == FAIL_SENTINEL || group.member_ids.iter().any(|m| m == *id)
+                    id.as_str() == FAIL_SENTINEL
+                        || (group.member_ids.iter().any(|m| m == *id) && is_available(id))
                 })
                 .cloned();
             let entry = states.entry(group.id.clone()).or_insert_with(|| {
@@ -532,8 +579,11 @@ impl ExitGroupManager {
             } else if let Some(restored_id) = restored {
                 entry.active_member = restored_id;
             } else if entry.active_member != FAIL_SENTINEL
-                && !group.member_ids.iter().any(|m| m == &entry.active_member)
+                && (!group.member_ids.iter().any(|m| m == &entry.active_member)
+                    || !is_available(&entry.active_member))
             {
+                entry.active_member = preferred;
+            } else if entry.active_member == FAIL_SENTINEL && preferred != FAIL_SENTINEL {
                 entry.active_member = preferred;
             }
             entry
@@ -855,8 +905,14 @@ impl ExitGroupManager {
                     .or_else(|| group.preferred_member())
                     .unwrap_or(FAIL_SENTINEL);
                 let active_member = (active_raw != FAIL_SENTINEL).then(|| active_raw.to_owned());
-                let effective_target =
-                    resolve_group_target(&group.id, &plan.exit_groups, &active_map).to_owned();
+                let effective_target = resolve_group_target_with_profiles(
+                    &group.id,
+                    &plan.exit_groups,
+                    &active_map,
+                    &plan.profiles,
+                    Utc::now(),
+                )
+                .to_owned();
                 let preferred = group.preferred_member();
                 let degraded = active_member.is_none()
                     || (group.mode == "failover"
@@ -925,11 +981,15 @@ pub async fn run_prober(app: Arc<crate::server::App>) {
             }
             last_tick.insert(group.id.clone(), now);
 
+            let now_utc = Utc::now();
             for member_id in &group.member_ids {
                 let Some(profile) = snapshot.plan.profiles.iter().find(|p| p.id == *member_id)
                 else {
                     continue;
                 };
+                if profile.is_paused(now_utc) {
+                    continue;
+                }
                 // Skip idle managed_awg standby members that are not materialized in Xray.
                 let is_managed_awg =
                     profile.protocol == "amneziawg" && !profile.awg_config.is_empty();
@@ -1221,6 +1281,57 @@ mod tests {
         assert_eq!(
             mgr.active_map().get("g-best").map(String::as_str),
             Some("p2")
+        );
+    }
+
+    #[test]
+    fn paused_member_in_exit_group_falls_back_to_unpaused_or_fail_action() {
+        let now = Utc::now();
+        let group = ExitGroup {
+            id: "grp-pause".into(),
+            member_ids: vec!["p1".into(), "p2".into()],
+            mode: "failover".into(),
+            fail_action: Some(ExitGroupFailAction {
+                kind: "direct".into(),
+                group_id: String::new(),
+            }),
+            ..Default::default()
+        };
+        let mut p1 = profile("p1", "vless");
+        p1.disabled = true;
+        let mut p2 = profile("p2", "vless");
+
+        let active = HashMap::from([("grp-pause".into(), "p1".into())]);
+        // p1 is paused -> falls back to unpaused p2
+        assert_eq!(
+            resolve_group_target_with_profiles(
+                "grp-pause",
+                std::slice::from_ref(&group),
+                &active,
+                &[p1.clone(), p2.clone()],
+                now,
+            ),
+            "p2"
+        );
+
+        // Both paused -> falls back to fail_action ("direct")
+        p2.disabled = true;
+        assert_eq!(
+            resolve_group_target_with_profiles(
+                "grp-pause",
+                std::slice::from_ref(&group),
+                &active,
+                &[p1.clone(), p2.clone()],
+                now,
+            ),
+            "direct"
+        );
+
+        // Expired pausedUntil on p1 -> p1 is active again!
+        p1.paused_until = Some((now - chrono::TimeDelta::seconds(5)).to_rfc3339());
+        assert_eq!(
+            resolve_group_target_with_profiles("grp-pause", &[group], &active, &[p1, p2], now,),
+            "p1"
         );
     }
 }

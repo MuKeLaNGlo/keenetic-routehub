@@ -51,9 +51,76 @@ pub struct Profile {
     pub subscription_missing: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub catalog_profile: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awg_mtu: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awg_keepalive_sec: Option<u16>,
 }
 
 impl Profile {
+    pub fn is_paused(&self, now: DateTime<Utc>) -> bool {
+        if !self.disabled {
+            return false;
+        }
+        if let Some(until_raw) = self
+            .paused_until
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            && let Ok(until) = DateTime::parse_from_rfc3339(until_raw)
+            && until.with_timezone(&Utc) <= now
+        {
+            return false;
+        }
+        true
+    }
+
+    pub fn parsed_awg_mtu(&self) -> Option<u16> {
+        if self.protocol != "amneziawg" || self.awg_config.is_empty() {
+            return None;
+        }
+        for line in self.awg_config.lines() {
+            if let Some((key, value)) = line.split_once('=')
+                && key.trim().eq_ignore_ascii_case("mtu")
+            {
+                return value.split('#').next()?.trim().parse::<u16>().ok();
+            }
+        }
+        None
+    }
+
+    pub fn parsed_awg_keepalive(&self) -> Option<u16> {
+        if self.protocol != "amneziawg" || self.awg_config.is_empty() {
+            return None;
+        }
+        for line in self.awg_config.lines() {
+            if let Some((key, value)) = line.split_once('=')
+                && key.trim().eq_ignore_ascii_case("persistentkeepalive")
+            {
+                return value.split('#').next()?.trim().parse::<u16>().ok();
+            }
+        }
+        None
+    }
+
+    pub fn effective_awg_mtu(&self) -> Option<u16> {
+        if self.protocol != "amneziawg" || self.awg_config.is_empty() {
+            return None;
+        }
+        self.awg_mtu.or_else(|| self.parsed_awg_mtu())
+    }
+
+    pub fn effective_awg_keepalive_sec(&self) -> Option<u16> {
+        if self.protocol != "amneziawg" || self.awg_config.is_empty() {
+            return None;
+        }
+        self.awg_keepalive_sec
+            .or_else(|| self.parsed_awg_keepalive())
+    }
+
     pub fn public(&self) -> Self {
         Self {
             id: self.id.clone(),
@@ -69,6 +136,10 @@ impl Profile {
             subscription_missing: self.subscription_missing,
             is_xray_group: self.xray_group.is_some(),
             group_size: self.group_size(),
+            disabled: self.disabled,
+            paused_until: self.paused_until.clone(),
+            awg_mtu: self.effective_awg_mtu(),
+            awg_keepalive_sec: self.effective_awg_keepalive_sec(),
             ..Self::default()
         }
     }

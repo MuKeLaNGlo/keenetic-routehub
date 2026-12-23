@@ -284,6 +284,7 @@ fn peer_from_config(config: &ManagedAwg) -> io::Result<(Tunn, Vec<IpNet>)> {
     let mut private = None;
     let mut public = None;
     let mut psk = None;
+    let mut keepalive: Option<u16> = None;
     let mut allowed = Vec::new();
     let mut options = format!("mtu={}\n", config.mtu);
     for line in config.parameters.lines() {
@@ -294,6 +295,12 @@ fn peer_from_config(config: &ManagedAwg) -> io::Result<(Tunn, Vec<IpNet>)> {
             "private_key" => private = Some(StaticSecret::from(parse_key(key, value)?)),
             "public_key" => public = Some(PublicKey::from(parse_key(key, value)?)),
             "preshared_key" => psk = Some(parse_key(key, value)?),
+            "persistent_keepalive_interval" => {
+                let secs = value
+                    .parse::<u16>()
+                    .map_err(|_| invalid("invalid persistent_keepalive_interval"))?;
+                keepalive = (secs > 0).then_some(secs);
+            }
             "allowed_ip" => allowed.push(value.parse().map_err(|_| invalid("invalid AllowedIPs"))?),
             "replace_allowed_ips" => continue,
             _ => {
@@ -308,7 +315,7 @@ fn peer_from_config(config: &ManagedAwg) -> io::Result<(Tunn, Vec<IpNet>)> {
         private.ok_or_else(|| invalid("AmneziaWG private key is required"))?,
         public.ok_or_else(|| invalid("AmneziaWG peer public key is required"))?,
         psk,
-        None,
+        keepalive,
         1,
         None,
         options,

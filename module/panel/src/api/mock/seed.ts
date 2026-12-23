@@ -10,7 +10,9 @@ import type {
   Config,
   DnsLogEntry,
   EngineInfo,
+  ExtraLanSegment,
   GeoSource,
+  HitLogEntry,
   JournalEvent,
   Revision,
   RouterResources,
@@ -21,6 +23,7 @@ import type {
   SystemStorageReport,
   SystemUpdateStatus,
   Topology,
+  TproxyProbe,
   UpdateInfo,
   VpnHistoryResponse,
   VpnPingSample,
@@ -45,7 +48,7 @@ export function seedCapabilities(): Capabilities {
   return {
     access: 'write',
     device: { model: 'Keenetic Hopper KN‑3811', name: 'Hopper‑Дом', firmware: 'KeeneticOS 5.0.4', arch: 'aarch64', entware: 'Entware 2026.09' },
-    routehub: { version: '2.4.0', build: 'b1187' },
+    routehub: { version: '0.1.0-alpha.9', build: 'b1187' },
     interception: {
       mode: 'transparent-v4-tcp',
       label: 'Прозрачный перехват IPv4 TCP',
@@ -88,6 +91,16 @@ export function seedCapabilities(): Capabilities {
       { id: 'isp-main', name: 'Ростелеком (оптика)', iface: 'GigabitEthernet1' },
       { id: 'isp-lte', name: 'LTE резерв', iface: 'UsbLte0' },
     ],
+    features: {
+      hitLog: { available: true },
+      zapretZeroDowntime: { available: true },
+      profilePause: { available: true },
+      awgTuning: { available: true },
+      dnsViaVpn: { available: true },
+      dnsCustomBlacklist: { available: true },
+      multiSegmentLan: { available: true },
+      tproxyProbe: { available: true },
+    },
   }
 }
 
@@ -284,13 +297,13 @@ export function seedConfig(): Config {
         id: 'p-awg-office', name: 'Офис AWG', protocol: 'awg', transport: 'AWG 2.0 · UDP', server: 'vpn.work-example.ru:51820', country: 'ru',
         origin: { type: 'file', fileName: 'office-awg2.conf', importedAt: atSeed(60 * 24 * 20) }, tags: ['работа'],
         adapter: { mode: 'auto', engine: 'awg-routehub', reason: 'Файл AWG 2.0 из локального импорта; встроенный адаптер поддерживает это поколение' },
-        enabled: true, favorite: false, lifecycle: 'active', note: 'Только для рабочего портала',
+        enabled: true, disabled: false, awgMtu: 1280, awgKeepaliveSec: 25, favorite: false, lifecycle: 'active', note: 'Только для рабочего портала',
       },
       {
         id: 'p-awg-kn', name: 'Keenetic WG‑ASC', protocol: 'awg', transport: 'AWG 1.5 · UDP', server: 'Wireguard1 (KeeneticOS)', country: 'se',
         origin: { type: 'manual' }, tags: [],
         adapter: { mode: 'manual', engine: 'awg-keenetic', reason: 'Использует существующий интерфейс Wireguard1 с ASC' },
-        enabled: false, favorite: false, lifecycle: 'active', note: 'Отключён: проверяется после обновления прошивки',
+        enabled: false, disabled: true, favorite: false, lifecycle: 'active', note: 'Отключён: проверяется после обновления прошивки',
       },
     ],
     exitGroups: [
@@ -316,6 +329,9 @@ export function seedConfig(): Config {
         primary: { protocol: 'doh', address: 'https://cloudflare-dns.com/dns-query', via: NL_EE },
         fallback: { protocol: 'doh', address: 'https://dns.quad9.net/dns-query', via: DIRECT },
         fallbackDirectAllowed: true, cache: true, ipv6Guard: 'vpn-only', blocklists: ['HaGeZi Pro', 'HaGeZi TIF'], exceptions: ['*.sberbank.ru', 'gosuslugi.ru'],
+        blockedDomains: ['telemetry.roborock.com', 'ads.smarttv.example'],
+        viaVpn: true,
+        fallbackDirect: true,
         rewrites: [
           { domain: 'proxmox.lan', match: 'exact', ip: '192.168.1.100' },
           { domain: 'home.lan', match: 'suffix', ip: '192.168.1.50' },
@@ -429,6 +445,7 @@ export function seedRuntime(): Runtime {
         active: 'primary',
         ipv6Guard: 'vpn-only',
         ipv6DnsMode: 'nat6',
+        vpnFallbackCount: 0,
         blocklist: {
           entries: 177_587,
           sampleBlocked: true,
@@ -563,7 +580,7 @@ export function seedUpdates(): UpdateInfo[] {
 
 export function seedSystemUpdate(): SystemUpdateStatus {
   return {
-    currentVersion: '0.1.0-alpha.2',
+    currentVersion: '0.1.0-alpha.9',
     arch: 'aarch64-3.10',
     channel: 'prerelease',
     installMode: 'entware',
@@ -747,19 +764,19 @@ export function seedDnsLog(): DnsLogEntry[] {
 export function seedSystemLogs(source: SystemLogSource): string[] {
   if (source === 'update-helper') {
     return [
-      '2026-11-19T06:00:01Z INFO  update-helper: started (pid=4812, target=0.1.0-alpha.7, install_root=/opt)',
-      '2026-11-19T06:00:02Z INFO  update-helper: verifying sha256 for routehub-0.1.0-alpha.7-aarch64-3.10.ipk',
+      '2026-11-19T06:00:01Z INFO  update-helper: started (pid=4812, target=0.1.0-alpha.9, install_root=/opt)',
+      '2026-11-19T06:00:02Z INFO  update-helper: verifying sha256 for routehub-0.1.0-alpha.9-aarch64-3.10.ipk',
       '2026-11-19T06:00:04Z INFO  update-helper: checksum OK (4f9c2e8a…7b9d01)',
       '2026-11-19T06:00:05Z INFO  update-helper: backing up current binary to /opt/var/lib/routehub/rollback/routehub',
       '2026-11-19T06:00:07Z INFO  update-helper: staging new binary into /opt/sbin/routehub.new',
       '2026-11-19T06:00:08Z INFO  update-helper: atomic rename /opt/sbin/routehub.new -> /opt/sbin/routehub',
       '2026-11-19T06:00:08Z INFO  update-helper: sending SIGUSR2 to active daemon (pid=2104)',
-      '2026-11-19T06:00:11Z INFO  update-helper: health check /api/status OK (version=0.1.0-alpha.7, uptime=2s)',
+      '2026-11-19T06:00:11Z INFO  update-helper: health check /api/status OK (version=0.1.0-alpha.9, uptime=2s)',
       '2026-11-19T06:00:11Z INFO  update-helper: upgrade completed cleanly',
     ]
   }
   return [
-    '2026-11-19T08:52:01Z INFO  routehub: starting RouteHub 0.1.0-alpha.7 (aarch64-3.10, entware=/opt)',
+    '2026-11-19T08:52:01Z INFO  routehub: starting RouteHub 0.1.0-alpha.9 (aarch64-3.10, entware=/opt)',
     '2026-11-19T08:52:01Z INFO  config: loaded revision r148 (policies=9, profiles=9, devices=6)',
     '2026-11-19T08:52:02Z INFO  xray: system xray v26.11.9 detected at /opt/sbin/xray (managed archive redundant: 13.5 MiB)',
     '2026-11-19T08:52:02Z INFO  xray: started transparent proxy listener on 127.0.0.1:10808 (active=p-nl-ams)',
@@ -878,5 +895,162 @@ export function seedAlertSettings(): AlertSettings {
       tempHigh: true,
       updateAvailable: false,
     },
+  }
+}
+
+export function seedHitLog(): HitLogEntry[] {
+  return [
+    {
+      id: 'hl-1012',
+      at: ago(0.05),
+      domain: 'chatgpt.com',
+      port: 443,
+      proto: 'tcp',
+      clientIp: '192.168.1.20',
+      deviceId: 'd-mbp',
+      deviceName: 'Ноутбук',
+      outboundTag: 'p-nl-ams',
+      action: 'vpn',
+      matchedRuleId: 'g-ai',
+      matchedRuleName: 'ChatGPT и Claude',
+    },
+    {
+      id: 'hl-1011',
+      at: ago(0.12),
+      domain: 'www.youtube.com',
+      port: 443,
+      proto: 'tcp',
+      clientIp: '192.168.1.55',
+      deviceId: 'd-tv',
+      deviceName: 'Телевизор',
+      outboundTag: 'zapret-youtube',
+      action: 'zapret',
+      matchedRuleName: 'Zapret · YouTube',
+    },
+    {
+      id: 'hl-1010',
+      at: ago(0.25),
+      domain: 'online.sberbank.ru',
+      port: 443,
+      proto: 'tcp',
+      clientIp: '10.10.0.23',
+      deviceId: 'd-pixel',
+      deviceName: 'Телефон Миши',
+      outboundTag: 'direct',
+      action: 'direct',
+      matchedRuleId: 'g-banks',
+      matchedRuleName: 'Банки напрямую',
+    },
+    {
+      id: 'hl-1009',
+      at: ago(0.4),
+      domain: 'api.github.com',
+      port: 443,
+      proto: 'tcp',
+      clientIp: '192.168.1.20',
+      deviceId: 'd-mbp',
+      deviceName: 'Ноутбук',
+      outboundTag: 'direct',
+      action: 'direct',
+    },
+    {
+      id: 'hl-1008',
+      at: ago(0.65),
+      domain: 'doubleclick.net',
+      port: 443,
+      proto: 'tcp',
+      clientIp: '192.168.1.55',
+      deviceId: 'd-tv',
+      deviceName: 'Телевизор',
+      outboundTag: 'block',
+      action: 'block',
+      matchedRuleId: 'g-ads',
+      matchedRuleName: 'Реклама и трекеры',
+    },
+    {
+      id: 'hl-1007',
+      at: ago(0.9),
+      domain: 'discord.gg',
+      port: 443,
+      proto: 'udp',
+      clientIp: '192.168.1.10',
+      deviceId: 'd-pc',
+      deviceName: 'Игровой ПК',
+      outboundTag: 'p-nl-ams',
+      action: 'vpn',
+      matchedRuleId: 'h-discord-voice',
+      matchedRuleName: 'Discord голос через VPN',
+    },
+    {
+      id: 'hl-1006',
+      at: ago(1.2),
+      domain: 'steamcontent.com',
+      port: 443,
+      proto: 'tcp',
+      clientIp: '192.168.1.10',
+      deviceId: 'd-pc',
+      deviceName: 'Игровой ПК',
+      outboundTag: 'direct',
+      action: 'direct',
+      matchedRuleId: 'h-steam',
+      matchedRuleName: 'Steam загрузки напрямую',
+    },
+    {
+      id: 'hl-1005',
+      at: ago(1.8),
+      domain: 'claude.ai',
+      port: 443,
+      proto: 'tcp',
+      clientIp: '192.168.1.20',
+      deviceId: 'd-mbp',
+      deviceName: 'Ноутбук',
+      outboundTag: 'p-nl-ams',
+      action: 'vpn',
+      matchedRuleId: 'g-ai',
+      matchedRuleName: 'ChatGPT и Claude',
+    },
+    {
+      id: 'hl-1004',
+      at: ago(2.4),
+      domain: 'telemetry.roborock.com',
+      port: 443,
+      proto: 'tcp',
+      clientIp: '10.20.0.31',
+      deviceId: 'd-vacuum',
+      deviceName: 'Пылесос',
+      outboundTag: 'block',
+      action: 'block',
+    },
+    {
+      id: 'hl-1003',
+      at: ago(3.1),
+      domain: 'portal.work-example.ru',
+      port: 443,
+      proto: 'tcp',
+      clientIp: '10.10.0.23',
+      deviceId: 'd-pixel',
+      deviceName: 'Телефон Миши',
+      outboundTag: 'p-awg-office',
+      action: 'vpn',
+      matchedRuleId: 'dp-work',
+      matchedRuleName: 'Рабочий портал',
+    },
+  ]
+}
+
+export function seedExtraSegments(): ExtraLanSegment[] {
+  return [
+    { iface: 'br2', cidr: '10.20.0.0/24', routerIp: '10.20.0.1', enabled: true },
+    { iface: 'br3', cidr: '10.30.0.0/24', routerIp: '10.30.0.1', enabled: false },
+  ]
+}
+
+export function seedTproxyProbe(): TproxyProbe {
+  return {
+    supported: true,
+    xtTproxy: true,
+    xtSocket: true,
+    detail: 'Модули ядра xt_TPROXY и xt_socket загружены (KeeneticOS 5.0.4, IPv4 TCP+UDP).',
+    checkedAt: ago(4),
   }
 }
