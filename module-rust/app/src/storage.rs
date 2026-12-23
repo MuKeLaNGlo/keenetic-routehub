@@ -116,6 +116,10 @@ impl Log {
         }
     }
 
+    pub fn active_path(&self) -> &Path {
+        &self.path
+    }
+
     fn file(&self, index: usize) -> PathBuf {
         let mut path = self.path.as_os_str().to_owned();
         if index != 0 {
@@ -334,6 +338,7 @@ pub struct StorageReclaimableBreakdown {
     pub logs_bytes: u64,
     pub temp_bytes: u64,
     pub backups_bytes: u64,
+    pub xray_core_bytes: u64,
     pub rollback_bytes: u64,
 }
 
@@ -343,11 +348,25 @@ impl StorageReclaimableBreakdown {
             .saturating_add(self.logs_bytes)
             .saturating_add(self.temp_bytes)
             .saturating_add(self.backups_bytes)
+            .saturating_add(self.xray_core_bytes)
     }
 
     pub fn total(&self) -> u64 {
         self.safe_total().saturating_add(self.rollback_bytes)
     }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct XrayStorageInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_version: Option<String>,
+    pub managed_active: bool,
+    pub managed_archive_bytes: u64,
+    pub managed_tmp_bytes: u64,
+    pub managed_redundant: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -390,12 +409,15 @@ pub struct StorageReport {
     pub reclaimable_by_category: StorageReclaimableBreakdown,
     pub auto_cleanup: StorageAutoCleanup,
     pub update_busy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xray_core: Option<XrayStorageInfo>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct StorageCleanupRequest {
     pub discard_rollback: bool,
+    pub discard_managed_xray: bool,
     pub prune_revisions: bool,
     pub clean_logs: bool,
     pub clean_temp: bool,
@@ -516,7 +538,7 @@ impl StoragePolicyState {
 pub(crate) struct StorageState {
     policy: RwLock<StoragePolicyState>,
     notify: tokio::sync::Notify,
-    cleanup_lock: tokio::sync::Mutex<()>,
+    pub(crate) cleanup_lock: tokio::sync::Mutex<()>,
     settings_lock: tokio::sync::Mutex<()>,
 }
 
@@ -613,6 +635,7 @@ fn fallback_storage_report(app: &App) -> StorageReport {
         reclaimable_by_category: StorageReclaimableBreakdown::default(),
         auto_cleanup: app.storage.snapshot(),
         update_busy: app.updater.is_busy(),
+        xray_core: None,
     }
 }
 
@@ -736,6 +759,40 @@ async fn post_cleanup(
         freed_bytes = freed_bytes.saturating_add(freed);
     }
 
+    if input.discard_managed_xray {
+        let _guard = app.updater.try_lock()?;
+        if app.updater.is_in_flight() || crate::updater::helper_lock_active() || app.cores.is_busy()
+        {
+            return Err(ServerError {
+                status: StatusCode::CONFLICT,
+                message: "Операция обновления уже выполняется".into(),
+            });
+        }
+        let data_dir = app.data_dir.clone();
+        let freed = tokio::task::spawn_blocking(move || discard_managed_xray_file(&data_dir))
+            .await
+            .unwrap_or(0);
+        app.mark_managed_xray_archive_discarded();
+        freed_bytes = freed_bytes.saturating_add(freed);
+    } else if input.all_safe && !app.xray_core_meta().managed_active {
+        let updater_idle_guard = app.updater.try_lock().ok().filter(|_| {
+            !app.updater.is_in_flight()
+                && !crate::updater::helper_lock_active()
+                && !app.cores.is_busy()
+        });
+        if updater_idle_guard.is_some() {
+            let data_dir = app.data_dir.clone();
+            let freed = tokio::task::spawn_blocking(move || discard_managed_xray_file(&data_dir))
+                .await
+                .unwrap_or(0);
+            if freed > 0 {
+                app.mark_managed_xray_archive_discarded();
+                freed_bytes = freed_bytes.saturating_add(freed);
+            }
+        }
+        drop(updater_idle_guard);
+    }
+
     if prune_revisions {
         let freed = app.prune_revisions(KEEP_REVISIONS_ON_CLEANUP).await?;
         freed_bytes = freed_bytes.saturating_add(freed);
@@ -850,12 +907,15 @@ pub(crate) async fn run_auto_cleanup(app: &App) -> AutoCleanupOutcome {
         .ok()
         .filter(|_| !app.updater.is_in_flight() && !crate::updater::helper_lock_active());
     let clean_stale_rollback_temps = updater_idle_guard.is_some();
+    let clean_redundant_xray = updater_idle_guard.is_some()
+        && !app.cores.is_busy()
+        && !app.xray_core_meta().managed_active;
     let log = app.log.clone();
     let data_dir = app.data_dir.clone();
     let runtime_dir = app.core_runtime_dir.clone();
     let active_dns = app.active_dns_blocklist_id();
 
-    let fs_freed = tokio::task::spawn_blocking(move || {
+    let (fs_freed, xray_discarded) = tokio::task::spawn_blocking(move || {
         let mut total = log.as_ref().map_or(0, |l| l.clean_rotated());
         total = total.saturating_add(clean_rotated_helper_logs(&data_dir));
         total = total.saturating_add(clean_orphaned_temp(&runtime_dir));
@@ -867,11 +927,20 @@ pub(crate) async fn run_auto_cleanup(app: &App) -> AutoCleanupOutcome {
             ZAPRET_BACKUP_AUTO_AGE,
             clean_stale_rollback_temps,
         ));
-        total
+        let xray_freed = if clean_redundant_xray {
+            discard_managed_xray_file(&data_dir)
+        } else {
+            0
+        };
+        total = total.saturating_add(xray_freed);
+        (total, xray_freed > 0)
     })
     .await
-    .unwrap_or(0);
+    .unwrap_or((0, false));
     drop(updater_idle_guard);
+    if xray_discarded {
+        app.mark_managed_xray_archive_discarded();
+    }
     freed_bytes = freed_bytes.saturating_add(fs_freed);
 
     let next_error = (!errors.is_empty()).then(|| errors.join("; "));
@@ -1227,11 +1296,31 @@ fn compute_other_bytes(
     install_used_bytes.saturating_sub(resident)
 }
 
-fn xray_core_bytes(data_dir: &Path) -> u64 {
-    let mut total = fs::symlink_metadata(data_dir.join("xray-managed.gz"))
+fn managed_xray_archive_bytes(data_dir: &Path) -> u64 {
+    fs::symlink_metadata(data_dir.join(crate::core_store::STORE_NAME))
         .ok()
-        .filter(|m| m.is_file())
-        .map_or(0, |m| m.len());
+        .filter(|m| !m.file_type().is_symlink() && m.is_file())
+        .map_or(0, |m| m.len())
+}
+
+fn discard_managed_xray_file(data_dir: &Path) -> u64 {
+    let path = data_dir.join(crate::core_store::STORE_NAME);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return 0;
+    }
+    let len = meta.len();
+    if fs::remove_file(&path).is_ok() {
+        len
+    } else {
+        0
+    }
+}
+
+fn xray_core_bytes(data_dir: &Path) -> u64 {
+    let mut total = managed_xray_archive_bytes(data_dir);
     if let Ok(entries) = fs::read_dir(data_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -1387,8 +1476,9 @@ fn inspect_storage(app: &App) -> StorageReport {
     let install_root = crate::updater::detect_install_root_path(&app.data_dir);
     let active_dns = app.active_dns_blocklist_id();
     let rollback_available = crate::updater::rollback_available(&app.data_dir);
-    let update_busy = app.updater.is_busy();
+    let update_busy = app.updater.is_busy() || app.cores.is_busy();
     let auto_cleanup = app.storage.snapshot();
+    let xray_meta = app.xray_core_meta();
     inspect_storage_with(
         &app.data_dir,
         install_root.as_deref(),
@@ -1398,6 +1488,7 @@ fn inspect_storage(app: &App) -> StorageReport {
         rollback_available,
         update_busy,
         auto_cleanup,
+        Some(&xray_meta),
     )
 }
 
@@ -1411,6 +1502,7 @@ fn inspect_storage_with(
     rollback_available: bool,
     update_busy: bool,
     auto_cleanup: StorageAutoCleanup,
+    xray_meta: Option<&crate::core_store::XrayCoreMeta>,
 ) -> StorageReport {
     let install_mount_path = install_root
         .map(Path::to_path_buf)
@@ -1515,7 +1607,30 @@ fn inspect_storage_with(
     let revisions_bytes = dir_size_unique(&revisions_dir, None, None);
     let revisions_reclaimable =
         crate::transaction::prunable_bytes(&revisions_dir, KEEP_REVISIONS_ON_CLEANUP);
+    let managed_archive_bytes = managed_xray_archive_bytes(data_dir);
     let xray_core_bytes = xray_core_bytes(data_dir);
+    let (xray_core, xray_core_reclaimable) = match xray_meta {
+        Some(meta) => {
+            let managed_redundant = managed_archive_bytes > 0 && !meta.managed_active;
+            let reclaimable = if managed_redundant {
+                managed_archive_bytes
+            } else {
+                0
+            };
+            (
+                Some(XrayStorageInfo {
+                    system_version: meta.system_version.clone(),
+                    managed_version: meta.managed_version.clone(),
+                    managed_active: meta.managed_active,
+                    managed_archive_bytes,
+                    managed_tmp_bytes: meta.managed_tmp_bytes,
+                    managed_redundant,
+                }),
+                reclaimable,
+            )
+        }
+        None => (None, 0),
+    };
 
     let app_log_bytes = app_log.map_or(0, Log::total_bytes);
     let app_log_rotated = app_log.map_or(0, Log::rotated_bytes);
@@ -1549,6 +1664,7 @@ fn inspect_storage_with(
         logs_bytes: logs_reclaimable,
         temp_bytes,
         backups_bytes: backups_reclaimable,
+        xray_core_bytes: xray_core_reclaimable,
         rollback_bytes: rollback_reclaimable,
     };
     let safe_reclaimable_bytes = reclaimable_by_category.safe_total();
@@ -1577,6 +1693,280 @@ fn inspect_storage_with(
         reclaimable_by_category,
         auto_cleanup,
         update_busy,
+        xray_core,
+    }
+}
+
+pub(crate) const LOG_TAIL_MAX_BYTES: u64 = 256 << 10;
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelLogsResponse {
+    pub source: &'static str,
+    pub path: String,
+    pub total_bytes: u64,
+    pub truncated: bool,
+    pub lines: Vec<String>,
+}
+
+pub(crate) fn redact_log_line(line: &str) -> String {
+    let step1 = redact_url_userinfo(line);
+    redact_auth_headers(&step1)
+}
+
+fn redact_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find("://") {
+        let after_scheme = idx + 3;
+        out.push_str(&rest[..after_scheme]);
+        rest = &rest[after_scheme..];
+        let auth_end = rest
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '/' | '?' | '#' | '"' | '\'' | ',' | ')' | ']' | '>' | ';'
+                    )
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("***");
+            out.push_str(&authority[at_pos..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &rest[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_header_boundary(bytes: &[u8], idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = bytes[idx - 1];
+    !(prev.is_ascii_alphanumeric() || prev == b'-' || prev == b'_')
+}
+
+fn is_value_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b',' | b';' | b')' | b']' | b'}' | b'"' | b'\'')
+}
+
+fn redact_auth_headers(input: &str) -> String {
+    // (header_name, two_part_scheme, consume_semicolon_list)
+    const HEADERS: &[(&str, bool, bool)] = &[
+        ("proxy-authorization", true, false),
+        ("authorization", true, false),
+        ("x-routehub-key", false, false),
+        ("set-cookie", false, true),
+        ("cookie", false, true),
+    ];
+    let lower = input.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+
+    while pos < input.len() {
+        let mut best: Option<(usize, usize, bool, bool)> = None;
+        for &(name, two_part, cookie_list) in HEADERS {
+            let mut search_from = pos;
+            while let Some(rel) = lower[search_from..].find(name) {
+                let start = search_from + rel;
+                if is_header_boundary(lower_bytes, start) {
+                    let mut end = start + name.len();
+                    if end < lower_bytes.len() && matches!(lower_bytes[end], b'"' | b'\'') {
+                        end += 1;
+                    }
+                    if end < lower_bytes.len() && lower_bytes[end] == b':' {
+                        end += 1;
+                        if best.is_none_or(|(best_start, _, _, _)| start < best_start) {
+                            best = Some((start, end, two_part, cookie_list));
+                        }
+                        break;
+                    }
+                }
+                search_from = start + 1;
+            }
+        }
+        let Some((_match_start, match_end, two_part, cookie_list)) = best else {
+            out.push_str(&input[pos..]);
+            break;
+        };
+        out.push_str(&input[pos..match_end]);
+        let mut cursor = match_end;
+        while cursor < lower_bytes.len() && matches!(lower_bytes[cursor], b' ' | b'\t') {
+            out.push(input.as_bytes()[cursor] as char);
+            cursor += 1;
+        }
+        if cursor >= lower_bytes.len() {
+            break;
+        }
+        if matches!(lower_bytes[cursor], b'"' | b'\'') {
+            let quote = lower_bytes[cursor];
+            out.push(quote as char);
+            cursor += 1;
+            while cursor < lower_bytes.len() && lower_bytes[cursor] != quote {
+                cursor += 1;
+            }
+            out.push_str("[REDACTED]");
+            if cursor < lower_bytes.len() && lower_bytes[cursor] == quote {
+                out.push(quote as char);
+                cursor += 1;
+            }
+            pos = cursor;
+            continue;
+        }
+        if cookie_list {
+            // Consume full Cookie / Set-Cookie header value (including all ';'-separated pairs)
+            while cursor < lower_bytes.len()
+                && !matches!(
+                    lower_bytes[cursor],
+                    b'\r' | b'\n' | b')' | b']' | b'}' | b'"' | b'\''
+                )
+            {
+                cursor += 1;
+            }
+            out.push_str("[REDACTED]");
+            pos = cursor;
+            continue;
+        }
+        let token_start = cursor;
+        while cursor < lower_bytes.len() && !is_value_delim(lower_bytes[cursor]) {
+            cursor += 1;
+        }
+        let first_token = &lower[token_start..cursor];
+        if two_part
+            && matches!(first_token, "bearer" | "basic" | "digest" | "token")
+            && cursor < lower_bytes.len()
+            && matches!(lower_bytes[cursor], b' ' | b'\t')
+        {
+            let ws_start = cursor;
+            while cursor < lower_bytes.len() && matches!(lower_bytes[cursor], b' ' | b'\t') {
+                cursor += 1;
+            }
+            if cursor < lower_bytes.len() && !is_value_delim(lower_bytes[cursor]) {
+                while cursor < lower_bytes.len() && !is_value_delim(lower_bytes[cursor]) {
+                    cursor += 1;
+                }
+            } else {
+                cursor = ws_start;
+            }
+        }
+        out.push_str("[REDACTED]");
+        pos = cursor;
+    }
+    out
+}
+
+pub(crate) fn read_log_tail(
+    source: &'static str,
+    path: Option<&Path>,
+    max_lines: usize,
+    filter_q: Option<&str>,
+) -> PanelLogsResponse {
+    let max_lines = max_lines.clamp(1, 500);
+    let Some(path) = path else {
+        return PanelLogsResponse {
+            source,
+            path: String::new(),
+            total_bytes: 0,
+            truncated: false,
+            lines: Vec::new(),
+        };
+    };
+    let path_str = path.display().to_string();
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return PanelLogsResponse {
+            source,
+            path: path_str,
+            total_bytes: 0,
+            truncated: false,
+            lines: Vec::new(),
+        };
+    };
+    let Ok(meta) = file.metadata() else {
+        return PanelLogsResponse {
+            source,
+            path: path_str,
+            total_bytes: 0,
+            truncated: false,
+            lines: Vec::new(),
+        };
+    };
+    if !meta.is_file() {
+        return PanelLogsResponse {
+            source,
+            path: path_str,
+            total_bytes: 0,
+            truncated: false,
+            lines: Vec::new(),
+        };
+    }
+    let total_bytes = meta.len();
+    let mut truncated = total_bytes > LOG_TAIL_MAX_BYTES;
+    if truncated
+        && file
+            .seek(SeekFrom::Start(total_bytes - LOG_TAIL_MAX_BYTES))
+            .is_err()
+    {
+        return PanelLogsResponse {
+            source,
+            path: path_str,
+            total_bytes,
+            truncated: false,
+            lines: Vec::new(),
+        };
+    }
+    let mut buf = Vec::with_capacity(total_bytes.min(LOG_TAIL_MAX_BYTES) as usize);
+    if file.take(LOG_TAIL_MAX_BYTES).read_to_end(&mut buf).is_err() {
+        return PanelLogsResponse {
+            source,
+            path: path_str,
+            total_bytes,
+            truncated: false,
+            lines: Vec::new(),
+        };
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let body = if truncated {
+        match text.find('\n') {
+            Some(idx) => &text[idx + 1..],
+            None => text.as_ref(),
+        }
+    } else {
+        text.as_ref()
+    };
+    let q_lower = filter_q
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let mut matched: Vec<String> = body
+        .lines()
+        .map(redact_log_line)
+        .filter(|line| {
+            q_lower
+                .as_deref()
+                .is_none_or(|needle| line.to_lowercase().contains(needle))
+        })
+        .collect();
+    if matched.len() > max_lines {
+        truncated = true;
+        let drain_count = matched.len() - max_lines;
+        matched.drain(..drain_count);
+    }
+    PanelLogsResponse {
+        source,
+        path: path_str,
+        total_bytes,
+        truncated,
+        lines: matched,
     }
 }
 
@@ -1734,6 +2124,7 @@ mod tests {
             },
             auto_cleanup: StorageAutoCleanup::default(),
             update_busy: false,
+            xray_core: None,
         };
         let v = serde_json::to_value(&report).unwrap();
         assert_eq!(v["reclaimableBytes"], 1200);
@@ -1856,6 +2247,7 @@ mod tests {
             true,
             false,
             StorageAutoCleanup::default(),
+            None,
         );
         // Active DNS list is separate from orphaned DNS list (zero double-counting)
         assert_eq!(report_idle.breakdown.dns_blocklist_bytes, 640);
@@ -1890,6 +2282,7 @@ mod tests {
             true,
             true,
             StorageAutoCleanup::default(),
+            None,
         );
         assert_eq!(report_busy.reclaimable_by_category.backups_bytes, 900 + 750);
         assert_eq!(
@@ -2275,5 +2668,201 @@ mod tests {
         assert_eq!(second_snap.last_freed_bytes, 0);
         assert_eq!(second_snap.total_freed_bytes, first_snap.total_freed_bytes);
         assert!(second_snap.last_run_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn xray_managed_redundancy_and_discard() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let rt_dir = dir.path().join("rt");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&rt_dir).unwrap();
+
+        let archive_path = data_dir.join(crate::core_store::STORE_NAME);
+        fs::write(&archive_path, vec![0xAAu8; 4096]).unwrap();
+
+        let key = "test-xray-managed-key".to_owned();
+        let app = App::test_storage_app(data_dir.clone(), rt_dir, None, Some(key.clone())).await;
+        app.set_xray_core_meta(crate::core_store::XrayCoreMeta {
+            system_version: Some("26.11.9".into()),
+            managed_version: Some("26.11.9".into()),
+            managed_active: false,
+            managed_tmp_bytes: 0,
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let routes = router().with_state(Arc::clone(&app));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, routes).await;
+        });
+        let client = reqwest::Client::new();
+
+        // 1. Redundant managed archive: managedRedundant=true, reclaimableByCategory.xrayCoreBytes=4096
+        let res = client
+            .get(format!("{base}/api/system/storage"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&res.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["xrayCore"]["systemVersion"], "26.11.9");
+        assert_eq!(body["xrayCore"]["managedVersion"], "26.11.9");
+        assert_eq!(body["xrayCore"]["managedActive"], false);
+        assert_eq!(body["xrayCore"]["managedArchiveBytes"], 4096);
+        assert_eq!(body["xrayCore"]["managedTmpBytes"], 0);
+        assert_eq!(body["xrayCore"]["managedRedundant"], true);
+        assert_eq!(body["reclaimableByCategory"]["xrayCoreBytes"], 4096);
+        assert!(body["safeReclaimableBytes"].as_u64().unwrap() >= 4096);
+
+        // 2. Auto-cleanup removes redundant xray-managed.gz and clears managedVersion
+        let outcome = run_auto_cleanup(&app).await;
+        match outcome {
+            AutoCleanupOutcome::Completed { freed_bytes, .. } => {
+                assert!(freed_bytes >= 4096);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert!(!archive_path.exists());
+        assert_eq!(app.xray_core_meta().managed_version, None);
+
+        // 3. Re-create redundant archive -> allSafe also removes it
+        fs::write(&archive_path, vec![0xBBu8; 2048]).unwrap();
+        app.set_xray_core_meta(crate::core_store::XrayCoreMeta {
+            system_version: Some("26.11.9".into()),
+            managed_version: Some("26.10.0".into()),
+            managed_active: false,
+            managed_tmp_bytes: 0,
+        });
+        let res = client
+            .post(format!("{base}/api/system/storage/cleanup"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(r#"{"allSafe":true}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&res.bytes().await.unwrap()).unwrap();
+        assert!(body["freedBytes"].as_u64().unwrap() >= 2048);
+        assert!(!archive_path.exists());
+        assert_eq!(body["storage"]["xrayCore"]["managedRedundant"], false);
+        assert!(body["storage"]["xrayCore"].get("managedVersion").is_none());
+
+        // 4. Active managed archive: NOT redundant, NOT auto-deleted, NOT deleted by allSafe
+        fs::write(&archive_path, vec![0xCCu8; 3072]).unwrap();
+        app.set_xray_core_meta(crate::core_store::XrayCoreMeta {
+            system_version: Some("26.11.9".into()),
+            managed_version: Some("26.12.1".into()),
+            managed_active: true,
+            managed_tmp_bytes: 20_000_000,
+        });
+        let res = client
+            .get(format!("{base}/api/system/storage"))
+            .send()
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&res.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["xrayCore"]["managedActive"], true);
+        assert_eq!(body["xrayCore"]["managedRedundant"], false);
+        assert_eq!(body["xrayCore"]["managedArchiveBytes"], 3072);
+        assert_eq!(body["xrayCore"]["managedTmpBytes"], 20_000_000);
+        assert_eq!(body["reclaimableByCategory"]["xrayCoreBytes"], 0);
+
+        let auto_active = run_auto_cleanup(&app).await;
+        assert!(matches!(
+            auto_active,
+            AutoCleanupOutcome::Completed { freed_bytes: 0, .. }
+        ));
+        assert!(
+            archive_path.exists(),
+            "active xray-managed.gz must NOT be auto-deleted"
+        );
+
+        let res = client
+            .post(format!("{base}/api/system/storage/cleanup"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(r#"{"allSafe":true}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        assert!(
+            archive_path.exists(),
+            "allSafe must NOT delete active xray-managed.gz"
+        );
+
+        // 5. Explicit discardManagedXray while updater busy returns 409 Conflict
+        let busy_guard = app.updater.try_lock().unwrap();
+        let res = client
+            .post(format!("{base}/api/system/storage/cleanup"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(r#"{"discardManagedXray":true}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::CONFLICT);
+        assert!(archive_path.exists());
+        drop(busy_guard);
+
+        // 6. Explicit discardManagedXray while idle removes archive while preserving managedActive=true (zero VPN downtime!)
+        let res = client
+            .post(format!("{base}/api/system/storage/cleanup"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(r#"{"discardManagedXray":true}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&res.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["freedBytes"], 3072);
+        assert!(!archive_path.exists());
+        assert_eq!(body["storage"]["xrayCore"]["managedActive"], true);
+        assert_eq!(body["storage"]["xrayCore"]["managedVersion"], "26.12.1");
+        assert_eq!(body["storage"]["xrayCore"]["managedArchiveBytes"], 0);
+        assert_eq!(body["storage"]["xrayCore"]["managedTmpBytes"], 20_000_000);
+        assert_eq!(body["storage"]["xrayCore"]["managedRedundant"], false);
+
+        // 7. Symlink safety: symlink named xray-managed.gz is ignored and target untouched
+        let target = dir.path().join("do-not-touch");
+        fs::write(&target, b"keep-me").unwrap();
+        symlink(&target, &archive_path).unwrap();
+        assert_eq!(discard_managed_xray_file(&data_dir), 0);
+        assert!(target.exists());
+
+        server.abort();
+    }
+
+    #[test]
+    fn redact_log_line_handles_multi_cookie_and_json_auth_headers() {
+        let multi_cookie =
+            redact_log_line("GET /api Cookie: lang=ru; routehub_session=SECRET_TOKEN_123");
+        assert!(
+            !multi_cookie.contains("SECRET_TOKEN_123"),
+            "leaked: {multi_cookie}"
+        );
+        assert!(!multi_cookie.contains("lang=ru"), "leaked: {multi_cookie}");
+        assert!(
+            multi_cookie.contains("Cookie: [REDACTED]"),
+            "got: {multi_cookie}"
+        );
+
+        let json_auth =
+            redact_log_line(r#"{"Authorization": "Bearer super-secret-jwt", "ok": true}"#);
+        assert!(
+            !json_auth.contains("super-secret-jwt"),
+            "leaked: {json_auth}"
+        );
+        assert!(json_auth.contains("[REDACTED]"), "got: {json_auth}");
     }
 }

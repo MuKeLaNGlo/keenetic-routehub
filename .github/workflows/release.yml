@@ -159,6 +159,12 @@ jobs:
         run: |
           VERSION="${RELEASE_TAG#v}"
           TITLE="RouteHub ${RELEASE_TAG}"
+          notes_args=()
+          if [ -f .github/release-notes.md ] && grep -Fq "$RELEASE_TAG" .github/release-notes.md; then
+            notes_args+=(--notes-file .github/release-notes.md)
+          else
+            notes_args+=(--generate-notes)
+          fi
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" \
               "release/routehub-${VERSION}-aarch64-3.10.ipk" \
@@ -172,13 +178,14 @@ jobs:
               --draft=false \
               --prerelease=false \
               --latest \
-              --title "$TITLE"
+              --title "$TITLE" \
+              "${notes_args[@]}"
           else
             create_args=(
               --repo "$GITHUB_REPOSITORY"
               --title "$TITLE"
               --latest
-              --generate-notes
+              "${notes_args[@]}"
             )
             if ! git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
               create_args+=(--target "$GITHUB_SHA")

@@ -13,8 +13,30 @@ use url::{Host, Url};
 pub const SETTINGS_LIMIT: usize = 64 << 10;
 pub const BLOCKLIST_LIMIT: u64 = 16 << 20;
 const MAX_DOMAINS: usize = 550_000;
+const MAX_REWRITES: usize = 128;
 const MAX_LINE: u64 = 65_536;
 const DEFAULT_LISTEN_PORT: u16 = 18955;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RewriteMatch {
+    #[default]
+    Exact,
+    Suffix,
+}
+
+fn default_rewrite_match() -> RewriteMatch {
+    RewriteMatch::Exact
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DnsRewrite {
+    pub domain: String,
+    #[serde(rename = "match", default = "default_rewrite_match")]
+    pub match_mode: RewriteMatch,
+    pub ip: String,
+}
 
 // Partial JSON requests start with Go-compatible zero values.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -31,6 +53,12 @@ pub struct Settings {
     pub lists: Vec<String>,
     #[serde(deserialize_with = "null_list")]
     pub exceptions: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "null_rewrites",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub rewrites: Vec<DnsRewrite>,
 }
 
 fn is_false(flag: &bool) -> bool {
@@ -38,6 +66,12 @@ fn is_false(flag: &bool) -> bool {
 }
 
 fn null_list<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    Option::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
+fn null_rewrites<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<DnsRewrite>, D::Error> {
     Option::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
@@ -112,6 +146,41 @@ impl Settings {
             }
         }
         self.exceptions = exceptions;
+        ensure!(
+            self.rewrites.len() <= MAX_REWRITES,
+            "поддерживается до {MAX_REWRITES} локальных DNS-записей"
+        );
+        let mut rewrites = Vec::with_capacity(self.rewrites.len());
+        let mut seen = std::collections::HashSet::with_capacity(self.rewrites.len());
+        for raw in self.rewrites {
+            ensure!(
+                !raw.domain.chars().any(char::is_control),
+                "укажите корректный домен для локальной DNS-записи"
+            );
+            let domain = canonical_name(&raw.domain);
+            ensure!(
+                domain_ok(&domain),
+                "укажите корректный домен для локальной DNS-записи"
+            );
+            let ip = raw
+                .ip
+                .trim()
+                .parse::<IpAddr>()
+                .map(|addr| addr.to_canonical().to_string())
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "укажите корректный IPv4 или IPv6 адрес для локальной DNS-записи"
+                    )
+                })?;
+            if seen.insert((domain.clone(), raw.match_mode)) {
+                rewrites.push(DnsRewrite {
+                    domain,
+                    match_mode: raw.match_mode,
+                    ip,
+                });
+            }
+        }
+        self.rewrites = rewrites;
         Ok(self)
     }
 }
@@ -465,5 +534,82 @@ mod tests {
         assert_eq!(parsed.len(), 1002);
         assert!(parsed.contains("_dmarc.tracker.example"));
         assert!(parsed.contains("ad_pixel.example"));
+    }
+
+    #[test]
+    fn rewrites_validate_normalize_dedup_and_enforce_limits() {
+        let mut settings = Settings {
+            rewrites: vec![
+                DnsRewrite {
+                    domain: " NAS.Homelab.LAN. ".into(),
+                    match_mode: RewriteMatch::Exact,
+                    ip: " 192.168.1.50 ".into(),
+                },
+                DnsRewrite {
+                    domain: "nas.homelab.lan".into(),
+                    match_mode: RewriteMatch::Exact,
+                    ip: "192.168.1.99".into(),
+                },
+                DnsRewrite {
+                    domain: "nas.homelab.lan".into(),
+                    match_mode: RewriteMatch::Suffix,
+                    ip: "::ffff:192.168.1.51".into(),
+                },
+                DnsRewrite {
+                    domain: "v6.home.arpa".into(),
+                    match_mode: RewriteMatch::Exact,
+                    ip: "fd00::10".into(),
+                },
+            ],
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(settings.rewrites.len(), 3);
+        assert_eq!(settings.rewrites[0].domain, "nas.homelab.lan");
+        assert_eq!(settings.rewrites[0].match_mode, RewriteMatch::Exact);
+        assert_eq!(settings.rewrites[0].ip, "192.168.1.50");
+        assert_eq!(settings.rewrites[1].match_mode, RewriteMatch::Suffix);
+        assert_eq!(settings.rewrites[1].ip, "192.168.1.51");
+        assert_eq!(settings.rewrites[2].ip, "fd00::10");
+
+        // Default match mode deserializes to Exact, and empty rewrites omits key.
+        let parsed: DnsRewrite =
+            serde_json::from_str(r#"{"domain":"router.lan","ip":"192.168.1.1"}"#).unwrap();
+        assert_eq!(parsed.match_mode, RewriteMatch::Exact);
+        let default_json = serde_json::to_value(Settings::fallback()).unwrap();
+        assert!(default_json.get("rewrites").is_none());
+
+        // Reject invalid domains (leading dot, whitespace, control char) and invalid IP.
+        for bad_domain in [".homelab.lan", "bad domain.lan", "foo\n.lan", "", "a..b"] {
+            let bad = Settings {
+                rewrites: vec![DnsRewrite {
+                    domain: bad_domain.into(),
+                    match_mode: RewriteMatch::Exact,
+                    ip: "192.168.1.1".into(),
+                }],
+                ..Settings::fallback()
+            };
+            assert!(bad.validate().is_err(), "domain {bad_domain:?} must fail");
+        }
+        let bad_ip = Settings {
+            rewrites: vec![DnsRewrite {
+                domain: "nas.lan".into(),
+                match_mode: RewriteMatch::Exact,
+                ip: "not-an-ip".into(),
+            }],
+            ..Settings::fallback()
+        };
+        assert!(bad_ip.validate().is_err());
+
+        // Reject > 128 rewrites.
+        settings.rewrites = (0..129)
+            .map(|i| DnsRewrite {
+                domain: format!("host{i}.lan"),
+                match_mode: RewriteMatch::Exact,
+                ip: "192.168.1.10".into(),
+            })
+            .collect();
+        assert!(settings.validate().is_err());
     }
 }

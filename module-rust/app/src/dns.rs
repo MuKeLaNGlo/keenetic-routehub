@@ -31,6 +31,7 @@ use tokio::{
 };
 use url::Url;
 
+pub use self::resolver::{DnsLogSnapshot, DnsQueryLog};
 pub use self::settings::{SETTINGS_LIMIT, Settings};
 use self::{
     resolver::{
@@ -379,6 +380,7 @@ impl LanDns {
 struct Core {
     resolver: RwLock<Arc<Resolver>>,
     exchange: Exchange,
+    query_log: Arc<std::sync::Mutex<DnsQueryLog>>,
 }
 
 impl Core {
@@ -386,11 +388,21 @@ impl Core {
         Arc::clone(&self.resolver.read().expect("DNS resolver"))
     }
 
-    async fn resolve(&self, query: &Message) -> Message {
+    async fn resolve(&self, query: &Message, client: Option<IpAddr>) -> Message {
         let resolver = self.resolver();
-        timeout(QUERY_TIMEOUT, resolver.resolve(&self.exchange, query))
-            .await
-            .unwrap_or_else(|_| error_reply(query, ResponseCode::ServFail))
+        let started = Instant::now();
+        match timeout(
+            QUERY_TIMEOUT,
+            resolver.resolve_for(&self.exchange, query, client),
+        )
+        .await
+        {
+            Ok(reply) => reply,
+            Err(_) => {
+                resolver.record_external_error(query, client, started);
+                error_reply(query, ResponseCode::ServFail)
+            }
+        }
     }
 }
 
@@ -447,9 +459,16 @@ impl DnsControl {
         })
         .await?;
         let enable_lan = settings.lan;
+        let query_log = Arc::new(std::sync::Mutex::new(DnsQueryLog::default()));
         let core = Arc::new(Core {
-            resolver: RwLock::new(Arc::new(Resolver::new(settings, blocklist, None))),
+            resolver: RwLock::new(Arc::new(Resolver::new(
+                settings,
+                blocklist,
+                None,
+                Arc::clone(&query_log),
+            ))),
             exchange: Exchange::new()?,
+            query_log,
         });
         let mut control = Self {
             path,
@@ -485,6 +504,7 @@ impl DnsControl {
                     previous.settings.clone(),
                     Arc::clone(&previous.blocklist),
                     Some(lan.native()),
+                    Arc::clone(&control.core.query_log),
                 ));
                 control.lan = Some(Arc::new(lan));
                 if enable_lan {
@@ -589,6 +609,28 @@ impl DnsControl {
             .adblock
             .then(|| resolver.settings.lists.first().cloned())
             .flatten()
+    }
+
+    pub fn query_log_snapshot(
+        &self,
+        only_blocked: bool,
+        q: Option<&str>,
+        client: Option<&str>,
+        limit: usize,
+    ) -> DnsLogSnapshot {
+        self.core
+            .query_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot(only_blocked, q, client, limit)
+    }
+
+    pub fn clear_query_log(&self) {
+        self.core
+            .query_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     pub async fn snapshot(&self) -> Overview {
@@ -853,7 +895,12 @@ impl DnsControl {
 
         self.lan_start_failed.store(false, Ordering::Release);
         *self.boot_error.write().expect("DNS status") = None;
-        let resolver = Resolver::new(next, blocklist, current.native);
+        let resolver = Resolver::new(
+            next,
+            blocklist,
+            current.native,
+            Arc::clone(&self.core.query_log),
+        );
         if let Some(health) = upstream_health {
             resolver.seed_health(health);
         } else {
@@ -1467,7 +1514,12 @@ async fn refresh_blocklist_task(
                 .await;
                 return Ok(());
             }
-            let next = Resolver::new(current.settings.clone(), list, current.native);
+            let next = Resolver::new(
+                current.settings.clone(),
+                list,
+                current.native,
+                Arc::clone(&core.query_log),
+            );
             next.copy_health_from(&current);
             *core.resolver.write().expect("DNS resolver") = Arc::new(next);
             let mut err = boot_error.write().expect("DNS status");
@@ -1629,17 +1681,20 @@ async fn serve_udp(socket: UdpSocket, allowed: IpNet, core: Arc<Core>, permits: 
                 let Ok((n, source)) = incoming else { return };
                 if !allowed_client(source, allowed, listen) { continue; }
                 let Ok(query) = Message::from_vec(&packet[..n]) else { continue };
+                let client_ip = source.ip().to_canonical();
                 if let Ok(permit) = Arc::clone(&permits).try_acquire_owned() {
                     let socket = Arc::clone(&socket);
                     let core = Arc::clone(&core);
                     tasks.spawn(async move {
                         let _permit = permit;
-                        let answer = core.resolve(&query).await;
+                        let answer = core.resolve(&query, Some(client_ip)).await;
                         if let Ok(wire) = udp_wire(&answer, &query) {
                             let _ = socket.send_to(&wire, source).await;
                         }
                     });
                 } else {
+                    core.resolver()
+                        .record_external_error(&query, Some(client_ip), Instant::now());
                     let answer = error_reply(&query, ResponseCode::ServFail);
                     if let Ok(wire) = udp_wire(&answer, &query) {
                         let _ = socket.send_to(&wire, source).await;
@@ -1666,11 +1721,12 @@ async fn serve_tcp(
             incoming = listener.accept() => {
                 let Ok((stream, source)) = incoming else { return };
                 if !allowed_client(source, allowed, listen) { continue; }
+                let client_ip = source.ip().to_canonical();
                 if let Ok(permit) = Arc::clone(&permits).try_acquire_owned() {
                     let core = Arc::clone(&core);
                     tasks.spawn(async move {
                         let _permit = permit;
-                        let _ = tcp_queries(stream, core).await;
+                        let _ = tcp_queries(stream, client_ip, core).await;
                     });
                 }
             }
@@ -1678,11 +1734,11 @@ async fn serve_tcp(
     }
 }
 
-async fn tcp_queries(mut stream: TcpStream, core: Arc<Core>) -> Result<()> {
+async fn tcp_queries(mut stream: TcpStream, client: IpAddr, core: Arc<Core>) -> Result<()> {
     loop {
         let packet = timeout(Duration::from_secs(4), read_frame(&mut stream)).await??;
         let query = Message::from_vec(&packet)?;
-        let answer = core.resolve(&query).await;
+        let answer = core.resolve(&query, Some(client)).await;
         timeout(QUERY_TIMEOUT, write_frame(&mut stream, &answer.to_vec()?)).await??;
     }
 }
@@ -1801,6 +1857,7 @@ mod tests {
             lan: true,
             lists: vec!["pro".into()],
             exceptions: vec!["safe.example".into()],
+            rewrites: vec![],
         };
         let mut out = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
         serde_json::to_writer(&mut out, &saved).unwrap();
@@ -1866,6 +1923,7 @@ mod tests {
             lan: true,
             lists: vec!["normal".into()],
             exceptions: vec![],
+            rewrites: vec![],
         };
         let mut out = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
         serde_json::to_writer(&mut out, &saved).unwrap();
@@ -2064,5 +2122,111 @@ mod tests {
         assert_eq!(rt.backoff_delta(), chrono::TimeDelta::hours(2));
         rt.consecutive_failures = 3;
         assert_eq!(rt.backoff_delta(), chrono::TimeDelta::hours(6));
+    }
+
+    #[tokio::test]
+    async fn default_overview_matches_dns_defaults_body_and_log_survives_reload() {
+        use hickory_proto::rr::{RData, Record, rdata::A};
+
+        let directory = tempfile::tempdir().unwrap();
+        let control = DnsControl::start(
+            directory.path().into(),
+            None,
+            "127.0.0.0/8".parse().unwrap(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let expected_defaults: serde_json::Value =
+            serde_json::from_str(include_str!("../../rust/app-cases/http/dns-defaults.body"))
+                .unwrap();
+        let actual_defaults = serde_json::to_value(control.snapshot().await).unwrap();
+        assert!(
+            actual_defaults.get("rewrites").is_none(),
+            "empty rewrites must be omitted from GET /api/dns"
+        );
+        for (k, v) in expected_defaults.as_object().unwrap() {
+            assert_eq!(
+                actual_defaults.get(k),
+                Some(v),
+                "dns-defaults.body key {k} mismatch"
+            );
+        }
+        control.shutdown().await;
+
+        // Verify UDP queries populate log and log persists across Resolver swap in apply().
+        let udp_up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = udp_up.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, src)) = udp_up.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..len]).unwrap();
+                let mut reply = error_reply(&req, ResponseCode::NoError);
+                reply.answers.push(Record::from_rdata(
+                    req.queries[0].name().clone(),
+                    60,
+                    RData::A(A(Ipv4Addr::new(93, 184, 216, 34))),
+                ));
+                udp_up.send_to(&reply.to_vec().unwrap(), src).await.unwrap();
+            }
+        });
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let control2 = DnsControl::start(
+            dir2.path().into(),
+            Some("127.0.0.1:0".parse().unwrap()),
+            "127.0.0.0/8".parse().unwrap(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let listen = control2.snapshot().await.listen.unwrap();
+        let settings = Settings {
+            protocol: "plain".into(),
+            primary: upstream_addr.to_string(),
+            secondary: String::new(),
+            cache: true,
+            adblock: false,
+            rewrites: vec![self::settings::DnsRewrite {
+                domain: "box.lan".into(),
+                match_mode: self::settings::RewriteMatch::Exact,
+                ip: "192.168.1.50".into(),
+            }],
+            ..Settings::fallback()
+        };
+        control2.apply(settings.clone()).await.unwrap();
+
+        let mut req = test_query().unwrap();
+        req.queries[0] = Query::query(Name::from_ascii("box.lan.").unwrap(), RecordType::A);
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_sock.connect(listen).await.unwrap();
+        client_sock.send(&req.to_vec().unwrap()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = timeout(Duration::from_secs(2), client_sock.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp = Message::from_vec(&buf[..n]).unwrap();
+        assert_eq!(resp.answers.len(), 1);
+
+        // Apply settings again (swaps Resolver); query log must be preserved!
+        let mut settings2 = settings;
+        settings2.cache = false;
+        control2.apply(settings2).await.unwrap();
+
+        let log_snap = control2.query_log_snapshot(false, None, None, 50);
+        assert_eq!(log_snap.total_queries, 1);
+        assert_eq!(log_snap.entries.len(), 1);
+        assert_eq!(log_snap.entries[0].domain, "box.lan");
+        assert_eq!(log_snap.entries[0].outcome, "rewrite");
+        assert_eq!(log_snap.entries[0].client, "127.0.0.1");
+        assert_eq!(log_snap.entries[0].answer.as_deref(), Some("192.168.1.50"));
+
+        control2.shutdown().await;
+        upstream.abort();
     }
 }

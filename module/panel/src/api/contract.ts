@@ -369,6 +369,14 @@ export interface DnsServer {
   via: Action
 }
 
+export type DnsRewriteMatch = 'exact' | 'suffix'
+
+export interface DnsRewrite {
+  domain: string
+  match: DnsRewriteMatch
+  ip: string
+}
+
 export interface DnsPolicy {
   id: Id
   name: string
@@ -384,6 +392,7 @@ export interface DnsPolicy {
   lan?: boolean
   blocklists: string[]
   exceptions: string[]
+  rewrites?: DnsRewrite[]
 }
 
 export type ZapretServiceId = 'youtube' | 'discord'
@@ -567,6 +576,7 @@ export interface DnsState {
   lan?: boolean
   lists: string[]
   exceptions: string[]
+  rewrites?: DnsRewrite[]
   enabled: boolean
   lanAvailable?: boolean
   lanActive?: boolean
@@ -579,6 +589,42 @@ export interface DnsState {
   blocklistSizeBytes?: number
   blocklistError?: string
   blocklistRefreshing?: boolean
+}
+
+export type DnsLogOutcome = 'allowed' | 'cached' | 'blocked' | 'native' | 'rewrite' | 'error'
+
+export interface DnsLogEntry {
+  id: number
+  at: IsoTime
+  client: string
+  domain: string
+  qtype: string
+  outcome: DnsLogOutcome
+  latencyMs: number
+  upstream?: string
+  answer?: string
+}
+
+export interface DnsTopBlocked {
+  domain: string
+  count: number
+}
+
+export interface DnsLogResponse {
+  entries: DnsLogEntry[]
+  totalQueries: number
+  totalBlocked: number
+  topBlocked: DnsTopBlocked[]
+}
+
+export type SystemLogSource = 'routehub' | 'update-helper'
+
+export interface SystemLogResponse {
+  source: SystemLogSource
+  path: string
+  totalBytes: number
+  truncated: boolean
+  lines: string[]
 }
 
 export interface Runtime {
@@ -602,6 +648,7 @@ export interface Runtime {
     lanActive?: boolean
     error?: string
     blocklist?: DnsBlocklistState
+    rewrites?: DnsRewrite[]
   }>
   zapret: Record<ZapretServiceId, ZapretServiceRuntime>
   zapretTelemetry?: ZapretTelemetry
@@ -1112,6 +1159,16 @@ export interface StorageReclaimableBreakdown {
   tempBytes: number
   backupsBytes: number
   rollbackBytes: number
+  xrayCoreBytes?: number
+}
+
+export interface XrayStorageInfo {
+  systemVersion?: string | null
+  managedVersion?: string | null
+  managedActive: boolean
+  managedArchiveBytes: number
+  managedTmpBytes: number
+  managedRedundant: boolean
 }
 
 export interface StorageAutoCleanup {
@@ -1137,6 +1194,7 @@ export interface SystemStorageReport {
   safeReclaimableBytes?: number
   reclaimableByCategory?: StorageReclaimableBreakdown
   autoCleanup?: StorageAutoCleanup
+  xrayCore?: XrayStorageInfo
   updateBusy: boolean
 }
 
@@ -1146,6 +1204,7 @@ export interface StorageCleanupRequest {
   cleanLogs?: boolean
   cleanTemp?: boolean
   cleanBackups?: boolean
+  discardManagedXray?: boolean
   allSafe?: boolean
 }
 
@@ -1203,6 +1262,9 @@ export interface RouteHubApi {
   getTraffic(period: TrafficPeriod): Promise<TrafficSeries>
   getRouterResources?(): Promise<RouterResources>
   getServiceLogStorage?(): Promise<ServiceLogStorage>
+  getSystemLogs?(params?: { source?: SystemLogSource; lines?: number; q?: string }): Promise<SystemLogResponse>
+  getDnsLog?(params?: { onlyBlocked?: boolean; q?: string; client?: string; limit?: number }): Promise<DnsLogResponse>
+  clearDnsLog?(): Promise<{ cleared: boolean }>
   getEvents(): Promise<JournalEvent[]>
   getTasks(): Promise<Task[]>
   getRevisions(): Promise<Revision[]>

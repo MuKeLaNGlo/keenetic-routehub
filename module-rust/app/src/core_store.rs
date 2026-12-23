@@ -11,7 +11,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tempfile::{Builder, NamedTempFile};
 
-const STORE_NAME: &str = "xray-managed.gz";
+pub(crate) const STORE_NAME: &str = "xray-managed.gz";
 const MAX_ARCHIVE: u64 = 25 << 20;
 const MAX_BINARY: u64 = 60 << 20;
 const DISK_RESERVE: u64 = 6 << 20;
@@ -33,6 +33,26 @@ impl ManagedCore {
     pub(crate) fn version(&self) -> &str {
         &self.version
     }
+
+    pub(crate) fn tmp_bytes(&self) -> u64 {
+        self.executable
+            .as_file()
+            .metadata()
+            .map_or(0, |meta| meta.len())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct XrayCoreMeta {
+    pub system_version: Option<String>,
+    pub managed_version: Option<String>,
+    pub managed_active: bool,
+    pub managed_tmp_bytes: u64,
+}
+
+pub(crate) struct RestoreOutcome {
+    pub managed: Option<ManagedCore>,
+    pub meta: XrayCoreMeta,
 }
 
 pub(crate) struct PendingCore {
@@ -60,10 +80,22 @@ pub(crate) async fn restore(
     config_path: &Path,
     runtime_dir: &Path,
     base_core: &Path,
+    base_version: &str,
     xray_config: &crate::xray::ConfigFile,
-) -> Result<Option<ManagedCore>> {
+) -> Result<RestoreOutcome> {
+    let normalized_base = base_version.trim();
+    let normalized_base = normalized_base.strip_prefix('v').unwrap_or(normalized_base);
+    let initial_system_version = (!normalized_base.is_empty()).then(|| normalized_base.to_owned());
     if !managed_supported() {
-        return Ok(None);
+        return Ok(RestoreOutcome {
+            managed: None,
+            meta: XrayCoreMeta {
+                system_version: initial_system_version,
+                managed_version: None,
+                managed_active: false,
+                managed_tmp_bytes: 0,
+            },
+        });
     }
     let store = config_path.with_file_name(STORE_NAME);
     let runtime_dir = runtime_dir.to_owned();
@@ -75,18 +107,50 @@ pub(crate) async fn restore(
     })
     .await??
     else {
-        return Ok(None);
+        return Ok(RestoreOutcome {
+            managed: None,
+            meta: XrayCoreMeta {
+                system_version: initial_system_version,
+                managed_version: None,
+                managed_active: false,
+                managed_tmp_bytes: 0,
+            },
+        });
     };
-    let base = core_version(base_core).await;
+    let managed_tmp_bytes = executable.as_file().metadata().map_or(0, |meta| meta.len());
+    let base = if version_parts(normalized_base).is_some() {
+        normalized_base.to_owned()
+    } else {
+        core_version(base_core).await
+    };
     let version = core_version(executable.path()).await;
+    let system_version = (!base.is_empty()).then_some(base.clone());
+    let managed_version = (!version.is_empty()).then_some(version.clone());
     if !version_is_newer(&version, &base) {
-        return Ok(None);
+        drop(executable);
+        return Ok(RestoreOutcome {
+            managed: None,
+            meta: XrayCoreMeta {
+                system_version,
+                managed_version,
+                managed_active: false,
+                managed_tmp_bytes: 0,
+            },
+        });
     }
     crate::xray::check(executable.path(), xray_config).await?;
-    Ok(Some(ManagedCore {
-        executable,
-        version,
-    }))
+    Ok(RestoreOutcome {
+        managed: Some(ManagedCore {
+            executable,
+            version,
+        }),
+        meta: XrayCoreMeta {
+            system_version,
+            managed_version,
+            managed_active: true,
+            managed_tmp_bytes,
+        },
+    })
 }
 
 fn open_store(path: &Path) -> Result<Option<File>> {

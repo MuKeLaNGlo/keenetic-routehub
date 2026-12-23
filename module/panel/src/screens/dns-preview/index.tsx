@@ -9,12 +9,14 @@ import { EmptyState, Notice, Page, Panel, SkeletonBlock } from '@/components/rh/
 import { PreviewHeader } from '@/components/rh/preview-header'
 import { StatusDot } from '@/components/rh/status'
 import { Button } from '@/components/ui/button'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { segmentName } from '@/lib/entities'
 import { cn } from '@/lib/utils'
 import { DnsCheck, type DnsCheckSession } from '@/screens/dns/check'
+import { QueryLog } from '@/screens/dns/QueryLog'
 import { PolicySettings } from '@/screens/dns/settings'
 import { useCaps, useRuntime, useServerConfig, useTopology } from '@/state/resource'
-import { href, useRoute } from '@/state/router'
+import { href, setQuery, useRoute } from '@/state/router'
 import { ResolverEditor } from './ResolverEditor'
 import { resolverStatus } from './status'
 
@@ -86,7 +88,9 @@ export default function DnsPreview() {
   const requestedId = route.query.get('policy')
   const selected = policies.find((policy) => policy.id === requestedId) ?? policies.find((policy) => policy.managed) ?? policies[0]
   const selectedId = selected?.id
-  const checkLink = route.query.get('tab') === 'checks'
+  const tabParam = route.query.get('tab')
+  const checkLink = tabParam === 'checks'
+  const activeTab = api.getDnsLog && tabParam === 'log' ? 'log' : 'settings'
   const dnsRt = selected ? runtime.data?.dns[selected.id] : undefined
   const dnsError = dnsRt?.error || (runtime.data?.services.dns.state === 'failed' ? runtime.data.services.dns.detail : undefined)
   const lanInactive = Boolean(selected?.lan && dnsRt?.lanActive === false)
@@ -187,55 +191,87 @@ export default function DnsPreview() {
 
         {requestedId && server && !policies.some(({ id }) => id === requestedId) && <p className="text-xs text-muted-foreground">Политика из ссылки отсутствует в конфигурации.</p>}
 
-        {selected && (
-          <section aria-labelledby="dns-settings-title" className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 id="dns-settings-title" className="text-base font-semibold">Настройки DNS</h2>
-              <NetworkLinks policy={selected} topology={topology.data} />
-            </div>
-            {selected.managed ? (
-              <div className="grid items-start gap-3 @min-[790px]:grid-cols-[minmax(0,1.12fr)_minmax(0,1fr)]">
-                <ResolverEditor key={selected.id} policy={selected} uplinkId={caps.data?.ispUplinks[0]?.id} disabled={!canEdit} />
-                <Panel className="overflow-hidden rounded-2xl">
-                  <h3 className="border-b px-3.5 py-3 text-sm font-semibold">Обработка запросов</h3>
-                  <PolicySettings key={selected.id} policy={selected} compact disabled={!canEdit} />
-                </Panel>
+        {(() => {
+          const managedPolicy = selected?.managed ? selected : policies.find((p) => p.managed) ?? selected
+          const settingsContent = (
+            <>
+              {selected && (
+                <section aria-labelledby="dns-settings-title" className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 id="dns-settings-title" className="text-base font-semibold">Настройки DNS</h2>
+                    <NetworkLinks policy={selected} topology={topology.data} />
+                  </div>
+                  {selected.managed ? (
+                    <div className="grid items-start gap-3 @min-[790px]:grid-cols-[minmax(0,1.12fr)_minmax(0,1fr)]">
+                      <ResolverEditor key={selected.id} policy={selected} uplinkId={caps.data?.ispUplinks[0]?.id} disabled={!canEdit} />
+                      <Panel className="overflow-hidden rounded-2xl">
+                        <h3 className="border-b px-3.5 py-3 text-sm font-semibold">Обработка запросов</h3>
+                        <PolicySettings key={selected.id} policy={selected} compact disabled={!canEdit} />
+                      </Panel>
+                    </div>
+                  ) : (
+                    <Panel className="rounded-xl px-3.5 py-3 text-[13px] text-muted-foreground">
+                      Этой сети отвечает штатный DNS Keenetic. Настройки резолвера доступны в KeeneticOS.
+                    </Panel>
+                  )}
+                </section>
+              )}
+
+              {selected && (
+                <section ref={diagnostics} aria-labelledby="dns-diagnostics-title" className="scroll-mt-20 space-y-2">
+                  <h2 id="dns-diagnostics-title" className="text-base font-semibold">Диагностика DNS</h2>
+                  {selected.managed ? (
+                    <>
+                      {!current && (staleReason || !runtime.data) && <p className="text-xs text-muted-foreground">Дождитесь связи с роутером и его текущей ревизии.</p>}
+                      <Panel className="rounded-2xl">
+                        <DnsCheck
+                          key={selected.id}
+                          compact
+                          policy={selected}
+                          disabled={!current}
+                          revision={current?.loadedRevision}
+                          session={checks[selected.id]}
+                          onSessionChange={(update) => updateCheckSession(selected.id, update)}
+                        />
+                      </Panel>
+                    </>
+                  ) : (
+                    <Panel className="rounded-xl px-3.5 py-3 text-[13px] text-muted-foreground">
+                      Проверки RouteHub доступны для сетей с управляемым DNS.
+                    </Panel>
+                  )}
+                </section>
+              )}
+
+              {server && <DnsLimits perDevice={caps.data?.perDeviceDns} />}
+            </>
+          )
+
+          if (!api.getDnsLog) return settingsContent
+
+          return (
+            <Tabs
+              value={activeTab}
+              onValueChange={(value) => setQuery({ tab: value === 'log' ? 'log' : null })}
+              className="gap-3.5"
+            >
+              <div className="border-b border-border">
+                <TabsList variant="line" aria-label="Раздел DNS" className="h-9 p-0">
+                  <TabsTrigger className="px-3 after:bottom-[-3px]" value="settings">Настройки</TabsTrigger>
+                  <TabsTrigger className="px-3 after:bottom-[-3px]" value="log">Журнал запросов</TabsTrigger>
+                </TabsList>
               </div>
-            ) : (
-              <Panel className="rounded-xl px-3.5 py-3 text-[13px] text-muted-foreground">
-                Этой сети отвечает штатный DNS Keenetic. Настройки резолвера доступны в KeeneticOS.
-              </Panel>
-            )}
-          </section>
-        )}
 
-        {selected && (
-          <section ref={diagnostics} aria-labelledby="dns-diagnostics-title" className="scroll-mt-20 space-y-2">
-            <h2 id="dns-diagnostics-title" className="text-base font-semibold">Диагностика DNS</h2>
-            {selected.managed ? (
-              <>
-                {!current && (staleReason || !runtime.data) && <p className="text-xs text-muted-foreground">Дождитесь связи с роутером и его текущей ревизии.</p>}
-                <Panel className="rounded-2xl">
-                  <DnsCheck
-                    key={selected.id}
-                    compact
-                    policy={selected}
-                    disabled={!current}
-                    revision={current?.loadedRevision}
-                    session={checks[selected.id]}
-                    onSessionChange={(update) => updateCheckSession(selected.id, update)}
-                  />
-                </Panel>
-              </>
-            ) : (
-              <Panel className="rounded-xl px-3.5 py-3 text-[13px] text-muted-foreground">
-                Проверки RouteHub доступны для сетей с управляемым DNS.
-              </Panel>
-            )}
-          </section>
-        )}
+              <TabsContent value="settings" className="space-y-3.5">
+                {settingsContent}
+              </TabsContent>
 
-        {server && <DnsLimits perDevice={caps.data?.perDeviceDns} />}
+              <TabsContent value="log">
+                <QueryLog policy={managedPolicy} disabled={!canEdit} active={activeTab === 'log'} />
+              </TabsContent>
+            </Tabs>
+          )
+        })()}
       </div>
     </Page>
   )

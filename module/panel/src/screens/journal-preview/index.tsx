@@ -7,6 +7,7 @@ import { setQuery, useRoute } from '@/state/router'
 import { refetch, useResource } from '@/state/resource'
 import { bytes } from '@/lib/format'
 import { EventList } from './EventList'
+import { SystemLogViewer } from './SystemLogViewer'
 import { TelemetryPanel } from './TelemetryPanel'
 import './journal-preview.css'
 
@@ -48,7 +49,12 @@ function LogStorage() {
 
 export default function JournalPreview() {
   const route = useRoute()
-  const tab = route.query.get('tab') === 'events' || route.query.has('e') ? 'events' : 'telemetry'
+  const tabParam = route.query.get('tab')
+  const tab = tabParam === 'system-log' && api.getSystemLogs
+    ? 'system-log'
+    : tabParam === 'events' || route.query.has('e')
+      ? 'events'
+      : 'telemetry'
 
   return (
     <Page className="journal-preview pb-24 md:pb-14">
@@ -61,13 +67,16 @@ export default function JournalPreview() {
 
       <Tabs
         value={tab}
-        onValueChange={(value) => setQuery({ tab: value === 'events' ? 'events' : null, e: null })}
+        onValueChange={(value) => setQuery({ tab: value === 'telemetry' ? null : value, e: null })}
         className="gap-4"
       >
         <div className="border-b border-border">
           <TabsList variant="line" aria-label="Раздел журнала" className="h-9 p-0">
             <TabsTrigger className="px-3 after:bottom-[-3px]" value="telemetry">Телеметрия</TabsTrigger>
             <TabsTrigger className="px-3 after:bottom-[-3px]" value="events">События</TabsTrigger>
+            {api.getSystemLogs && (
+              <TabsTrigger className="px-3 after:bottom-[-3px]" value="system-log">Системный лог</TabsTrigger>
+            )}
           </TabsList>
         </div>
 
@@ -78,6 +87,11 @@ export default function JournalPreview() {
         <TabsContent value="telemetry">
           <TelemetryPanel />
         </TabsContent>
+        {api.getSystemLogs && (
+          <TabsContent value="system-log">
+            <SystemLogViewer active={tab === 'system-log'} />
+          </TabsContent>
+        )}
       </Tabs>
     </Page>
   )

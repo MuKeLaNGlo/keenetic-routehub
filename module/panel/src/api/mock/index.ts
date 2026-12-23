@@ -12,6 +12,8 @@ import type {
   CheckComparison,
   Config,
   DnsCheckResult,
+  DnsLogEntry,
+  DnsLogResponse,
   DnsState,
   EntityChange,
   GeoSource,
@@ -31,6 +33,8 @@ import type {
   StorageSettingsRequest,
   SubscriptionPreview,
   SubscriptionStatus,
+  SystemLogResponse,
+  SystemLogSource,
   SystemStorageReport,
   SystemUpdateActionResponse,
   SystemUpdateAvailable,
@@ -56,6 +60,7 @@ import {
   inMin,
   seedCapabilities,
   seedConfig,
+  seedDnsLog,
   seedEvents,
   seedFlows,
   seedGeo,
@@ -63,6 +68,7 @@ import {
   seedRuntime,
   seedStrategies,
   seedSubscriptionStatus,
+  seedSystemLogs,
   seedSystemStorage,
   seedSystemUpdate,
   seedTopology,
@@ -85,6 +91,7 @@ interface ServerState {
   systemUpdate: SystemUpdateStatus
   systemStorage: SystemStorageReport
   systemUpdateStartedAt: string
+  dnsLog: DnsLogEntry[]
   flags: ScenarioFlags
   /** Config to restore if a trial expires. */
   trialPrev: Config | null
@@ -117,6 +124,7 @@ function fresh(): ServerState {
     systemUpdate: seedSystemUpdate(),
     systemStorage: seedSystemStorage(),
     systemUpdateStartedAt: new Date(Date.now() - 3 * 86_400_000).toISOString(),
+    dnsLog: seedDnsLog(),
     flags: { ...DEFAULT_FLAGS },
     trialPrev: null,
     subscriptionApplied: false,
@@ -325,6 +333,68 @@ export class MockRouteHub implements RouteHubApi {
     await this.latency(80, 160)
     return clone(this.s.events)
   }
+  async getSystemLogs(params?: { source?: SystemLogSource; lines?: number; q?: string }): Promise<SystemLogResponse> {
+    await this.latency(80, 180)
+    const source: SystemLogSource = params?.source ?? 'routehub'
+    const limit = params?.lines && params.lines > 0 ? params.lines : 200
+    const allLines = seedSystemLogs(source)
+    const needle = params?.q?.trim().toLowerCase() ?? ''
+    const matched = needle ? allLines.filter((line) => line.toLowerCase().includes(needle)) : allLines
+    const truncated = matched.length > limit
+    const lines = truncated ? matched.slice(matched.length - limit) : matched
+    const totalBytes = allLines.reduce((sum, line) => sum + line.length + 1, 0)
+    return {
+      source,
+      path: source === 'update-helper' ? '/opt/var/log/routehub-update-helper.log' : '/opt/var/log/routehub.log',
+      totalBytes,
+      truncated,
+      lines,
+    }
+  }
+  async getDnsLog(params?: { onlyBlocked?: boolean; q?: string; client?: string; limit?: number }): Promise<DnsLogResponse> {
+    await this.latency(70, 160)
+    if (!Array.isArray(this.s.dnsLog)) this.s.dnsLog = seedDnsLog()
+    const all = this.s.dnsLog
+    const blockedCounts = new Map<string, number>()
+    let totalBlocked = 0
+    for (const entry of all) {
+      if (entry.outcome === 'blocked') {
+        totalBlocked += 1
+        blockedCounts.set(entry.domain, (blockedCounts.get(entry.domain) ?? 0) + 1)
+      }
+    }
+    const topBlocked = [...blockedCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 8)
+      .map(([domain, count]) => ({ domain, count }))
+    const needle = params?.q?.trim().toLowerCase() ?? ''
+    const client = params?.client?.trim().toLowerCase() ?? ''
+    const limit = params?.limit && params.limit > 0 ? params.limit : 200
+    const filtered = all
+      .filter((entry) => {
+        if (params?.onlyBlocked && entry.outcome !== 'blocked') return false
+        if (client && entry.client.toLowerCase() !== client) return false
+        if (needle) {
+          const hay = `${entry.domain} ${entry.client} ${entry.answer ?? ''} ${entry.upstream ?? ''} ${entry.qtype}`.toLowerCase()
+          if (!hay.includes(needle)) return false
+        }
+        return true
+      })
+      .slice(0, limit)
+    return {
+      entries: clone(filtered),
+      totalQueries: all.length,
+      totalBlocked,
+      topBlocked,
+    }
+  }
+  async clearDnsLog(): Promise<{ cleared: boolean }> {
+    await this.latency(100, 220)
+    this.requireWrite()
+    this.s.dnsLog = []
+    this.save()
+    return { cleared: true }
+  }
   async getTasks() {
     return clone(this.s.tasks)
   }
@@ -460,6 +530,9 @@ export class MockRouteHub implements RouteHubApi {
         + (st.breakdown.backupsBytes ?? 0)
       st.breakdown.otherBytes = installMount ? Math.max(0, installMount.usedBytes - tracked) : (defaults.breakdown.otherBytes ?? 0)
     }
+    if (!st.xrayCore) {
+      st.xrayCore = clone(defaults.xrayCore!)
+    }
     if (!st.reclaimableByCategory) {
       st.reclaimableByCategory = {
         revisionsBytes: Math.round(st.breakdown.revisionsBytes * 0.85),
@@ -467,7 +540,10 @@ export class MockRouteHub implements RouteHubApi {
         tempBytes: st.breakdown.tempBytes,
         backupsBytes: st.breakdown.backupsBytes ?? 0,
         rollbackBytes: this.s.systemUpdate.rollback.available ? st.breakdown.rollbackBytes : 0,
+        xrayCoreBytes: st.xrayCore.managedRedundant ? st.xrayCore.managedArchiveBytes : 0,
       }
+    } else if (st.reclaimableByCategory.xrayCoreBytes === undefined) {
+      st.reclaimableByCategory.xrayCoreBytes = st.xrayCore.managedRedundant ? st.xrayCore.managedArchiveBytes : 0
     }
     if (!st.autoCleanup) {
       st.autoCleanup = clone(defaults.autoCleanup!)
@@ -480,8 +556,9 @@ export class MockRouteHub implements RouteHubApi {
     } else {
       st.reclaimableByCategory.rollbackBytes = st.breakdown.rollbackBytes
     }
+    st.reclaimableByCategory.xrayCoreBytes = st.xrayCore.managedRedundant ? st.xrayCore.managedArchiveBytes : 0
     const r = st.reclaimableByCategory
-    st.safeReclaimableBytes = r.revisionsBytes + r.logsBytes + r.tempBytes + r.backupsBytes
+    st.safeReclaimableBytes = r.revisionsBytes + r.logsBytes + r.tempBytes + r.backupsBytes + (r.xrayCoreBytes ?? 0)
     st.reclaimableBytes = r.rollbackBytes + st.safeReclaimableBytes
     return st
   }
@@ -503,12 +580,32 @@ export class MockRouteHub implements RouteHubApi {
     const cleanLogs = Boolean(req.cleanLogs || req.allSafe)
     const cleanTemp = Boolean(req.cleanTemp || req.allSafe)
     const cleanBackups = Boolean(req.cleanBackups || req.allSafe)
+    const discardManagedXray = Boolean(req.discardManagedXray || (req.allSafe && st.xrayCore?.managedRedundant))
     if (req.discardRollback && this.s.systemUpdate.rollback.available) {
       freedInstall += st.breakdown.rollbackBytes
       st.breakdown.rollbackBytes = 0
       r.rollbackBytes = 0
       st.rollbackAvailable = false
       this.s.systemUpdate.rollback = { available: false, version: null, backedUpAt: null }
+    }
+    if (discardManagedXray && st.xrayCore && (st.xrayCore.managedArchiveBytes > 0 || st.xrayCore.managedTmpBytes > 0)) {
+      if (st.xrayCore.managedArchiveBytes > 0) {
+        freedInstall += st.xrayCore.managedArchiveBytes
+        st.breakdown.xrayCoreBytes = Math.max(0, st.breakdown.xrayCoreBytes - st.xrayCore.managedArchiveBytes)
+      }
+      if (st.xrayCore.managedTmpBytes > 0) {
+        freedTmp += st.xrayCore.managedTmpBytes
+        st.breakdown.tempBytes = Math.max(0, st.breakdown.tempBytes - st.xrayCore.managedTmpBytes)
+      }
+      st.xrayCore = {
+        ...st.xrayCore,
+        managedVersion: null,
+        managedActive: false,
+        managedArchiveBytes: 0,
+        managedTmpBytes: 0,
+        managedRedundant: false,
+      }
+      r.xrayCoreBytes = 0
     }
     if (pruneRevisions && r.revisionsBytes > 0) {
       freedInstall += r.revisionsBytes
@@ -613,6 +710,7 @@ export class MockRouteHub implements RouteHubApi {
       lan: policy?.lan,
       lists: policy?.blocklists ?? [],
       exceptions: policy?.exceptions ?? [],
+      rewrites: policy?.rewrites ?? [],
       enabled: policy?.managed ?? true,
       blocklistEntries: entries,
       sampleBlocked: true,

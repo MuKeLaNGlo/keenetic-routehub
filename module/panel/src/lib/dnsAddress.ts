@@ -113,6 +113,12 @@ function isLocalhostDomain(host: string): boolean {
   return clean === 'localhost' || clean.endsWith('.localhost')
 }
 
+export function isValidIpAddress(ip: string): boolean {
+  const value = ip.trim()
+  if (!value) return false
+  return parseIpv4Octets(value) !== null || canonicalIpv6(value) !== null
+}
+
 export function isValidDomain(host: string): boolean {
   const clean = host.replace(/\.$/, '').toLowerCase()
   if (!clean || clean.length > 253 || !clean.includes('.')) return false

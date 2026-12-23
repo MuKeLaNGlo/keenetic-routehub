@@ -70,6 +70,10 @@ impl CoreState {
             .filter_map(|task| serde_json::to_value(task).ok())
             .collect()
     }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        matches!(self.lock().state, "checking" | "updating")
+    }
 }
 
 impl CoreInner {
@@ -331,7 +335,9 @@ async fn check_background(app: Arc<App>, mut task: CoreTask) {
 async fn install_background(app: Arc<App>, mut task: CoreTask, candidate: ManagedCore) {
     let current = app.runtime_xray_version();
     let target = candidate.version().to_owned();
+    let _cleanup_guard = app.storage.cleanup_lock.lock().await;
     let result = app.install_core(candidate).await;
+    drop(_cleanup_guard);
     let mut state = app.cores.lock();
     let (history, outcome, error) = match result {
         Ok(()) => {

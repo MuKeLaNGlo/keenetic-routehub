@@ -88,6 +88,7 @@ pub(crate) struct App {
     pub(crate) storage: crate::storage::StorageState,
     pub(crate) diagnostics: crate::diagnostics_api::Diagnostics,
     dns: crate::dns::DnsControl,
+    xray_core_meta: RwLock<crate::core_store::XrayCoreMeta>,
     managed_awg_ports: RwLock<std::collections::HashMap<String, u16>>,
     geo_slot: tokio::sync::Semaphore,
 }
@@ -229,6 +230,31 @@ impl App {
         self.dns.active_blocklist_id()
     }
 
+    pub(crate) fn xray_core_meta(&self) -> crate::core_store::XrayCoreMeta {
+        self.xray_core_meta
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn mark_managed_xray_archive_discarded(&self) {
+        let mut meta = self
+            .xray_core_meta
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !meta.managed_active {
+            meta.managed_version = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_xray_core_meta(&self, next: crate::core_store::XrayCoreMeta) {
+        *self
+            .xray_core_meta
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    }
+
     #[cfg(test)]
     pub(crate) async fn test_storage_app(
         data_dir: PathBuf,
@@ -296,6 +322,10 @@ impl App {
             storage,
             diagnostics: crate::diagnostics_api::Diagnostics::default(),
             dns,
+            xray_core_meta: RwLock::new(crate::core_store::XrayCoreMeta {
+                system_version: Some("26.11.9".into()),
+                ..Default::default()
+            }),
             managed_awg_ports: RwLock::new(std::collections::HashMap::new()),
             geo_slot: tokio::sync::Semaphore::new(1),
         })
@@ -462,6 +492,10 @@ struct HandoffState {
     dns_lan_active: bool,
     zapret_active: bool,
     managed_core_path: Option<PathBuf>,
+    #[serde(default)]
+    system_xray_version: Option<String>,
+    #[serde(default)]
+    managed_xray_version: Option<String>,
     #[serde(default)]
     health_port: u16,
     #[serde(default)]
@@ -909,7 +943,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
             state.managed_core_path.clone(),
         ));
     }
-    let (xray, compiled_digest, managed, handoff_managed_path, capture_activated) =
+    let (xray, compiled_digest, managed, handoff_managed_path, capture_activated, xray_core_meta) =
         if let Some((adopted_engine, adopted_digest, managed_path)) = adopted_result {
             drop(compiled);
             drop(prepared);
@@ -924,12 +958,39 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                 )
                 .map(Arc::new);
             }
+            let managed_active = managed_path.as_ref().is_some_and(|p| p.exists());
+            let managed_tmp_bytes = managed_path
+                .as_ref()
+                .and_then(|p| std::fs::symlink_metadata(p).ok())
+                .filter(|m| m.is_file())
+                .map_or(0, |m| m.len());
+            let mut system_version = handoff
+                .as_ref()
+                .and_then(|s| s.system_xray_version.clone())
+                .or_else(|| (!managed_active && !version.is_empty()).then(|| version.clone()));
+            if managed_active && system_version.is_none() {
+                let probed = xray::version(&engine).await;
+                if !probed.is_empty() {
+                    system_version = Some(probed);
+                }
+            }
+            let managed_version = handoff
+                .as_ref()
+                .and_then(|s| s.managed_xray_version.clone())
+                .or_else(|| (managed_active && !version.is_empty()).then(|| version.clone()));
+            let xray_core_meta = core_store::XrayCoreMeta {
+                system_version,
+                managed_version,
+                managed_active,
+                managed_tmp_bytes,
+            };
             (
                 adopted_engine,
                 adopted_digest,
                 None,
                 managed_path,
                 adopted_capture,
+                xray_core_meta,
             )
         } else {
             if skip_initial_pin {
@@ -972,17 +1033,29 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
             let compiled_digest = xray_config.fingerprint()?;
             drop(compiled);
             drop(prepared);
-            let mut managed =
-                match core_store::restore(&config, runtime_dir.path(), &engine, &xray_config).await
-                {
-                    Ok(candidate) => candidate,
-                    Err(err) => {
-                        if let Some(log) = &log {
-                            let _ = log.append(&err.to_string());
-                        }
-                        None
+            let (mut managed, mut xray_core_meta) = match core_store::restore(
+                &config,
+                runtime_dir.path(),
+                &engine,
+                &version,
+                &xray_config,
+            )
+            .await
+            {
+                Ok(outcome) => (outcome.managed, outcome.meta),
+                Err(err) => {
+                    if let Some(log) = &log {
+                        let _ = log.append(&err.to_string());
                     }
-                };
+                    (
+                        None,
+                        core_store::XrayCoreMeta {
+                            system_version: (!version.is_empty()).then(|| version.clone()),
+                            ..Default::default()
+                        },
+                    )
+                }
+            };
             if let Some(candidate) = &managed {
                 repoint_core(&core_link, candidate.path())?;
             }
@@ -1010,6 +1083,8 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                             }
                             repoint_core(&core_link, &engine)?;
                             managed = None;
+                            xray_core_meta.managed_active = false;
+                            xray_core_meta.managed_tmp_bytes = 0;
                         }
                     }
                 }
@@ -1023,7 +1098,14 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                     return Err(err);
                 }
             };
-            (xray, compiled_digest, managed, None, capture.is_some())
+            (
+                xray,
+                compiled_digest,
+                managed,
+                None,
+                capture.is_some(),
+                xray_core_meta,
+            )
         };
     if version.is_empty() {
         published
@@ -1129,6 +1211,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         storage,
         diagnostics,
         dns,
+        xray_core_meta: RwLock::new(xray_core_meta),
         managed_awg_ports: RwLock::new(awg.ports()),
         geo_slot: tokio::sync::Semaphore::new(1),
     });
@@ -1174,6 +1257,8 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         .route("/api/dns", get(dns_status).put(dns_apply))
         .route("/api/dns/test", post(dns_test))
         .route("/api/dns/blocklist/refresh", post(dns_blocklist_refresh))
+        .route("/api/dns/log", get(dns_log))
+        .route("/api/dns/log/clear", post(dns_log_clear))
         .route("/api/panel/capabilities", get(capabilities))
         .route(
             "/api/geoip",
@@ -1202,6 +1287,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                 )
             }),
         )
+        .route("/api/panel/logs", get(panel_logs))
         .route("/api/panel/revisions", get(revisions))
         .route("/api/panel/revisions/restore", post(restore_revision))
         .route("/api/panel/apply/preview", post(preview_plan))
@@ -1331,6 +1417,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                     (port, user.to_owned(), pass.to_owned())
                 })
                 .unwrap_or_default();
+            let xray_meta = worker.app.xray_core_meta();
             let state = HandoffState {
                 version: 1,
                 pid,
@@ -1347,6 +1434,8 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                 dns_lan_active,
                 zapret_active: worker.selected.zapret_active(),
                 managed_core_path,
+                system_xray_version: xray_meta.system_version,
+                managed_xray_version: xray_meta.managed_version,
                 health_port,
                 health_user,
                 health_pass,
@@ -2017,6 +2106,7 @@ impl Worker {
             Ok(current) => match repoint_core(&link, candidate.path()) {
                 Ok(()) => match pending.commit() {
                     Ok(()) => {
+                        let tmp_bytes = candidate.tmp_bytes();
                         self.last_config = xray::private_copy(current.config_file()).ok();
                         self.backoff_step = 0;
                         self.app.telemetry.set_xray_pid(current.pid());
@@ -2024,6 +2114,16 @@ impl Worker {
                         self.version = candidate.version().to_owned();
                         self.managed = Some(candidate);
                         self.handoff_managed_path = None;
+                        {
+                            let mut meta = self
+                                .app
+                                .xray_core_meta
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            meta.managed_version = Some(self.version.clone());
+                            meta.managed_active = true;
+                            meta.managed_tmp_bytes = tmp_bytes;
+                        }
                         let mut active = self.app.snapshot().as_ref().clone();
                         active.runtime["xrayVersion"] = json!(self.version);
                         *self
@@ -2799,7 +2899,8 @@ async fn boundary(
     }
     let path = request.uri().path();
     let requires_auth = (path.starts_with("/api/panel/") && path != "/api/panel/session")
-        || path.starts_with("/api/system/");
+        || path.starts_with("/api/system/")
+        || path.starts_with("/api/dns/");
     let mut response = if requires_auth && !app.auth.authorized(request.headers()) {
         error(StatusCode::UNAUTHORIZED, "Войдите в панель")
     } else {
@@ -3698,6 +3799,36 @@ struct BackupRequest {
     device_mac: String,
 }
 
+fn export_rules_json(
+    rules: &[routehub_policy::Rule],
+    named_sets: &[routehub_policy::NamedSet],
+) -> Vec<Value> {
+    rules
+        .iter()
+        .map(|rule| {
+            let mut value = serde_json::to_value(rule).unwrap_or_default();
+            if let Some(set) = named_sets.iter().find(|entry| entry.id == rule.named_set) {
+                if let Some(object) = value.as_object_mut() {
+                    object.remove("set");
+                    object.remove("namedSet");
+                }
+                if set.kind == "domains" {
+                    value["domain"] = json!(
+                        set.entries
+                            .iter()
+                            .filter_map(|entry| routehub_policy::normalize_routing_domain(entry))
+                            .map(|domain| format!("domain:{domain}"))
+                            .collect::<Vec<_>>()
+                    );
+                } else {
+                    value["ip"] = json!(set.entries);
+                }
+            }
+            value
+        })
+        .collect()
+}
+
 async fn backup(State(app): State<Arc<App>>, request: Request) -> Response {
     let input: BackupRequest = match authenticated_json(&app, request, 1024).await {
         Ok(input) => input,
@@ -3719,36 +3850,7 @@ async fn backup(State(app): State<Arc<App>>, request: Request) -> Response {
                 };
                 &device.rules
             };
-            let exported = rules
-                .iter()
-                .map(|rule| {
-                    let mut value = serde_json::to_value(rule).unwrap_or_default();
-                    if let Some(set) = current
-                        .plan
-                        .named_sets
-                        .iter()
-                        .find(|entry| entry.id == rule.named_set)
-                    {
-                        if let Some(object) = value.as_object_mut() {
-                            object.remove("namedSet");
-                        }
-                        if set.kind == "domains" {
-                            value["domain"] = json!(
-                                set.entries
-                                    .iter()
-                                    .filter_map(|entry| routehub_policy::normalize_routing_domain(
-                                        entry
-                                    ))
-                                    .map(|domain| format!("domain:{domain}"))
-                                    .collect::<Vec<_>>()
-                            );
-                        } else {
-                            value["ip"] = json!(set.entries);
-                        }
-                    }
-                    value
-                })
-                .collect::<Vec<_>>();
+            let exported = export_rules_json(rules, &current.plan.named_sets);
             (
                 "attachment; filename=routehub-rules.json",
                 serde_json::to_vec_pretty(&json!({"rules":exported})),
@@ -3889,6 +3991,129 @@ async fn dns_blocklist_refresh(State(app): State<Arc<App>>, request: Request) ->
             &err.message,
         ),
     }
+}
+
+async fn dns_log(State(app): State<Arc<App>>, uri: Uri) -> Response {
+    let mut only_blocked = false;
+    let mut q: Option<String> = None;
+    let mut client: Option<String> = None;
+    let mut limit: usize = 200;
+
+    if let Some(raw_query) = uri.query() {
+        for (key, value) in url::form_urlencoded::parse(raw_query.as_bytes()) {
+            match key.as_ref() {
+                "onlyBlocked" => match value.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" => only_blocked = true,
+                    "false" | "0" | "" => only_blocked = false,
+                    _ => {
+                        return error(StatusCode::BAD_REQUEST, "Некорректный параметр onlyBlocked");
+                    }
+                },
+                "q" => {
+                    let trimmed = value.trim();
+                    q = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
+                "client" => {
+                    let trimmed = value.trim();
+                    client = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
+                "limit" => {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        match trimmed.parse::<usize>() {
+                            Ok(n) => limit = n.clamp(1, 500),
+                            Err(_) => {
+                                return error(
+                                    StatusCode::BAD_REQUEST,
+                                    "Некорректный параметр limit",
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Json(
+        app.dns
+            .query_log_snapshot(only_blocked, q.as_deref(), client.as_deref(), limit),
+    )
+    .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyClearRequest {}
+
+async fn dns_log_clear(
+    State(app): State<Arc<App>>,
+    request: Request,
+) -> Result<Json<Value>, ServerError> {
+    let _: EmptyClearRequest = crate::subscriptions_api::read_input(&app, request).await?;
+    app.dns.clear_query_log();
+    Ok(Json(json!({ "cleared": true })))
+}
+
+async fn panel_logs(State(app): State<Arc<App>>, uri: Uri) -> Response {
+    let mut source: &'static str = "routehub";
+    let mut lines: usize = 200;
+    let mut q: Option<String> = None;
+
+    if let Some(raw_query) = uri.query() {
+        for (key, value) in url::form_urlencoded::parse(raw_query.as_bytes()) {
+            match key.as_ref() {
+                "source" => match value.trim() {
+                    "" | "routehub" => source = "routehub",
+                    "update-helper" => source = "update-helper",
+                    _ => {
+                        return error(
+                            StatusCode::BAD_REQUEST,
+                            "Неизвестный источник логов (доступны routehub и update-helper)",
+                        );
+                    }
+                },
+                "lines" => {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        match trimmed.parse::<usize>() {
+                            Ok(n) => lines = n.clamp(1, 500),
+                            Err(_) => {
+                                return error(
+                                    StatusCode::BAD_REQUEST,
+                                    "Некорректный параметр lines",
+                                );
+                            }
+                        }
+                    }
+                }
+                "q" => {
+                    let trimmed = value.trim();
+                    q = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let path = match source {
+        "routehub" => app.log.as_ref().map(|log| log.active_path().to_path_buf()),
+        "update-helper" => Some(app.data_dir.join("update-helper.log")),
+        _ => None,
+    };
+    let response = tokio::task::spawn_blocking(move || {
+        crate::storage::read_log_tail(source, path.as_deref(), lines, q.as_deref())
+    })
+    .await
+    .unwrap_or_else(|_| crate::storage::PanelLogsResponse {
+        source,
+        path: String::new(),
+        total_bytes: 0,
+        truncated: false,
+        lines: Vec::new(),
+    });
+    Json(response).into_response()
 }
 
 async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
@@ -4223,6 +4448,8 @@ mod tests {
             dns_lan_active: false,
             zapret_active: false,
             managed_core_path: None,
+            system_xray_version: None,
+            managed_xray_version: None,
             health_port: 12345,
             health_user: "u".into(),
             health_pass: "p".into(),
@@ -4271,6 +4498,8 @@ mod tests {
             dns_lan_active: false,
             zapret_active: false,
             managed_core_path: None,
+            system_xray_version: None,
+            managed_xray_version: None,
             health_port: 0,
             health_user: String::new(),
             health_pass: String::new(),
@@ -4338,6 +4567,8 @@ mod tests {
             dns_lan_active: false,
             zapret_active: true,
             managed_core_path: None,
+            system_xray_version: None,
+            managed_xray_version: None,
             health_port: 0,
             health_user: String::new(),
             health_pass: String::new(),
@@ -4524,5 +4755,304 @@ mod tests {
         assert!(state["zapret"].get("bytes").is_none());
         assert!(state["zapret"].get("queueSeq").is_none());
         assert!(state["zapret"].get("packetsSeen").is_none());
+    }
+
+    #[test]
+    fn export_rules_strips_set_key() {
+        let named_sets = vec![
+            routehub_policy::NamedSet {
+                id: "set-domains".into(),
+                name: "Streaming".into(),
+                kind: "domains".into(),
+                entries: vec!["Example.COM".into(), "sub.test.org".into()],
+            },
+            routehub_policy::NamedSet {
+                id: "set-ips".into(),
+                name: "Servers".into(),
+                kind: "ips".into(),
+                entries: vec!["198.51.100.10/32".into(), "203.0.113.0/24".into()],
+            },
+        ];
+        let rules = vec![
+            routehub_policy::Rule {
+                name: "Domain set rule".into(),
+                named_set: "set-domains".into(),
+                target: "vpn".into(),
+                ..Default::default()
+            },
+            routehub_policy::Rule {
+                name: "IP set rule".into(),
+                named_set: "set-ips".into(),
+                target: "direct".into(),
+                ..Default::default()
+            },
+            routehub_policy::Rule {
+                name: "Plain rule".into(),
+                domain: "plain.example".into(),
+                target: "direct".into(),
+                ..Default::default()
+            },
+        ];
+
+        let exported = export_rules_json(&rules, &named_sets);
+        assert_eq!(exported.len(), 3);
+
+        // Domain NamedSet rule: no "set" or "namedSet", expanded "domain" array present.
+        assert!(exported[0].get("set").is_none());
+        assert!(exported[0].get("namedSet").is_none());
+        assert_eq!(
+            exported[0]["domain"],
+            json!(["domain:example.com", "domain:sub.test.org"])
+        );
+
+        // IP NamedSet rule: no "set" or "namedSet", expanded "ip" array present.
+        assert!(exported[1].get("set").is_none());
+        assert!(exported[1].get("namedSet").is_none());
+        assert_eq!(
+            exported[1]["ip"],
+            json!(["198.51.100.10/32", "203.0.113.0/24"])
+        );
+
+        // Plain rule unaffected.
+        assert!(exported[2].get("set").is_none());
+        assert_eq!(exported[2]["domain"], "plain.example");
+    }
+
+    #[tokio::test]
+    async fn panel_logs_tail_filter_and_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let rt_dir = dir.path().join("rt");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&rt_dir).unwrap();
+
+        let routehub_log_path = data_dir.join("routehub.log");
+        let mut big_lines = String::new();
+        // Exceed 256 KiB so truncated=true triggers on tail read.
+        for i in 0..4000 {
+            big_lines.push_str(&format!(
+                "2026-12-23T00:00:00Z INFO padding-line-{i:04}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+            ));
+        }
+        big_lines.push_str(
+            "2026-12-23T00:01:00Z WARN proxy socks5h://alice:s3cr3tpass@127.0.0.1:1080 failed\n",
+        );
+        big_lines.push_str("2026-12-23T00:01:01Z WARN header Authorization: Bearer eyJTopSecretToken123 rejected\n");
+        big_lines.push_str(
+            "2026-12-23T00:01:02Z WARN header X-RouteHub-Key: panel-secret-key-xyz999 denied\n",
+        );
+        big_lines.push_str("2026-12-23T00:01:03Z INFO Ошибка подключения к серверу VPN\n");
+        std::fs::write(&routehub_log_path, &big_lines).unwrap();
+
+        let helper_log_path = data_dir.join("update-helper.log");
+        std::fs::write(
+            &helper_log_path,
+            "step 1: starting helper\nstep 2: Authorization: Basic dXNlcjpwYXNz\nstep 3: done\n",
+        )
+        .unwrap();
+
+        let logger = Arc::new(Log::new(routehub_log_path));
+        let key = "test-panel-logs-key-1234567890".to_owned();
+        let mut app_inner = Arc::try_unwrap(
+            App::test_storage_app(data_dir.clone(), rt_dir, Some(logger), Some(key.clone())).await,
+        )
+        .ok()
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        app_inner.authority = addr.to_string();
+        let app = Arc::new(app_inner);
+
+        let routes = Router::new()
+            .route("/api/panel/logs", get(panel_logs))
+            .route("/api/dns/log", get(dns_log))
+            .route("/api/dns/log/clear", post(dns_log_clear))
+            .layer(middleware::from_fn_with_state(app.clone(), boundary))
+            .with_state(Arc::clone(&app));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                routes.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Auth required via boundary for /api/panel/logs and /api/dns/log
+        let unauth_logs = client
+            .get(format!("{base}/api/panel/logs"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_logs.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let unauth_dns_log = client
+            .get(format!("{base}/api/dns/log"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_dns_log.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 2. Unknown source rejected with HTTP 400
+        let bad_src = client
+            .get(format!("{base}/api/panel/logs?source=etc-passwd"))
+            .header("X-RouteHub-Key", &key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_src.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // 3. Default source=routehub tail + redaction + truncated=true
+        let res = client
+            .get(format!("{base}/api/panel/logs?lines=5"))
+            .header("X-RouteHub-Key", &key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let body: Value = serde_json::from_slice(&res.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["source"], "routehub");
+        assert_eq!(body["truncated"], true);
+        assert!(body["totalBytes"].as_u64().unwrap() > crate::storage::LOG_TAIL_MAX_BYTES);
+        let lines = body["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 5);
+        assert!(
+            lines[1]
+                .as_str()
+                .unwrap()
+                .contains("socks5h://***@127.0.0.1:1080")
+        );
+        assert!(!lines[1].as_str().unwrap().contains("s3cr3tpass"));
+        assert!(
+            lines[2]
+                .as_str()
+                .unwrap()
+                .contains("Authorization: [REDACTED] rejected")
+        );
+        assert!(!lines[2].as_str().unwrap().contains("eyJTopSecretToken123"));
+        assert!(
+            lines[3]
+                .as_str()
+                .unwrap()
+                .contains("X-RouteHub-Key: [REDACTED] denied")
+        );
+        assert!(
+            !lines[3]
+                .as_str()
+                .unwrap()
+                .contains("panel-secret-key-xyz999")
+        );
+
+        // 4. Filter applies AFTER redaction (cannot leak secret via ?q=) and supports case-insensitive Cyrillic
+        let probe_secret = client
+            .get(format!("{base}/api/panel/logs?q=s3cr3tpass"))
+            .header("X-RouteHub-Key", &key)
+            .send()
+            .await
+            .unwrap();
+        let probe_body: Value =
+            serde_json::from_slice(&probe_secret.bytes().await.unwrap()).unwrap();
+        assert_eq!(probe_body["lines"].as_array().unwrap().len(), 0);
+
+        let cyrillic_filter = client
+            .get(format!(
+                "{base}/api/panel/logs?q=%D0%BE%D1%88%D0%B8%D0%B1%D0%BA%D0%B0"
+            ))
+            .header("X-RouteHub-Key", &key)
+            .send()
+            .await
+            .unwrap();
+        let cyr_body: Value =
+            serde_json::from_slice(&cyrillic_filter.bytes().await.unwrap()).unwrap();
+        assert_eq!(cyr_body["lines"].as_array().unwrap().len(), 1);
+        assert!(
+            cyr_body["lines"][0]
+                .as_str()
+                .unwrap()
+                .contains("Ошибка подключения")
+        );
+
+        // 5. source=update-helper reads update-helper.log and redacts Basic auth
+        let helper_res = client
+            .get(format!("{base}/api/panel/logs?source=update-helper"))
+            .header("X-RouteHub-Key", &key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(helper_res.status(), reqwest::StatusCode::OK);
+        let helper_body: Value =
+            serde_json::from_slice(&helper_res.bytes().await.unwrap()).unwrap();
+        assert_eq!(helper_body["source"], "update-helper");
+        assert_eq!(helper_body["truncated"], false);
+        let hlines = helper_body["lines"].as_array().unwrap();
+        assert_eq!(hlines.len(), 3);
+        assert_eq!(hlines[1], "step 2: Authorization: [REDACTED]");
+
+        // 6. Missing update-helper.log returns empty cleanly
+        std::fs::remove_file(&helper_log_path).unwrap();
+        let missing_res = client
+            .get(format!("{base}/api/panel/logs?source=update-helper"))
+            .header("X-RouteHub-Key", &key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_res.status(), reqwest::StatusCode::OK);
+        let missing_body: Value =
+            serde_json::from_slice(&missing_res.bytes().await.unwrap()).unwrap();
+        assert_eq!(missing_body["totalBytes"], 0);
+        assert_eq!(missing_body["lines"].as_array().unwrap().len(), 0);
+
+        // 7. GET /api/dns/log + POST /api/dns/log/clear auth, CSRF, deny_unknown_fields
+        let dns_get = client
+            .get(format!("{base}/api/dns/log?limit=50"))
+            .header("X-RouteHub-Key", &key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dns_get.status(), reqwest::StatusCode::OK);
+        let dns_body: Value = serde_json::from_slice(&dns_get.bytes().await.unwrap()).unwrap();
+        assert_eq!(dns_body["totalQueries"], 0);
+        assert_eq!(dns_body["totalBlocked"], 0);
+        assert!(dns_body["entries"].is_array());
+        assert!(dns_body["topBlocked"].is_array());
+
+        // Clear rejects missing Origin (403) and unknown fields (400), accepts {} (200)
+        let clear_no_origin = client
+            .post(format!("{base}/api/dns/log/clear"))
+            .header("X-RouteHub-Key", &key)
+            .header("Content-Type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(clear_no_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let clear_extra = client
+            .post(format!("{base}/api/dns/log/clear"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(r#"{"extra":true}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(clear_extra.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let clear_ok = client
+            .post(format!("{base}/api/dns/log/clear"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(clear_ok.status(), reqwest::StatusCode::OK);
+        let clear_body: Value = serde_json::from_slice(&clear_ok.bytes().await.unwrap()).unwrap();
+        assert_eq!(clear_body["cleared"], true);
+
+        server.abort();
     }
 }

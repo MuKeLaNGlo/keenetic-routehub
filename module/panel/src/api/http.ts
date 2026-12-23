@@ -1,10 +1,10 @@
 import { diffConfig } from '@/lib/configDiff'
 import { subscriptionPreviewFailure } from '@/lib/subscriptions'
 import type {
-  ApplyPlan, ApplyResult, Capabilities, ChangeTopic, CheckComparison, Config, ConnectionObservation, DnsBlocklistState, DnsCheckResult, DnsState, EngineInfo,
+  ApplyPlan, ApplyResult, Capabilities, ChangeTopic, CheckComparison, Config, ConnectionObservation, DnsBlocklistState, DnsCheckResult, DnsLogResponse, DnsState, EngineInfo,
   GeoSource, GeoSourceInput, GeoSourceStatus, GeoUpdateResult, JournalEvent, ProfileImportCandidate, ProfileImportOptions, ProbeResult, ProfileProbeUpdate, Proto, Revision, RouteHubApi,
   RouterResources, RuleImportOptions, RuleImportPreview, Runtime, ServiceCheckItem, ServiceLogStorage, StorageCleanupRequest, StorageCleanupResult, StorageSettingsRequest, SubscriptionInput, SubscriptionPreview, SubscriptionStatus, SupportReport,
-  SystemStorageReport, SystemUpdateActionResponse, SystemUpdateChannel, SystemUpdateStatus,
+  SystemLogResponse, SystemLogSource, SystemStorageReport, SystemUpdateActionResponse, SystemUpdateChannel, SystemUpdateStatus,
   Task, TaskKind, Topology, TraceQuery, TraceResult, TrafficPeriod, TrafficSeries, UpdateComponent, UpdateInfo,
   ZapretAutoSelectResult, ZapretCheckResult, ZapretServiceId, ZapretStrategy, ZapretTelemetry,
 } from './contract'
@@ -415,6 +415,7 @@ export class HttpRouteHub implements RouteHubApi {
           lanActive: dns.lanActive,
           error: dnsError,
           ...(blocklist ? { blocklist } : {}),
+          ...(dns.rewrites !== undefined ? { rewrites: dns.rewrites } : {}),
         },
       }
     })()
@@ -508,6 +509,29 @@ export class HttpRouteHub implements RouteHubApi {
 
   getServiceLogStorage(): Promise<ServiceLogStorage> {
     return json<ServiceLogStorage>('/api/panel/log-storage')
+  }
+
+  getSystemLogs(params?: { source?: SystemLogSource; lines?: number; q?: string }): Promise<SystemLogResponse> {
+    const qs = new URLSearchParams()
+    if (params?.source) qs.set('source', params.source)
+    if (params?.lines != null && params.lines > 0) qs.set('lines', String(params.lines))
+    if (params?.q?.trim()) qs.set('q', params.q.trim())
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return json<SystemLogResponse>(`/api/panel/logs${suffix}`)
+  }
+
+  getDnsLog(params?: { onlyBlocked?: boolean; q?: string; client?: string; limit?: number }): Promise<DnsLogResponse> {
+    const qs = new URLSearchParams()
+    if (params?.onlyBlocked) qs.set('onlyBlocked', 'true')
+    if (params?.q?.trim()) qs.set('q', params.q.trim())
+    if (params?.client?.trim()) qs.set('client', params.client.trim())
+    if (params?.limit != null && params.limit > 0) qs.set('limit', String(params.limit))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return json<DnsLogResponse>(`/api/dns/log${suffix}`)
+  }
+
+  clearDnsLog(): Promise<{ cleared: boolean }> {
+    return json<{ cleared: boolean }>('/api/dns/log/clear', 'POST', {})
   }
 
   async getTraffic(period: TrafficPeriod): Promise<TrafficSeries> {

@@ -1,14 +1,18 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
+use chrono::Utc;
 use hickory_proto::{
     op::{Message, MessageType, OpCode, Query, ResponseCode},
-    rr::{DNSClass, Name, RData, RecordType, rdata::opt::EdnsCode},
+    rr::{
+        DNSClass, Name, RData, Record, RecordType,
+        rdata::{A, AAAA, opt::EdnsCode},
+    },
 };
 use ipnet::IpNet;
 use serde::Serialize;
@@ -22,11 +26,14 @@ use tokio_rustls::{
     rustls::{ClientConfig, RootCertStore, crypto::ring, pki_types::ServerName, version},
 };
 
-use super::settings::{Blocklist, Settings, canonical_name};
+use super::settings::{Blocklist, RewriteMatch, Settings, canonical_name};
 
 const WIRE_LIMIT: usize = u16::MAX as usize;
 const CACHE_LIMIT: usize = 1024;
 const CACHE_BYTES: usize = 512 << 10;
+const QUERY_LOG_LIMIT: usize = 600;
+const BLOCKED_COUNTS_LIMIT: usize = 2000;
+const TOP_BLOCKED_LIMIT: usize = 20;
 const DNS_MEDIA_TYPE: &str = "application/dns-message";
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTH_FAILURE_THRESHOLD: u32 = 2;
@@ -39,6 +46,214 @@ const SAMPLE_AD_DOMAINS: [&str; 6] = [
     "googleadservices.com",
     "adservice.google.com",
 ];
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsLogEntry {
+    pub id: u64,
+    pub at: String,
+    pub client: String,
+    pub domain: String,
+    pub qtype: String,
+    pub outcome: &'static str,
+    pub latency_ms: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TopBlockedEntry {
+    pub domain: String,
+    pub count: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsLogSnapshot {
+    pub entries: Vec<DnsLogEntry>,
+    pub total_queries: u64,
+    pub total_blocked: u64,
+    pub top_blocked: Vec<TopBlockedEntry>,
+}
+
+pub struct DnsQueryLog {
+    next_id: u64,
+    entries: VecDeque<DnsLogEntry>,
+    total_queries: u64,
+    total_blocked: u64,
+    blocked_counts: HashMap<String, u64>,
+}
+
+impl Default for DnsQueryLog {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            entries: VecDeque::with_capacity(QUERY_LOG_LIMIT),
+            total_queries: 0,
+            total_blocked: 0,
+            blocked_counts: HashMap::new(),
+        }
+    }
+}
+
+impl DnsQueryLog {
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &mut self,
+        client: String,
+        domain: String,
+        qtype: String,
+        outcome: &'static str,
+        latency_ms: u32,
+        upstream: Option<String>,
+        answer: Option<String>,
+    ) {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.total_queries = self.total_queries.saturating_add(1);
+        if outcome == "blocked" {
+            self.total_blocked = self.total_blocked.saturating_add(1);
+            if !domain.is_empty() {
+                if let Some(count) = self.blocked_counts.get_mut(&domain) {
+                    *count = count.saturating_add(1);
+                } else if self.blocked_counts.len() < BLOCKED_COUNTS_LIMIT {
+                    self.blocked_counts.insert(domain.clone(), 1);
+                }
+            }
+        }
+        if self.entries.len() == QUERY_LOG_LIMIT {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(DnsLogEntry {
+            id,
+            at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            client,
+            domain,
+            qtype,
+            outcome,
+            latency_ms,
+            upstream,
+            answer,
+        });
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_queries = 0;
+        self.total_blocked = 0;
+        self.blocked_counts.clear();
+    }
+
+    pub fn snapshot(
+        &self,
+        only_blocked: bool,
+        q: Option<&str>,
+        client: Option<&str>,
+        limit: usize,
+    ) -> DnsLogSnapshot {
+        let limit = limit.clamp(1, 500);
+        let q_lower = q
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_ascii_lowercase);
+        let client_filter = client.map(str::trim).filter(|value| !value.is_empty());
+
+        let entries = self
+            .entries
+            .iter()
+            .rev()
+            .filter(|entry| !only_blocked || entry.outcome == "blocked")
+            .filter(|entry| client_filter.is_none_or(|c| entry.client.eq_ignore_ascii_case(c)))
+            .filter(|entry| {
+                q_lower.as_deref().is_none_or(|needle| {
+                    entry.domain.contains(needle)
+                        || entry.client.to_ascii_lowercase().contains(needle)
+                        || entry
+                            .answer
+                            .as_deref()
+                            .is_some_and(|ans| ans.to_ascii_lowercase().contains(needle))
+                })
+            })
+            .take(limit)
+            .cloned()
+            .collect();
+
+        let mut top: Vec<TopBlockedEntry> = self
+            .blocked_counts
+            .iter()
+            .map(|(domain, &count)| TopBlockedEntry {
+                domain: domain.clone(),
+                count,
+            })
+            .collect();
+        top.sort_unstable_by(|a, b| b.count.cmp(&a.count).then_with(|| a.domain.cmp(&b.domain)));
+        top.truncate(TOP_BLOCKED_LIMIT);
+
+        DnsLogSnapshot {
+            entries,
+            total_queries: self.total_queries,
+            total_blocked: self.total_blocked,
+            top_blocked: top,
+        }
+    }
+}
+
+struct CompiledRewrite {
+    domain: String,
+    match_mode: RewriteMatch,
+    ip: IpAddr,
+    ip_str: String,
+}
+
+fn first_answer_ip(message: &Message) -> Option<String> {
+    for record in &message.answers {
+        match &record.data {
+            RData::A(addr) => return Some(addr.0.to_string()),
+            RData::AAAA(addr) => return Some(addr.0.to_string()),
+            _ => {}
+        }
+    }
+    for record in &message.answers {
+        if let RData::CNAME(cname) = &record.data {
+            return Some(canonical_name(&cname.0.to_ascii()));
+        }
+    }
+    None
+}
+
+fn build_rewrite_reply(request: &Message, question: &Query, ip: IpAddr) -> Message {
+    let mut reply = Message::new(
+        request.metadata.id,
+        MessageType::Response,
+        request.metadata.op_code,
+    );
+    reply.metadata.authoritative = true;
+    reply.metadata.recursion_desired = request.metadata.recursion_desired;
+    reply.metadata.recursion_available = true;
+    reply.metadata.response_code = ResponseCode::NoError;
+    reply.queries.push(question.clone());
+    match (question.query_type(), ip) {
+        (RecordType::A, IpAddr::V4(v4)) => {
+            reply.answers.push(Record::from_rdata(
+                question.name().clone(),
+                60,
+                RData::A(A(v4)),
+            ));
+        }
+        (RecordType::AAAA, IpAddr::V6(v6)) => {
+            reply.answers.push(Record::from_rdata(
+                question.name().clone(),
+                60,
+                RData::AAAA(AAAA(v6)),
+            ));
+        }
+        _ => {}
+    }
+    reply
+}
 
 pub(super) struct Exchange {
     pub http: reqwest::Client,
@@ -601,18 +816,100 @@ pub struct Resolver {
     pub settings: Settings,
     pub blocklist: Arc<Blocklist>,
     pub native: Option<SocketAddr>,
+    rewrites: Vec<CompiledRewrite>,
     cache: Mutex<Cache>,
     health: Mutex<HealthTracker>,
+    query_log: Arc<Mutex<DnsQueryLog>>,
 }
 
 impl Resolver {
-    pub fn new(settings: Settings, blocklist: Arc<Blocklist>, native: Option<SocketAddr>) -> Self {
+    pub fn new(
+        settings: Settings,
+        blocklist: Arc<Blocklist>,
+        native: Option<SocketAddr>,
+        query_log: Arc<Mutex<DnsQueryLog>>,
+    ) -> Self {
+        let rewrites = settings
+            .rewrites
+            .iter()
+            .filter_map(|entry| {
+                let ip = entry.ip.parse::<IpAddr>().ok()?.to_canonical();
+                Some(CompiledRewrite {
+                    domain: canonical_name(&entry.domain),
+                    match_mode: entry.match_mode,
+                    ip,
+                    ip_str: ip.to_string(),
+                })
+            })
+            .collect();
         Self {
             settings,
             blocklist,
             native,
+            rewrites,
             cache: Mutex::new(Cache::default()),
             health: Mutex::new(HealthTracker::default()),
+            query_log,
+        }
+    }
+
+    fn match_rewrite(&self, name: &str) -> Option<&CompiledRewrite> {
+        if let Some(exact) = self
+            .rewrites
+            .iter()
+            .find(|entry| entry.match_mode == RewriteMatch::Exact && entry.domain == name)
+        {
+            return Some(exact);
+        }
+        self.rewrites
+            .iter()
+            .filter(|entry| {
+                entry.match_mode == RewriteMatch::Suffix
+                    && (name == entry.domain
+                        || (name.len() > entry.domain.len()
+                            && name.ends_with(&entry.domain)
+                            && name.as_bytes()[name.len() - entry.domain.len() - 1] == b'.'))
+            })
+            .max_by_key(|entry| entry.domain.len())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn log_query(
+        &self,
+        client: Option<IpAddr>,
+        domain: &str,
+        qtype: &str,
+        outcome: &'static str,
+        started: Instant,
+        upstream: Option<String>,
+        answer: Option<String>,
+    ) {
+        let latency_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        let client_str = client.map(|ip| ip.to_string()).unwrap_or_default();
+        self.query_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(
+                client_str,
+                domain.to_owned(),
+                qtype.to_owned(),
+                outcome,
+                latency_ms,
+                upstream,
+                answer,
+            );
+    }
+
+    pub(super) fn record_external_error(
+        &self,
+        request: &Message,
+        client: Option<IpAddr>,
+        started: Instant,
+    ) {
+        if let [question] = &request.queries[..] {
+            let name = canonical_name(&question.name().to_ascii());
+            let qtype = question.query_type().to_string();
+            self.log_query(client, &name, &qtype, "error", started, None, None);
         }
     }
 
@@ -660,27 +957,61 @@ impl Resolver {
             || self.blocklist.iter().any(|domain| self.blocked(domain))
     }
 
+    #[cfg(test)]
     pub async fn resolve(&self, exchange: &Exchange, request: &Message) -> Message {
+        self.resolve_for(exchange, request, None).await
+    }
+
+    pub async fn resolve_for(
+        &self,
+        exchange: &Exchange,
+        request: &Message,
+        client: Option<IpAddr>,
+    ) -> Message {
+        let started = Instant::now();
         let [question] = &request.queries[..] else {
             return error_reply(request, ResponseCode::Refused);
         };
+        let name = canonical_name(&question.name().to_ascii());
+        let qtype = question.query_type().to_string();
         if request.metadata.message_type != MessageType::Query
             || request.metadata.op_code != OpCode::Query
             || question.query_class() != DNSClass::IN
             || request.signature.is_some()
         {
+            self.log_query(client, &name, &qtype, "error", started, None, None);
             return error_reply(request, ResponseCode::Refused);
         }
-        let name = canonical_name(&question.name().to_ascii());
+        if let Some(rewrite) = self.match_rewrite(&name) {
+            let reply = build_rewrite_reply(request, question, rewrite.ip);
+            self.log_query(
+                client,
+                &name,
+                &qtype,
+                "rewrite",
+                started,
+                None,
+                Some(rewrite.ip_str.clone()),
+            );
+            return reply;
+        }
         if let Some(native) = self.native.filter(|_| native_name(&name)) {
             // Do not expose DHCP hostnames or reverse records to public resolvers.
-            return timeout(Duration::from_secs(2), plain(native, request))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_else(|| error_reply(request, ResponseCode::ServFail));
+            let upstream = Some(native.to_string());
+            return match timeout(Duration::from_secs(2), plain(native, request)).await {
+                Ok(Ok(reply)) => {
+                    let answer = first_answer_ip(&reply);
+                    self.log_query(client, &name, &qtype, "native", started, upstream, answer);
+                    reply
+                }
+                _ => {
+                    self.log_query(client, &name, &qtype, "error", started, upstream, None);
+                    error_reply(request, ResponseCode::ServFail)
+                }
+            };
         }
         if self.blocked(&name) {
+            self.log_query(client, &name, &qtype, "blocked", started, None, None);
             return error_reply(request, ResponseCode::NXDomain);
         }
         let has_ecs = request.edns.as_ref().is_some_and(|edns| {
@@ -691,7 +1022,7 @@ impl Resolver {
         });
         let use_cache = self.settings.cache && request.metadata.recursion_desired && !has_ecs;
         let key = CacheKey {
-            name,
+            name: name.clone(),
             kind: question.query_type(),
             dnssec: request
                 .edns
@@ -706,6 +1037,8 @@ impl Resolver {
                     .expect("DNS cache")
                     .get(&key, request, Instant::now())
         {
+            let first_ip = first_answer_ip(&answer);
+            self.log_query(client, &name, &qtype, "cached", started, None, first_ip);
             return answer;
         }
 
@@ -724,7 +1057,7 @@ impl Resolver {
             if endpoint.is_empty() || (is_primary && skip_primary) {
                 continue;
             }
-            let started = Instant::now();
+            let upstream_started = Instant::now();
             let result = timeout(
                 UPSTREAM_TIMEOUT,
                 exchange.send(&self.settings.protocol, endpoint, request),
@@ -737,7 +1070,7 @@ impl Resolver {
                         ResponseCode::ServFail | ResponseCode::Refused
                     ) =>
                 {
-                    let latency = started.elapsed().as_millis() as u64;
+                    let latency = upstream_started.elapsed().as_millis() as u64;
                     let mut health = self.health.lock().expect("DNS health");
                     if is_primary {
                         health.primary.record_success(latency);
@@ -785,8 +1118,17 @@ impl Resolver {
                 }
             };
             if !self.excluded(&key.name) && answer.answers.iter().any(|record| {
-                matches!(&record.data, RData::CNAME(name) if self.blocked(&canonical_name(&name.0.to_ascii())))
+                matches!(&record.data, RData::CNAME(cname) if self.blocked(&canonical_name(&cname.0.to_ascii())))
             }) {
+                self.log_query(
+                    client,
+                    &name,
+                    &qtype,
+                    "blocked",
+                    started,
+                    Some(endpoint.to_owned()),
+                    None,
+                );
                 return error_reply(request, ResponseCode::NXDomain);
             }
             if use_cache {
@@ -795,9 +1137,20 @@ impl Resolver {
                     .expect("DNS cache")
                     .insert(key, &answer, Instant::now());
             }
+            let first_ip = first_answer_ip(&answer);
+            self.log_query(
+                client,
+                &name,
+                &qtype,
+                "allowed",
+                started,
+                Some(endpoint.to_owned()),
+                first_ip,
+            );
             return answer;
         }
         self.health.lock().expect("DNS health").active = ActiveUpstream::None;
+        self.log_query(client, &name, &qtype, "error", started, None, None);
         error_reply(request, ResponseCode::ServFail)
     }
 }
@@ -988,7 +1341,12 @@ mod tests {
             adblock: false,
             ..Settings::fallback()
         };
-        let resolver = Resolver::new(settings, Arc::default(), None);
+        let resolver = Resolver::new(
+            settings,
+            Arc::default(),
+            None,
+            Arc::new(Mutex::new(DnsQueryLog::default())),
+        );
         let exchange = Exchange::new().unwrap();
 
         let mut cookie_req = test_query().unwrap();
@@ -1074,7 +1432,12 @@ mod tests {
             adblock: false,
             ..Settings::fallback()
         };
-        let resolver = Resolver::new(settings, Arc::default(), None);
+        let resolver = Resolver::new(
+            settings,
+            Arc::default(),
+            None,
+            Arc::new(Mutex::new(DnsQueryLog::default())),
+        );
         let exchange = Exchange::new().unwrap();
 
         assert_eq!(resolver.status().active, "none");
@@ -1102,5 +1465,243 @@ mod tests {
 
         p_task.abort();
         s_task.abort();
+    }
+
+    #[test]
+    fn dns_query_log_ring_buffer_and_top_blocked() {
+        let mut log = DnsQueryLog::default();
+        // Push > 600 entries to exercise ring buffer eviction and counters.
+        for i in 0..650_u64 {
+            let blocked = i % 3 == 0;
+            let domain = if blocked {
+                format!("ad{}.example", i % 25)
+            } else {
+                format!("ok{i}.example")
+            };
+            log.record(
+                if i % 2 == 0 {
+                    "192.168.1.10".into()
+                } else {
+                    "192.168.1.20".into()
+                },
+                domain,
+                "A".into(),
+                if blocked { "blocked" } else { "allowed" },
+                (i % 40) as u32,
+                (!blocked).then(|| "1.1.1.1".into()),
+                (!blocked).then(|| "93.184.216.34".into()),
+            );
+        }
+
+        let snap = log.snapshot(false, None, None, 9999);
+        assert_eq!(snap.total_queries, 650);
+        assert_eq!(snap.total_blocked, 217);
+        // Limit clamped to 500, ring buffer itself holds 600 newest (ids 51..=650).
+        assert_eq!(snap.entries.len(), 500);
+        assert_eq!(snap.entries[0].id, 650);
+        assert_eq!(snap.entries.last().unwrap().id, 151);
+        // Top blocked capped at 20 and sorted descending.
+        assert_eq!(snap.top_blocked.len(), 20);
+        assert!(
+            snap.top_blocked
+                .windows(2)
+                .all(|w| w[0].count >= w[1].count)
+        );
+
+        // Filtering by onlyBlocked, client, q, and limit=0 -> clamped to 1.
+        let filtered = log.snapshot(true, Some("ad0."), Some("192.168.1.10"), 0);
+        assert_eq!(filtered.entries.len(), 1);
+        assert_eq!(filtered.entries[0].outcome, "blocked");
+        assert_eq!(filtered.entries[0].client, "192.168.1.10");
+        assert!(filtered.entries[0].domain.contains("ad0."));
+
+        // blocked_counts map stays capped at 2000 unique domains.
+        for i in 0..2500_u64 {
+            log.record(
+                "127.0.0.1".into(),
+                format!("unique-ad-{i}.example"),
+                "A".into(),
+                "blocked",
+                1,
+                None,
+                None,
+            );
+        }
+        assert_eq!(log.blocked_counts.len(), BLOCKED_COUNTS_LIMIT);
+        assert_eq!(log.entries.len(), QUERY_LOG_LIMIT);
+
+        log.clear();
+        let after = log.snapshot(false, None, None, 200);
+        assert!(after.entries.is_empty());
+        assert!(after.top_blocked.is_empty());
+        assert_eq!(after.total_queries, 0);
+        assert_eq!(after.total_blocked, 0);
+    }
+
+    #[tokio::test]
+    async fn dns_rewrites_exact_suffix_and_nodata() {
+        use super::super::settings::DnsRewrite;
+
+        // Unused upstream that should NEVER be hit for matched rewrites.
+        let upstream_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_sock.local_addr().unwrap();
+
+        let blocklist_raw = (0..1000)
+            .map(|i| format!("ad{i}.example\n"))
+            .chain(std::iter::once("blocked.homelab.lan\n".into()))
+            .collect::<String>();
+        let blocklist_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(blocklist_file.path(), blocklist_raw).unwrap();
+        let blocklist = Arc::new(Blocklist::read(blocklist_file.path()).unwrap());
+
+        let settings = Settings {
+            protocol: "plain".into(),
+            primary: upstream_addr.to_string(),
+            secondary: String::new(),
+            cache: true,
+            adblock: true,
+            rewrites: vec![
+                DnsRewrite {
+                    domain: "homelab.lan".into(),
+                    match_mode: RewriteMatch::Suffix,
+                    ip: "192.168.1.10".into(),
+                },
+                DnsRewrite {
+                    domain: "a.homelab.lan".into(),
+                    match_mode: RewriteMatch::Suffix,
+                    ip: "192.168.1.20".into(),
+                },
+                DnsRewrite {
+                    domain: "nas.homelab.lan".into(),
+                    match_mode: RewriteMatch::Exact,
+                    ip: "192.168.1.50".into(),
+                },
+                DnsRewrite {
+                    domain: "v6.homelab.lan".into(),
+                    match_mode: RewriteMatch::Exact,
+                    ip: "fd00::42".into(),
+                },
+            ],
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+
+        let query_log = Arc::new(Mutex::new(DnsQueryLog::default()));
+        let resolver = Resolver::new(
+            settings,
+            blocklist,
+            Some("127.0.0.1:53".parse().unwrap()),
+            Arc::clone(&query_log),
+        );
+        let exchange = Exchange::new().unwrap();
+
+        let make_query = |domain: &str, qtype: RecordType| {
+            let mut req = test_query().unwrap();
+            req.queries[0] = Query::query(Name::from_ascii(domain).unwrap(), qtype);
+            req
+        };
+
+        // 1. Exact beats suffix; authoritative TTL 60 A record.
+        let r_exact = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("nas.homelab.lan.", RecordType::A),
+                Some("192.168.1.77".parse().unwrap()),
+            )
+            .await;
+        assert_eq!(r_exact.metadata.response_code, ResponseCode::NoError);
+        assert!(r_exact.metadata.authoritative);
+        assert_eq!(r_exact.answers.len(), 1);
+        assert_eq!(r_exact.answers[0].ttl, 60);
+        assert_eq!(
+            r_exact.answers[0].data,
+            RData::A(A(Ipv4Addr::new(192, 168, 1, 50)))
+        );
+
+        // 2. IPv4 rewrite queried for AAAA returns NODATA (NoError, 0 answers).
+        let r_nodata_aaaa = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("nas.homelab.lan.", RecordType::AAAA),
+                Some("192.168.1.77".parse().unwrap()),
+            )
+            .await;
+        assert_eq!(r_nodata_aaaa.metadata.response_code, ResponseCode::NoError);
+        assert!(r_nodata_aaaa.answers.is_empty());
+
+        // 3. IPv4 rewrite queried for TXT also returns NODATA.
+        let r_nodata_txt = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("nas.homelab.lan.", RecordType::TXT),
+                Some("192.168.1.77".parse().unwrap()),
+            )
+            .await;
+        assert_eq!(r_nodata_txt.metadata.response_code, ResponseCode::NoError);
+        assert!(r_nodata_txt.answers.is_empty());
+
+        // 4. Longest suffix match wins (sub.a.homelab.lan -> 192.168.1.20, not 192.168.1.10).
+        let r_longest = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("sub.a.homelab.lan.", RecordType::A),
+                Some("192.168.1.77".parse().unwrap()),
+            )
+            .await;
+        assert_eq!(
+            r_longest.answers[0].data,
+            RData::A(A(Ipv4Addr::new(192, 168, 1, 20)))
+        );
+
+        // 5. Rewrite takes priority BEFORE HaGeZi blocklist and native_name.
+        let r_before_block = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("blocked.homelab.lan.", RecordType::A),
+                Some("192.168.1.77".parse().unwrap()),
+            )
+            .await;
+        assert_eq!(r_before_block.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(
+            r_before_block.answers[0].data,
+            RData::A(A(Ipv4Addr::new(192, 168, 1, 10)))
+        );
+
+        // 6. IPv6 rewrite: AAAA returns IPv6, A returns NODATA.
+        let r_v6 = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("v6.homelab.lan.", RecordType::AAAA),
+                Some("192.168.1.77".parse().unwrap()),
+            )
+            .await;
+        assert_eq!(r_v6.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(
+            r_v6.answers[0].data,
+            RData::AAAA(AAAA("fd00::42".parse::<Ipv6Addr>().unwrap()))
+        );
+        let r_v6_a = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("v6.homelab.lan.", RecordType::A),
+                Some("192.168.1.77".parse().unwrap()),
+            )
+            .await;
+        assert_eq!(r_v6_a.metadata.response_code, ResponseCode::NoError);
+        assert!(r_v6_a.answers.is_empty());
+
+        // 7. Suffix boundary check: badhomelab.lan must NOT match suffix homelab.lan.
+        assert!(resolver.match_rewrite("badhomelab.lan").is_none());
+
+        // 8. Query log recorded outcome="rewrite" with answer=Some(ip).
+        let snap = query_log.lock().unwrap().snapshot(false, None, None, 20);
+        assert_eq!(snap.entries.len(), 7);
+        assert!(snap.entries.iter().all(|e| e.outcome == "rewrite"));
+        assert_eq!(snap.entries[0].domain, "v6.homelab.lan");
+        assert_eq!(snap.entries[0].answer.as_deref(), Some("fd00::42"));
+        assert_eq!(snap.entries[6].domain, "nas.homelab.lan");
+        assert_eq!(snap.entries[6].answer.as_deref(), Some("192.168.1.50"));
+        assert_eq!(snap.entries[6].client, "192.168.1.77");
     }
 }

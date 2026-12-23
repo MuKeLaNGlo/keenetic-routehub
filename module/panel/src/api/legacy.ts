@@ -1,5 +1,5 @@
 import type {
-  Action, Config, Coverage, Device, DnsPolicy, DnsServer, EngineId, Family, GamePreset, Match, NamedSet, Policy, Profile,
+  Action, Config, Coverage, Device, DnsPolicy, DnsRewrite, DnsServer, EngineId, Family, GamePreset, Match, NamedSet, Policy, Profile,
   Proto, Rule, Runtime, SavedCheck, Segment, Subscription, Topology, ZapretServiceId,
 } from './contract'
 
@@ -113,6 +113,7 @@ export interface LegacyDNS {
   lan?: boolean
   lists: string[]
   exceptions: string[]
+  rewrites?: DnsRewrite[]
   enabled: boolean
   lanAvailable: boolean
   lanActive: boolean
@@ -441,6 +442,7 @@ export function projectConfig(plan: LegacyPlan, runtime: LegacyRuntime | null, d
     filteringEnabled: dns.adblock,
     blocklists: dns.lists ?? [],
     exceptions: dns.exceptions ?? [],
+    ...(dns.rewrites !== undefined ? { rewrites: dns.rewrites } : {}),
     lan: Boolean(dns.lan),
   } : null
   const autostart = {
@@ -572,6 +574,7 @@ export function encodeDNS(policy: DnsPolicy, previous: DnsPolicy) {
     lan: policy.lan ?? false,
     lists: policy.blocklists,
     exceptions: policy.exceptions,
+    ...(policy.rewrites !== undefined ? { rewrites: policy.rewrites } : {}),
   }
 }
 

@@ -85,6 +85,7 @@ const FIELD_LABEL: Record<string, string> = {
   lan: 'перехват DNS в LAN',
   blocklists: 'списки блокировки',
   exceptions: 'исключения',
+  rewrites: 'локальные DNS-записи',
   routeAction: 'маршрут',
   priority: 'приоритет',
   scope: 'область',

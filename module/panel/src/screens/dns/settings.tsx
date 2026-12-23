@@ -1,15 +1,16 @@
 import { useState } from 'react'
-import { RefreshCw, X } from 'lucide-react'
+import { ArrowRight, Plus, RefreshCw, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/api'
-import type { DnsPolicy } from '@/api/contract'
+import type { DnsPolicy, DnsRewrite, DnsRewriteMatch } from '@/api/contract'
 import { isDemo } from '@/api/mode'
 import { Input } from '@/components/ui/input'
 import { SavingSwitch } from '@/components/ui/switch'
 import { Button } from '@/components/ui/button'
 import { Mono, SimpleSelect, TimeAgo, WriteButton } from '@/components/rh/controls'
 import { Notice, Rows } from '@/components/rh/layout'
-import { isValidDomain } from '@/lib/dnsAddress'
+import { StatusBadge } from '@/components/rh/status'
+import { isValidDomain, isValidIpAddress } from '@/lib/dnsAddress'
 import { bytes, plural } from '@/lib/format'
 import { useDraft } from '@/state/draft'
 import { useCanWrite, useCaps, useRuntime } from '@/state/resource'
@@ -165,6 +166,183 @@ function isKnownIso(iso?: string): iso is string {
   if (!iso || iso === '1970-01-01T00:00:00Z') return false
   const ms = Date.parse(iso)
   return Number.isFinite(ms) && ms > 0
+}
+
+function RewritesEditor({
+  items,
+  disabled,
+  compact = false,
+  onAdd,
+  onRemove,
+}: {
+  items: DnsRewrite[]
+  disabled: boolean
+  compact?: boolean
+  onAdd: (entry: DnsRewrite) => Promise<boolean>
+  onRemove: (entry: DnsRewrite) => Promise<boolean>
+}) {
+  const [domain, setDomain] = useState('')
+  const [match, setMatch] = useState<DnsRewriteMatch>('exact')
+  const [ip, setIp] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const handleAdd = async () => {
+    if (saving || disabled) return
+    const rawDomain = domain.trim()
+    const rawIp = ip.trim()
+    if (!rawDomain || !rawIp) return
+    const strippedWildcard = rawDomain.startsWith('*.')
+    const normalizedDomain = (strippedWildcard ? rawDomain.slice(2) : rawDomain).replace(/\.$/, '').toLowerCase()
+    const effectiveMatch: DnsRewriteMatch = strippedWildcard ? 'suffix' : match
+
+    if (!isValidDomain(normalizedDomain)) {
+      setError('Укажите корректный домен, например proxmox.lan')
+      return
+    }
+    if (!isValidIpAddress(rawIp)) {
+      setError('Укажите корректный IPv4 или IPv6 адрес, например 192.168.10.100')
+      return
+    }
+    if (items.some((item) => item.domain.toLowerCase() === normalizedDomain && item.match === effectiveMatch)) {
+      setError('Запись для этого домена и режима уже есть в списке')
+      return
+    }
+
+    setSaving(true)
+    setError(null)
+    try {
+      const ok = await onAdd({ domain: normalizedDomain, match: effectiveMatch, ip: rawIp })
+      if (ok) {
+        setDomain('')
+        setIp('')
+        setMatch('exact')
+      }
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleRemove = async (entry: DnsRewrite) => {
+    if (saving || disabled) return
+    setSaving(true)
+    try {
+      await onRemove(entry)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className={cn('space-y-2.5 bg-card', compact ? 'px-3.5 py-2.5' : 'px-4 py-3')}>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <span className="text-[13px] font-medium">Локальные DNS-записи (Rewrites)</span>
+        <span className="tabular text-[11.5px] text-muted-foreground">
+          {items.length ? `${items.length} ${plural(items.length, ['запись', 'записи', 'записей'])}` : 'список пуст'}
+        </span>
+      </div>
+      <p className="text-[12px] leading-relaxed text-muted-foreground">
+        Возвращают заданный IPv4/IPv6 для локальных доменов и сервисов в домашней сети без обращения к внешнему DNS.
+      </p>
+
+      {items.length > 0 && (
+        <ul className="divide-y divide-border/80 overflow-hidden rounded-lg border border-border/80 bg-muted/20">
+          {items.map((item) => {
+            const key = `${item.match}:${item.domain}:${item.ip}`
+            return (
+              <li
+                key={key}
+                className="flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 px-2.5 py-1.5 text-[12px]"
+              >
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                  <Mono className="min-w-0 font-medium text-foreground [overflow-wrap:anywhere]">
+                    {item.domain}
+                  </Mono>
+                  <StatusBadge
+                    tone={item.match === 'suffix' ? 'info' : 'muted'}
+                    className="h-4.5 px-1.5 text-[10.5px]"
+                  >
+                    {item.match === 'suffix' ? '*.поддомены' : 'Точно'}
+                  </StatusBadge>
+                  <ArrowRight className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  <Mono className="text-[12px] text-muted-foreground">{item.ip}</Mono>
+                </div>
+                <button
+                  type="button"
+                  disabled={disabled || saving}
+                  onClick={() => void handleRemove(item)}
+                  aria-label={`Удалить запись «${item.domain}»`}
+                  className="pressable inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-40"
+                >
+                  <X className="size-3.5" aria-hidden="true" />
+                </button>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+
+      <form
+        className="flex flex-wrap items-center gap-2"
+        onSubmit={(e) => {
+          e.preventDefault()
+          void handleAdd()
+        }}
+      >
+        <Input
+          value={domain}
+          onChange={(e) => {
+            setDomain(e.target.value)
+            if (error) setError(null)
+          }}
+          placeholder="proxmox.lan"
+          disabled={disabled || saving}
+          autoComplete="off"
+          spellCheck={false}
+          aria-label="Домен локальной DNS-записи"
+          className="h-8 min-w-[9rem] flex-1"
+        />
+        <SimpleSelect
+          aria-label="Режим совпадения домена"
+          value={match}
+          disabled={disabled || saving}
+          size="sm"
+          className="h-8 min-w-[9.5rem] bg-card text-[12px]"
+          options={[
+            { value: 'exact', label: 'Точно' },
+            { value: 'suffix', label: 'Поддомены (*.domain)' },
+          ]}
+          onChange={(v) => {
+            setMatch(v as DnsRewriteMatch)
+            if (error) setError(null)
+          }}
+        />
+        <Input
+          value={ip}
+          onChange={(e) => {
+            setIp(e.target.value)
+            if (error) setError(null)
+          }}
+          placeholder="192.168.10.100"
+          disabled={disabled || saving}
+          autoComplete="off"
+          spellCheck={false}
+          aria-label="IPv4 или IPv6 адрес"
+          className="h-8 min-w-[8.5rem] flex-1 font-mono text-[12px]"
+        />
+        <WriteButton
+          type="submit"
+          variant="outline"
+          size="sm"
+          disabled={disabled || saving || !domain.trim() || !ip.trim()}
+        >
+          <Plus aria-hidden="true" />
+          {saving ? 'Сохраняем…' : 'Добавить'}
+        </WriteButton>
+      </form>
+      {error && <p role="alert" className="text-[12px] text-bad">{error}</p>}
+    </div>
+  )
 }
 
 export function PolicySettings({ policy, compact = false, disabled = false }: { policy: DnsPolicy; compact?: boolean; disabled?: boolean }) {
@@ -339,6 +517,23 @@ export function PolicySettings({ policy, compact = false, disabled = false }: { 
           if (!target.exceptions.some((item) => item.toLowerCase() === value.toLowerCase())) target.exceptions.push(value)
         })}
         onRemove={(value) => mutate(`удалено исключение «${value}»`, (target) => { target.exceptions = target.exceptions.filter((item) => item !== value) })}
+      />
+      <RewritesEditor
+        compact={compact}
+        items={policy.rewrites ?? []}
+        disabled={!editable}
+        onAdd={(entry) => mutate(`добавлена локальная запись «${entry.domain}»`, (target) => {
+          const list = target.rewrites ? [...target.rewrites] : []
+          if (!list.some((item) => item.domain.toLowerCase() === entry.domain.toLowerCase() && item.match === entry.match)) {
+            list.push(entry)
+          }
+          target.rewrites = list
+        })}
+        onRemove={(entry) => mutate(`удалена локальная запись «${entry.domain}»`, (target) => {
+          target.rewrites = (target.rewrites ?? []).filter(
+            (item) => !(item.domain.toLowerCase() === entry.domain.toLowerCase() && item.match === entry.match && item.ip === entry.ip),
+          )
+        })}
       />
     </Rows>
   )

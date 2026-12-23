@@ -19,19 +19,23 @@ import { bytes } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { publishSystemStorage, refetch, useCanWrite, useSystemStorage } from '@/state/resource'
 
-type CleanupKey = 'allSafe' | 'rollback' | 'revisions' | 'logs' | 'temp' | 'backups'
+type CleanupKey = 'allSafe' | 'rollback' | 'revisions' | 'logs' | 'temp' | 'backups' | 'xrayCore'
 
 interface BreakdownRow {
   id: string
   label: string
   description: string
+  hint?: string
+  hintTone?: 'muted' | 'warn'
+  extraBadge?: { label: string; tone: 'muted' | 'warn' | 'info' }
   bytes: number
   dotClass: string
   reclaimable: number
   reclaimLabel?: string
+  actionLabel?: string
   cleanupKey?: CleanupKey
   cleanupReq?: StorageCleanupRequest
-  requiresConfirm?: boolean
+  confirmKind?: 'rollback' | 'managedXray'
 }
 
 interface StackedSegment {
@@ -68,19 +72,33 @@ function mountPercent(mount: StorageMount): number {
   return Math.max(0, Math.min(100, Math.round((mount.usedBytes / mount.totalBytes) * 100)))
 }
 
+function formatRamMb(n: number): string {
+  const mb = Math.max(0.1, n / (1024 * 1024))
+  return mb >= 10 ? String(Math.round(mb)) : mb.toFixed(1)
+}
+
 function resolveReclaimable(data: SystemStorageReport): StorageReclaimableBreakdown {
-  if (data.reclaimableByCategory) return data.reclaimableByCategory
+  if (data.reclaimableByCategory) {
+    return {
+      ...data.reclaimableByCategory,
+      xrayCoreBytes:
+        data.reclaimableByCategory.xrayCoreBytes
+        ?? (data.xrayCore?.managedRedundant ? data.xrayCore.managedArchiveBytes : 0),
+    }
+  }
   const backups = data.breakdown.backupsBytes ?? 0
+  const xrayRedundant = data.xrayCore?.managedRedundant ? data.xrayCore.managedArchiveBytes : 0
   const fallbackSafe =
     data.safeReclaimableBytes
-    ?? (data.breakdown.revisionsBytes + data.breakdown.logsBytes + data.breakdown.tempBytes + backups)
-  const revisions = Math.max(0, fallbackSafe - data.breakdown.logsBytes - data.breakdown.tempBytes - backups)
+    ?? (data.breakdown.revisionsBytes + data.breakdown.logsBytes + data.breakdown.tempBytes + backups + xrayRedundant)
+  const revisions = Math.max(0, fallbackSafe - data.breakdown.logsBytes - data.breakdown.tempBytes - backups - xrayRedundant)
   return {
     revisionsBytes: revisions,
     logsBytes: data.breakdown.logsBytes,
     tempBytes: data.breakdown.tempBytes,
     backupsBytes: backups,
     rollbackBytes: data.rollbackAvailable ? data.breakdown.rollbackBytes : 0,
+    xrayCoreBytes: xrayRedundant,
   }
 }
 
@@ -124,6 +142,7 @@ function StoragePanel({
   const canWrite = useCanWrite()
   const [cleaning, setCleaning] = useState<CleanupKey | null>(null)
   const [confirmRollback, setConfirmRollback] = useState(false)
+  const [confirmManagedXray, setConfirmManagedXray] = useState(false)
   const [savingAuto, setSavingAuto] = useState(false)
 
   const installMount = data.mounts.find((m) => m.id === 'install') ?? data.mounts[0]
@@ -144,7 +163,7 @@ function StoragePanel({
   const reclaimable = resolveReclaimable(data)
   const safeReclaimable =
     data.safeReclaimableBytes
-    ?? (reclaimable.revisionsBytes + reclaimable.logsBytes + reclaimable.tempBytes + reclaimable.backupsBytes)
+    ?? (reclaimable.revisionsBytes + reclaimable.logsBytes + reclaimable.tempBytes + reclaimable.backupsBytes + (reclaimable.xrayCoreBytes ?? 0))
 
   const hasSeparateTmpMount = data.mounts.some((m) => m.id === 'tmp')
   const maintenanceBytes =
@@ -171,14 +190,39 @@ function StoragePanel({
   const stackedTotal = segments.reduce((sum, seg) => sum + Math.max(0, seg.bytes), 0)
   const visibleSegments = segments.filter((seg) => seg.bytes > 0)
 
+  const xrayCore = data.xrayCore
+  const xrayVersionParts: string[] = []
+  if (xrayCore?.systemVersion) xrayVersionParts.push(`системный v${xrayCore.systemVersion}`)
+  if (xrayCore?.managedVersion) xrayVersionParts.push(`managed v${xrayCore.managedVersion}`)
+  const xrayDescription = xrayVersionParts.length ? xrayVersionParts.join(' · ') : 'Ядро Xray'
+  const xrayRedundant = Boolean(xrayCore?.managedRedundant)
+  const xrayManagedActiveWithArchive = Boolean(xrayCore?.managedActive && xrayCore.managedArchiveBytes > 0)
+  const xrayRamHint =
+    xrayCore?.managedActive && xrayCore.managedTmpBytes > 0
+      ? `занимает ~${formatRamMb(xrayCore.managedTmpBytes)} МБ в RAM /tmp`
+      : undefined
+  const xrayReclaimable = xrayRedundant
+    ? (reclaimable.xrayCoreBytes || xrayCore?.managedArchiveBytes || 0)
+    : xrayManagedActiveWithArchive
+      ? (xrayCore?.managedArchiveBytes ?? 0)
+      : 0
+
   const rows: BreakdownRow[] = [
     {
       id: 'xray',
       label: 'Xray',
-      description: 'Ядро Xray',
+      description: xrayDescription,
+      hint: xrayRamHint,
+      hintTone: 'warn',
+      extraBadge: xrayRedundant ? { label: 'дублирует системный', tone: 'warn' } : undefined,
       bytes: data.breakdown.xrayCoreBytes,
       dotClass: 'bg-sky-500',
-      reclaimable: 0,
+      reclaimable: xrayReclaimable,
+      reclaimLabel: xrayRedundant ? 'мусор' : xrayManagedActiveWithArchive ? 'managed-архив' : undefined,
+      actionLabel: xrayManagedActiveWithArchive ? 'Удалить' : 'Очистить',
+      cleanupKey: xrayRedundant || xrayManagedActiveWithArchive ? 'xrayCore' : undefined,
+      cleanupReq: xrayRedundant || xrayManagedActiveWithArchive ? { discardManagedXray: true } : undefined,
+      confirmKind: xrayManagedActiveWithArchive ? 'managedXray' : undefined,
     },
     {
       id: 'binary',
@@ -214,7 +258,7 @@ function StoragePanel({
       reclaimLabel: 'можно удалить',
       cleanupKey: 'rollback',
       cleanupReq: { discardRollback: true },
-      requiresConfirm: true,
+      confirmKind: 'rollback',
     },
     {
       id: 'revisions',
@@ -295,6 +339,7 @@ function StoragePanel({
       publishSystemStorage(result.storage)
       void Promise.all([refetch('system-update'), refetch('revisions')])
       if (kind === 'rollback') setConfirmRollback(false)
+      if (kind === 'xrayCore') setConfirmManagedXray(false)
       toast.success(
         result.freedBytes > 0
           ? `Очистка выполнена: освобождено ${formatFreed(result.freedBytes)}`
@@ -541,15 +586,28 @@ function StoragePanel({
                       <span className="font-medium text-foreground">{row.label}</span>
                       {row.reclaimable > 0 && (
                         <StatusBadge
-                          tone={row.requiresConfirm ? 'warn' : 'muted'}
+                          tone={row.confirmKind ? 'warn' : 'muted'}
                           className="h-4.5 px-1.5 text-[10.5px]"
                         >
                           {row.reclaimLabel ?? 'мусор'}: {bytes(row.reclaimable)}
                         </StatusBadge>
                       )}
+                      {row.extraBadge && (
+                        <StatusBadge
+                          tone={row.extraBadge.tone}
+                          className="h-4.5 px-1.5 text-[10.5px]"
+                        >
+                          {row.extraBadge.label}
+                        </StatusBadge>
+                      )}
                     </div>
                     {row.description !== row.label && (
                       <div className="text-[11.5px] text-muted-foreground">{row.description}</div>
+                    )}
+                    {row.hint && (
+                      <div className={cn('text-[11.5px]', row.hintTone === 'warn' ? 'text-warn' : 'text-muted-foreground')}>
+                        {row.hint}
+                      </div>
                     )}
                   </div>
                 </div>
@@ -565,8 +623,10 @@ function StoragePanel({
                       disabled={rowDisabled}
                       reason={rowReason}
                       onClick={() => {
-                        if (row.requiresConfirm) {
+                        if (row.confirmKind === 'rollback') {
                           setConfirmRollback(true)
+                        } else if (row.confirmKind === 'managedXray') {
+                          setConfirmManagedXray(true)
                         } else {
                           void runCleanup(row.cleanupKey!, row.cleanupReq!)
                         }
@@ -575,7 +635,7 @@ function StoragePanel({
                       {isRowCleaning
                         ? <Loader2 className="animate-spin" aria-hidden="true" />
                         : <Trash2 aria-hidden="true" />}
-                      Очистить
+                      {row.actionLabel ?? 'Очистить'}
                     </WriteButton>
                   )}
                 </div>
@@ -707,6 +767,33 @@ function StoragePanel({
       >
         <p className="text-[13px] text-muted-foreground">
           Будет удалена резервная копия предыдущей версии RouteHub ({bytes(data.breakdown.rollbackBytes)}). После этого кнопка «Откатить» станет недоступна до следующего обновления.
+        </p>
+      </Modal>
+
+      {/* Managed Xray delete confirmation modal */}
+      <Modal
+        open={confirmManagedXray}
+        onClose={() => { if (!busy) setConfirmManagedXray(false) }}
+        dismissible={!busy}
+        title="Удалить архив xray-managed.gz?"
+        footer={
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button variant="outline" disabled={busy} onClick={() => setConfirmManagedXray(false)}>
+              Отмена
+            </Button>
+            <WriteButton
+              variant="destructive"
+              disabled={busy || disabledByUpdate}
+              onClick={() => void runCleanup('xrayCore', { discardManagedXray: true })}
+            >
+              {cleaning === 'xrayCore' ? 'Удаляем…' : 'Удалить архив'}
+            </WriteButton>
+          </div>
+        }
+      >
+        <p className="text-[13px] leading-relaxed text-muted-foreground">
+          Файл <Mono>xray-managed.gz</Mono> ({bytes(xrayCore?.managedArchiveBytes ?? 0)}) будет удалён из хранилища. При следующей перезагрузке RouteHub переключится на системный Xray
+          {xrayCore?.systemVersion ? ` v${xrayCore.systemVersion}` : ''}, не прерывая текущее активное VPN-соединение.
         </p>
       </Modal>
     </Panel>

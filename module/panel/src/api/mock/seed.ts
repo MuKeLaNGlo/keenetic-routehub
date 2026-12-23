@@ -7,6 +7,7 @@ import type {
   Capabilities,
   ClassifiedFlow,
   Config,
+  DnsLogEntry,
   EngineInfo,
   GeoSource,
   JournalEvent,
@@ -14,6 +15,7 @@ import type {
   Rule,
   Runtime,
   SubscriptionStatus,
+  SystemLogSource,
   SystemStorageReport,
   SystemUpdateStatus,
   Topology,
@@ -310,11 +312,15 @@ export function seedConfig(): Config {
         primary: { protocol: 'doh', address: 'https://cloudflare-dns.com/dns-query', via: NL_EE },
         fallback: { protocol: 'doh', address: 'https://dns.quad9.net/dns-query', via: DIRECT },
         fallbackDirectAllowed: true, cache: true, blocklists: ['HaGeZi Pro', 'HaGeZi TIF'], exceptions: ['*.sberbank.ru', 'gosuslugi.ru'],
+        rewrites: [
+          { domain: 'proxmox.lan', match: 'exact', ip: '192.168.1.100' },
+          { domain: 'home.lan', match: 'suffix', ip: '192.168.1.50' },
+        ],
       },
       {
         id: 'dns-office', name: 'Офис (штатный Keenetic)', segmentIds: ['Vlan40'], managed: false,
         primary: { protocol: 'udp', address: 'Штатный резолвер KeeneticOS', via: { kind: 'keenetic' } },
-        fallback: null, fallbackDirectAllowed: false, cache: false, blocklists: [], exceptions: [],
+        fallback: null, fallbackDirectAllowed: false, cache: false, blocklists: [], exceptions: [], rewrites: [],
       },
     ],
     zapret: [
@@ -606,6 +612,14 @@ export function seedSystemUpdate(): SystemUpdateStatus {
 }
 
 export function seedSystemStorage(): SystemStorageReport {
+  const xrayCore = {
+    systemVersion: '26.11.9',
+    managedVersion: '26.11.9',
+    managedActive: false,
+    managedArchiveBytes: 14_147_451,
+    managedTmpBytes: 0,
+    managedRedundant: true,
+  }
   const breakdown = {
     binaryBytes: 24_310_528,
     rollbackBytes: 24_117_248,
@@ -624,12 +638,14 @@ export function seedSystemStorage(): SystemStorageReport {
     tempBytes: breakdown.tempBytes,
     backupsBytes: breakdown.backupsBytes,
     rollbackBytes: breakdown.rollbackBytes,
+    xrayCoreBytes: xrayCore.managedRedundant ? xrayCore.managedArchiveBytes : 0,
   }
   const safeReclaimableBytes =
     reclaimableByCategory.revisionsBytes
     + reclaimableByCategory.logsBytes
     + reclaimableByCategory.tempBytes
     + reclaimableByCategory.backupsBytes
+    + reclaimableByCategory.xrayCoreBytes
   const reclaimableBytes = reclaimableByCategory.rollbackBytes + safeReclaimableBytes
   return {
     mounts: [
@@ -664,6 +680,7 @@ export function seedSystemStorage(): SystemStorageReport {
       totalFreedBytes: 18_743_296,
       lastError: null,
     },
+    xrayCore,
     updateBusy: false,
   }
 }
@@ -691,5 +708,61 @@ export function seedEvents(): JournalEvent[] {
     { id: 'e8', at: ago(60 * 52), type: 'trial', severity: 'warn', object: { kind: 'device', id: 'd-pixel', name: 'Pixel‑8' }, title: 'Пробное применение истекло — восстановлена r145', detail: 'Подтверждение не получено за 120 с. Сервер вернул прежнюю конфигурацию.' },
     { id: 'e9', at: ago(60 * 24 * 4.1), type: 'rollback', severity: 'error', object: { kind: 'revision', name: 'r143' }, title: 'Откат r143: DNS недоступен после применения', detail: 'Контрольное разрешение имён не прошло. Восстановлена r142, откат проверен.' },
     { id: 'e10', at: ago(60 * 5), type: 'update', severity: 'error', object: { kind: 'component', name: 'GeoIP' }, title: 'GeoIP 2026-11-19 не прошёл проверку подписи', detail: 'Используется 2026-11-14.' },
+  ]
+}
+
+export function seedDnsLog(): DnsLogEntry[] {
+  return [
+    { id: 1020, at: ago(0.1), client: '192.168.1.55', domain: 'ads.youtube.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
+    { id: 1019, at: ago(0.2), client: '192.168.1.20', domain: 'proxmox.lan', qtype: 'A', outcome: 'rewrite', latencyMs: 0, answer: '192.168.1.100' },
+    { id: 1018, at: ago(0.3), client: '10.20.0.31', domain: 'telemetry.roborock.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
+    { id: 1017, at: ago(0.5), client: '192.168.1.20', domain: 'api.github.com', qtype: 'A', outcome: 'cached', latencyMs: 1, answer: '140.82.121.6' },
+    { id: 1016, at: ago(0.8), client: '192.168.1.10', domain: 'doubleclick.net', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
+    { id: 1015, at: ago(1.1), client: '192.168.1.20', domain: 'chatgpt.com', qtype: 'AAAA', outcome: 'allowed', latencyMs: 28, upstream: 'cloudflare-dns.com', answer: '2606:4700::6812:202f' },
+    { id: 1014, at: ago(1.4), client: '192.168.1.55', domain: 'lgad.cjpowercast.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
+    { id: 1013, at: ago(1.7), client: '192.168.1.20', domain: 'nas.home.lan', qtype: 'A', outcome: 'rewrite', latencyMs: 0, answer: '192.168.1.50' },
+    { id: 1012, at: ago(2.0), client: '10.10.0.23', domain: 'app-measurement.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
+    { id: 1011, at: ago(2.3), client: '192.168.1.10', domain: 'online.sberbank.ru', qtype: 'A', outcome: 'cached', latencyMs: 1, answer: '194.54.14.131' },
+    { id: 1010, at: ago(2.6), client: '192.168.1.20', domain: 'keenetic.home.arpa', qtype: 'A', outcome: 'native', latencyMs: 2, upstream: 'KeeneticOS', answer: '192.168.1.1' },
+    { id: 1009, at: ago(3.0), client: '10.20.0.40', domain: 'data.mistat.xiaomi.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
+    { id: 1008, at: ago(3.4), client: '192.168.1.55', domain: 'doubleclick.net', qtype: 'HTTPS', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
+    { id: 1007, at: ago(4.0), client: '192.168.1.10', domain: 'steamcontent.com', qtype: 'A', outcome: 'allowed', latencyMs: 19, upstream: 'cloudflare-dns.com', answer: '155.133.248.34' },
+    { id: 1006, at: ago(4.5), client: '10.20.0.31', domain: 'telemetry.roborock.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
+    { id: 1005, at: ago(5.1), client: '10.10.0.23', domain: 'app-measurement.com', qtype: 'AAAA', outcome: 'blocked', latencyMs: 1, answer: '::' },
+    { id: 1004, at: ago(5.8), client: '192.168.1.41', domain: 'update.playstation.net', qtype: 'A', outcome: 'allowed', latencyMs: 32, upstream: 'cloudflare-dns.com', answer: '23.45.182.11' },
+    { id: 1003, at: ago(6.2), client: '192.168.1.10', domain: 'doubleclick.net', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
+    { id: 1002, at: ago(7.4), client: '192.168.1.20', domain: 'broken-upstream.invalid', qtype: 'A', outcome: 'error', latencyMs: 2004, upstream: 'cloudflare-dns.com', answer: 'SERVFAIL' },
+    { id: 1001, at: ago(8.1), client: '192.168.1.55', domain: 'lgad.cjpowercast.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
+  ]
+}
+
+export function seedSystemLogs(source: SystemLogSource): string[] {
+  if (source === 'update-helper') {
+    return [
+      '2026-11-19T06:00:01Z INFO  update-helper: started (pid=4812, target=0.1.0-alpha.7, install_root=/opt)',
+      '2026-11-19T06:00:02Z INFO  update-helper: verifying sha256 for routehub-0.1.0-alpha.7-aarch64-3.10.ipk',
+      '2026-11-19T06:00:04Z INFO  update-helper: checksum OK (4f9c2e8a…7b9d01)',
+      '2026-11-19T06:00:05Z INFO  update-helper: backing up current binary to /opt/var/lib/routehub/rollback/routehub',
+      '2026-11-19T06:00:07Z INFO  update-helper: staging new binary into /opt/sbin/routehub.new',
+      '2026-11-19T06:00:08Z INFO  update-helper: atomic rename /opt/sbin/routehub.new -> /opt/sbin/routehub',
+      '2026-11-19T06:00:08Z INFO  update-helper: sending SIGUSR2 to active daemon (pid=2104)',
+      '2026-11-19T06:00:11Z INFO  update-helper: health check /api/status OK (version=0.1.0-alpha.7, uptime=2s)',
+      '2026-11-19T06:00:11Z INFO  update-helper: upgrade completed cleanly',
+    ]
+  }
+  return [
+    '2026-11-19T08:52:01Z INFO  routehub: starting RouteHub 0.1.0-alpha.7 (aarch64-3.10, entware=/opt)',
+    '2026-11-19T08:52:01Z INFO  config: loaded revision r148 (policies=9, profiles=9, devices=6)',
+    '2026-11-19T08:52:02Z INFO  xray: system xray v26.11.9 detected at /opt/sbin/xray (managed archive redundant: 13.5 MiB)',
+    '2026-11-19T08:52:02Z INFO  xray: started transparent proxy listener on 127.0.0.1:10808 (active=p-nl-ams)',
+    '2026-11-19T08:52:03Z INFO  dns: local resolver bound to 127.0.0.1:18955 (protocol=doh, cache=on, rewrites=2)',
+    '2026-11-19T08:52:04Z INFO  dns: loaded HaGeZi blocklist (177587 entries, 3.26 MiB)',
+    '2026-11-19T08:52:04Z INFO  zapret: nfqws2 queue 200 active (youtube=zs-yt-fake, discord=zs-dc-split)',
+    '2026-11-19T08:53:10Z WARN  probe: profile p-nl-rtm degraded (median=212ms, loss=20%, 4/5 ok)',
+    '2026-11-19T08:55:00Z INFO  dns: query proxmox.lan (A) from 192.168.1.20 -> rewrite 192.168.1.100 (0ms)',
+    '2026-11-19T08:56:12Z INFO  dns: query ads.youtube.com (A) from 192.168.1.55 -> blocked HaGeZi (1ms)',
+    '2026-11-19T08:57:40Z WARN  dns: upstream cloudflare-dns.com returned SERVFAIL for broken-upstream.invalid (2004ms)',
+    '2026-11-19T08:58:00Z INFO  storage: auto-cleanup check scheduled (interval=24h, reclaimable=18.2 MiB)',
+    '2026-11-19T08:59:15Z INFO  panel: HTTP API listening on 192.168.1.1:8088 (sessions=1)',
   ]
 }
