@@ -1,8 +1,11 @@
 import { useEffect } from 'react'
+import { Thermometer } from 'lucide-react'
 import { api } from '@/api'
 import type { ResourceCapacity, RouterResources } from '@/api/contract'
 import { Panel } from '@/components/rh/layout'
+import { StatusBadge } from '@/components/rh/status'
 import { bytes } from '@/lib/format'
+import { cn } from '@/lib/utils'
 import { refetch, useResource } from '@/state/resource'
 import { href } from '@/state/router'
 
@@ -49,10 +52,22 @@ function LiveRouterResources() {
 
   const ram = data?.ram
   const disk = data?.disk
+  const conntrack = data?.conntrack
+  const temperatureC = data?.temperatureC
+  const tempTone = temperatureC == null ? null : temperatureC > 85 ? 'bad' : temperatureC > 75 ? 'warn' : 'muted'
+  const conntrackBarCls = !conntrack ? 'bg-primary/65' : conntrack.percent > 90 ? 'bg-bad' : conntrack.percent > 75 ? 'bg-warn' : 'bg-primary/65'
+  const conntrackTextCls = !conntrack ? '' : conntrack.percent > 90 ? 'text-bad' : conntrack.percent > 75 ? 'text-warn' : ''
   return (
     <section className="mt-5" aria-labelledby="preview-router-resources">
-      <div className="mb-1 flex min-h-9 items-center justify-between gap-2">
-        <h2 id="preview-router-resources" className="text-[15px] font-semibold">Ресурсы роутера</h2>
+      <div className="mb-1 flex min-h-9 flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 id="preview-router-resources" className="text-[15px] font-semibold">Ресурсы роутера</h2>
+          {temperatureC != null && tempTone && (
+            <StatusBadge tone={tempTone} icon={<Thermometer />} className="tabular h-5 px-2 text-[11px]">
+              Температура {temperatureC.toFixed(1)} °C
+            </StatusBadge>
+          )}
+        </div>
         <span className="text-[11.5px] text-muted-foreground">Последняя минута</span>
       </div>
       <Panel className="rounded-xl px-3 py-2.5" aria-busy={!data && !error}>
@@ -110,6 +125,27 @@ function LiveRouterResources() {
               </>
             )}
           </div>
+          {conntrack && (
+            <div className="min-w-0 sm:col-span-2">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-[12px] font-medium text-muted-foreground">Conntrack</h3>
+                <div className="flex items-center gap-2">
+                  <span className="tabular text-[11.5px] text-muted-foreground">
+                    {conntrack.count.toLocaleString('ru-RU')} / {conntrack.max.toLocaleString('ru-RU')}
+                  </span>
+                  <span className={cn('tabular text-[12px] font-medium', conntrackTextCls)}>
+                    {displayPercent(conntrack.percent)}
+                  </span>
+                </div>
+              </div>
+              <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+                <div
+                  className={cn('h-full rounded-full transition-all', conntrackBarCls)}
+                  style={{ width: `${Math.min(100, Math.max(conntrack.percent, 0))}%` }}
+                />
+              </div>
+            </div>
+          )}
         </div>
         {error && <p role="status" className="mt-2 text-[11.5px] text-muted-foreground">{data ? 'Не удалось обновить показания' : 'Показания роутера недоступны'}</p>}
       </Panel>

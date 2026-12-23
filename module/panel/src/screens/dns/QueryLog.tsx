@@ -18,6 +18,7 @@ import { useCanWrite } from '@/state/resource'
 const OUTCOME_META: Record<DnsLogOutcome, { label: string; tone: Tone }> = {
   blocked: { label: 'Заблокирован', tone: 'bad' },
   rewrite: { label: 'Rewrite', tone: 'info' },
+  'aaaa-suppressed': { label: 'IPv6 скрыт', tone: 'info' },
   cached: { label: 'Кэш', tone: 'muted' },
   allowed: { label: 'Разрешён', tone: 'ok' },
   native: { label: 'Локальный', tone: 'muted' },

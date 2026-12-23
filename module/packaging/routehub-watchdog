@@ -1,0 +1,204 @@
+#!/bin/sh
+# RouteHub RAM-only supervision watchdog (BusyBox ash / POSIX sh).
+# Zero flash writes on healthy ticks. Yields to update and init locks.
+
+PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+
+PIDFILE=${ROUTEHUB_WATCHDOG_PIDFILE:-/opt/var/run/routehub-watchdog.pid}
+SENTINEL=${ROUTEHUB_WATCHDOG_SENTINEL:-/opt/var/run/routehub.supervised}
+DAEMON_PIDFILE=${ROUTEHUB_DAEMON_PIDFILE:-/opt/var/run/routehub.pid}
+DAEMON_BIN=${ROUTEHUB_DAEMON_BIN:-/opt/sbin/routehub}
+SERVICE_SCRIPT=${ROUTEHUB_SERVICE_SCRIPT:-/opt/etc/init.d/S98routehub}
+CONFIG=${ROUTEHUB_CONFIG:-/opt/etc/routehub/config.json}
+UPDATE_LOCK=${ROUTEHUB_UPDATE_LOCK:-/tmp/routehub-update.lock}
+INIT_LOCK=${ROUTEHUB_INIT_LOCK:-/tmp/routehub-init.lock}
+INTERVAL=${ROUTEHUB_WATCHDOG_INTERVAL:-30}
+FAIL_THRESHOLD=${ROUTEHUB_WATCHDOG_FAIL_THRESHOLD:-3}
+MAX_RESTARTS=${ROUTEHUB_WATCHDOG_MAX_RESTARTS:-5}
+WINDOW_SEC=${ROUTEHUB_WATCHDOG_WINDOW_SEC:-600}
+
+log_warn() {
+    if command -v logger >/dev/null 2>&1; then
+        logger -t routehub-watchdog -p daemon.warning "$1" 2>/dev/null || true
+    fi
+}
+
+cleanup() {
+    if [ -r "$PIDFILE" ]; then
+        read -r cur_pid < "$PIDFILE" 2>/dev/null || cur_pid=''
+        if [ "$cur_pid" = "$$" ]; then
+            rm -f "$PIDFILE"
+        fi
+    fi
+}
+
+# Avoid duplicate watchdog instances.
+if [ -r "$PIDFILE" ]; then
+    read -r existing_pid < "$PIDFILE" 2>/dev/null || existing_pid=''
+    case "$existing_pid" in
+        ''|*[!0-9]*|0|1) ;;
+        *)
+            if [ "$existing_pid" != "$$" ] && kill -0 "$existing_pid" 2>/dev/null; then
+                exit 0
+            fi
+            ;;
+    esac
+fi
+
+mkdir -p "$(dirname "$PIDFILE")" 2>/dev/null || true
+printf '%s\n' "$$" > "$PIDFILE" || exit 1
+trap 'cleanup' EXIT
+trap 'exit 0' INT TERM
+trap '' HUP
+
+locks_active() {
+    [ -e "$UPDATE_LOCK" ] || [ -e "$INIT_LOCK" ]
+}
+
+daemon_pid_alive() {
+    [ -r "$DAEMON_PIDFILE" ] || return 1
+    read -r dpid < "$DAEMON_PIDFILE" 2>/dev/null || return 1
+    case "$dpid" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    kill -0 "$dpid" 2>/dev/null || return 1
+    if [ -L "/proc/$dpid/exe" ]; then
+        dexe=$(readlink "/proc/$dpid/exe" 2>/dev/null || true)
+        case "$dexe" in
+            "$DAEMON_BIN"|"$DAEMON_BIN (deleted)") ;;
+            *) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+panel_authority() {
+    [ -r "$CONFIG" ] || return 1
+    awk '
+        BEGIN { buf = ""; host = "127.0.0.1"; port = "" }
+        { gsub(/\r/, ""); buf = buf " " $0 }
+        END {
+            if (match(buf, /"panelHost"[ \t]*:[ \t]*"[^"]*"/)) {
+                h = substr(buf, RSTART, RLENGTH)
+                sub(/^[^:]*:[ \t]*"/, "", h)
+                sub(/"$/, "", h)
+                if (h != "") host = h
+            }
+            if (match(buf, /"panelPort"[ \t]*:[ \t]*[0-9]+/)) {
+                p = substr(buf, RSTART, RLENGTH)
+                sub(/^[^:]*:[ \t]*/, "", p)
+                port = p
+            }
+            if (port != "") print host ":" port
+        }
+    ' "$CONFIG" 2>/dev/null
+}
+
+http_healthy() {
+    auth=$(panel_authority || true)
+    [ -n "$auth" ] || return 0
+    (
+        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy no_proxy NO_PROXY
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsS --noproxy '*' --max-time 3 "http://${auth}/api/status" >/dev/null 2>&1
+            exit $?
+        fi
+        if command -v wget >/dev/null 2>&1; then
+            if wget --help 2>&1 | grep -q -- '--tries'; then
+                wget -q --no-proxy -T 3 -t 1 -O /dev/null "http://${auth}/api/status" >/dev/null 2>&1
+            else
+                wget -q -T 3 -O /dev/null "http://${auth}/api/status" >/dev/null 2>&1
+            fi
+            exit $?
+        fi
+        exit 0
+    )
+}
+
+check_health() {
+    daemon_pid_alive && http_healthy
+}
+
+backoff_for_step() {
+    case "$1" in
+        0) printf '30' ;;
+        1) printf '60' ;;
+        *) printf '180' ;;
+    esac
+}
+
+prune_restart_window() {
+    now_ts="$1"
+    cutoff=$((now_ts - WINDOW_SEC))
+    kept=""
+    count=0
+    for ts in $restart_times; do
+        if [ "$ts" -ge "$cutoff" ]; then
+            kept="${kept:+$kept }$ts"
+            count=$((count + 1))
+        fi
+    done
+    restart_times="$kept"
+    recent_restarts="$count"
+}
+
+fail_count=0
+backoff_step=0
+restart_times=""
+recent_restarts=0
+crash_loop_logged=0
+
+while [ -f "$SENTINEL" ]; do
+    if locks_active; then
+        sleep "$INTERVAL"
+        continue
+    fi
+
+    if check_health; then
+        fail_count=0
+        backoff_step=0
+        crash_loop_logged=0
+        sleep "$INTERVAL"
+        continue
+    fi
+
+    fail_count=$((fail_count + 1))
+    if [ "$fail_count" -lt "$FAIL_THRESHOLD" ]; then
+        sleep "$INTERVAL"
+        continue
+    fi
+
+    # Re-check sentinel and locks right before acting.
+    [ -f "$SENTINEL" ] || break
+    if locks_active; then
+        sleep "$INTERVAL"
+        continue
+    fi
+
+    now=$(date +%s 2>/dev/null || printf '0')
+    prune_restart_window "$now"
+    if [ "$recent_restarts" -ge "$MAX_RESTARTS" ]; then
+        if [ "$crash_loop_logged" -eq 0 ]; then
+            log_warn "RouteHub crash-loop limit reached ($MAX_RESTARTS restarts in ${WINDOW_SEC}s); pausing restarts"
+            crash_loop_logged=1
+        fi
+        sleep 180
+        continue
+    fi
+
+    restart_times="${restart_times:+$restart_times }$now"
+    fail_count=0
+    wait_sec=$(backoff_for_step "$backoff_step")
+    if [ "$backoff_step" -lt 2 ]; then
+        backoff_step=$((backoff_step + 1))
+    fi
+
+    log_warn "RouteHub unhealthy after $FAIL_THRESHOLD checks; restarting via $SERVICE_SCRIPT (backoff ${wait_sec}s)"
+    if [ -x "$SERVICE_SCRIPT" ]; then
+        "$SERVICE_SCRIPT" restart >/dev/null 2>&1 || "$SERVICE_SCRIPT" start-once >/dev/null 2>&1 || true
+    elif [ -r "$SERVICE_SCRIPT" ]; then
+        sh "$SERVICE_SCRIPT" restart >/dev/null 2>&1 || sh "$SERVICE_SCRIPT" start >/dev/null 2>&1 || true
+    fi
+
+    sleep "$wait_sec"
+done

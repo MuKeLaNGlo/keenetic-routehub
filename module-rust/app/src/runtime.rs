@@ -1,8 +1,11 @@
-use crate::config::{Plan, ZapretServices};
+use crate::{
+    config::{Plan, ZapretServices},
+    exit_groups::resolve_group_target,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs::File, io::Read, os::unix::fs::PermissionsExt, path::Path};
+use std::{collections::HashMap, fs::File, io::Read, os::unix::fs::PermissionsExt, path::Path};
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -58,7 +61,9 @@ impl Settings {
 
 impl Selected {
     pub fn boot(plan: &Plan, settings: Option<&Settings>) -> Self {
-        let find = |id: &str| plan.profiles.iter().any(|p| p.id == id);
+        let find = |id: &str| {
+            plan.profiles.iter().any(|p| p.id == id) || plan.exit_groups.iter().any(|g| g.id == id)
+        };
         let first = || {
             plan.profiles
                 .first()
@@ -126,34 +131,75 @@ impl Selected {
 
     pub fn changes_policy(&self, plan: &Plan) -> bool {
         let original = plan.zapret_services.clone().unwrap_or_default();
+        let active = &plan.exit_group_active;
         original.youtube != self.youtube
             || original.discord != self.discord
-            || self.target(&plan.default_target) != plan.default_target
+            || self.resolve_target(&plan.default_target, plan, active) != plan.default_target
             || plan
                 .rules
                 .iter()
-                .any(|rule| self.target(&rule.target) != rule.target)
+                .any(|rule| self.resolve_target(&rule.target, plan, active) != rule.target)
             || plan.devices.iter().any(|device| {
-                self.target(&device.default_target) != device.default_target
+                self.resolve_target(&device.default_target, plan, active) != device.default_target
                     || device
                         .rules
                         .iter()
-                        .any(|rule| self.target(&rule.target) != rule.target)
+                        .any(|rule| self.resolve_target(&rule.target, plan, active) != rule.target)
             })
     }
 
-    pub fn apply(&self, mut plan: Plan) -> Plan {
-        if self.vpn {
-            plan.health_target.clone_from(&self.profile);
+    pub fn resolve_target<'a>(
+        &'a self,
+        target: &'a str,
+        plan: &'a Plan,
+        active_groups: &'a HashMap<String, String>,
+    ) -> &'a str {
+        let base = self.target(target);
+        if matches!(base, "direct" | "zapret" | "@block" | "") {
+            return base;
         }
-        plan.default_target = self.target(&plan.default_target).to_owned();
+        resolve_group_target(base, &plan.exit_groups, active_groups)
+    }
+
+    pub fn apply(&self, plan: Plan) -> Plan {
+        let active = plan.exit_group_active.clone();
+        self.apply_with_groups(plan, &active)
+    }
+
+    pub fn apply_with_groups(
+        &self,
+        mut plan: Plan,
+        active_groups: &HashMap<String, String>,
+    ) -> Plan {
+        plan.exit_group_active = active_groups.clone();
+        if self.vpn {
+            let resolved_health =
+                resolve_group_target(&self.profile, &plan.exit_groups, active_groups);
+            plan.health_target = if matches!(resolved_health, "direct" | "zapret" | "@block") {
+                String::new()
+            } else {
+                resolved_health.to_owned()
+            };
+        }
+        let default_resolved = self
+            .resolve_target(&plan.default_target, &plan, active_groups)
+            .to_owned();
+        plan.default_target = default_resolved;
+        let groups = plan.exit_groups.clone();
+        let map_target = |raw: &str| -> String {
+            let base = self.target(raw);
+            if matches!(base, "direct" | "zapret" | "@block" | "") {
+                return base.to_owned();
+            }
+            resolve_group_target(base, &groups, active_groups).to_owned()
+        };
         for rule in &mut plan.rules {
-            rule.target = self.target(&rule.target).to_owned();
+            rule.target = map_target(&rule.target);
         }
         for device in &mut plan.devices {
-            device.default_target = self.target(&device.default_target).to_owned();
+            device.default_target = map_target(&device.default_target);
             for rule in &mut device.rules {
-                rule.target = self.target(&rule.target).to_owned();
+                rule.target = map_target(&rule.target);
             }
         }
         plan.zapret = self.youtube || self.discord;
@@ -166,7 +212,7 @@ impl Selected {
 
     pub fn state(&self, version: &str, plan: &Plan, boot: &Boot, lan: bool) -> Value {
         let mut state = json!({
-            "vpn":{"enabled":self.vpn,"profile":self.profile,"available":!plan.profiles.is_empty()},
+            "vpn":{"enabled":self.vpn,"profile":self.profile,"available":!plan.profiles.is_empty() || !plan.exit_groups.is_empty()},
             "zapret":{"available":false,
                "youtube":{"enabled":self.youtube,"strategy":self.youtube_strategy},
                "discord":{"enabled":self.discord,"strategy":self.discord_strategy},"strategies":[]},

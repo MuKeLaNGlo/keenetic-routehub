@@ -18,6 +18,29 @@ const MAX_LINE: u64 = 65_536;
 const DEFAULT_LISTEN_PORT: u16 = 18955;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Ipv6GuardMode {
+    #[default]
+    Off,
+    VpnOnly,
+    AllExternal,
+}
+
+impl Ipv6GuardMode {
+    pub fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::VpnOnly => "vpn-only",
+            Self::AllExternal => "all-external",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RewriteMatch {
     #[default]
@@ -59,6 +82,14 @@ pub struct Settings {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub rewrites: Vec<DnsRewrite>,
+    #[serde(
+        default,
+        rename = "ipv6Guard",
+        alias = "ipv6GuardMode",
+        alias = "ipv6_guard",
+        skip_serializing_if = "Ipv6GuardMode::is_off"
+    )]
+    pub ipv6_guard: Ipv6GuardMode,
 }
 
 fn is_false(flag: &bool) -> bool {

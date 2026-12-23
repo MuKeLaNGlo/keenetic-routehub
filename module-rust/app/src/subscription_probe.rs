@@ -481,7 +481,7 @@ where
         && interface_name(&profile.interface)
     {
         return Ok(json!({"outbounds":[{
-            "tag":profile.id,"protocol":"freedom","settings":{},
+            "tag":profile.id,"protocol":"freedom","settings":{"domainStrategy":"UseIPv4"},
             "streamSettings":{"sockopt":{"interface":profile.interface}},
         }]}));
     }
@@ -584,7 +584,7 @@ where
 /// Pin subscription-managed protocols with auxiliary transport settings
 /// before starting Xray. The original subscription remains intact on disk.
 pub(crate) async fn pin_catalog_profiles(plan: &mut Plan) -> Result<()> {
-    let referenced: HashSet<&str> = std::iter::once(plan.default_target.as_str())
+    let required: HashSet<&str> = std::iter::once(plan.default_target.as_str())
         .chain(
             plan.rules
                 .iter()
@@ -602,9 +602,17 @@ pub(crate) async fn pin_catalog_profiles(plan: &mut Plan) -> Result<()> {
         }))
         .chain(Some(plan.health_target.as_str()))
         .collect();
+    let standby_members: HashSet<&str> = plan
+        .exit_groups
+        .iter()
+        .flat_map(|g| g.member_ids.iter().map(String::as_str))
+        .filter(|id| !required.contains(id))
+        .collect();
     timeout(Duration::from_secs(7), async {
         for profile in &mut plan.profiles {
-            if profile.catalog_profile && !referenced.contains(profile.id.as_str()) {
+            let is_required = required.contains(profile.id.as_str());
+            let is_standby = standby_members.contains(profile.id.as_str());
+            if profile.catalog_profile && !is_required && !is_standby {
                 continue;
             }
             if profile.xray_group.is_some() {
@@ -612,20 +620,32 @@ pub(crate) async fn pin_catalog_profiles(plan: &mut Plan) -> Result<()> {
                     let group = profile.xray_group.as_mut().expect("checked");
                     pin_group(group).await
                 };
-                result.map_err(|detail| anyhow::anyhow!("профиль {:?}: {detail}", profile.id))?;
-                if profile
-                    .xray_group
-                    .as_ref()
-                    .is_some_and(|group| group.members.len() == 1)
-                {
-                    let mut group = profile.xray_group.take().expect("checked");
-                    profile.outbound = Some(group.members.remove(0).outbound);
+                match result {
+                    Ok(_) => {
+                        if profile
+                            .xray_group
+                            .as_ref()
+                            .is_some_and(|group| group.members.len() == 1)
+                        {
+                            let mut group = profile.xray_group.take().expect("checked");
+                            profile.outbound = Some(group.members.remove(0).outbound);
+                        }
+                    }
+                    Err(_) if is_standby && !is_required => {
+                        // Critic H1: Standby pinning is best-effort; never fail whole apply
+                        // because one standby exit group member is currently unreachable.
+                        continue;
+                    }
+                    Err(detail) => {
+                        anyhow::bail!("профиль {:?}: {detail}", profile.id);
+                    }
                 }
             } else if profile.catalog_profile && profile.protocol == "hysteria2" {
-                pin(profile)
-                    .await
-                    .map(|outbound| profile.outbound = Some(outbound))
-                    .map_err(|detail| anyhow::anyhow!("профиль {:?}: {detail}", profile.id))?;
+                match pin(profile).await {
+                    Ok(outbound) => profile.outbound = Some(outbound),
+                    Err(_) if is_standby && !is_required => continue,
+                    Err(detail) => anyhow::bail!("профиль {:?}: {detail}", profile.id),
+                }
             }
         }
         Ok(())

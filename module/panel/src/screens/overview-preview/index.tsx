@@ -10,6 +10,7 @@ import { ServicesWidget } from './ServicesWidget'
 import { RouterResourcesWidget } from './RouterResourcesWidget'
 import { TrafficWidget } from './TrafficWidget'
 import { VpnControl } from './VpnControl'
+import { VpnHistoryWidget } from './VpnHistoryWidget'
 import { VpnProfilePicker } from './VpnProfilePicker'
 import './overview-preview.css'
 
@@ -253,6 +254,7 @@ export default function OverviewPreview() {
         </div>
         <TrafficWidget />
       </div>
+      <VpnHistoryWidget />
       <RouterResourcesWidget />
     </Page>
   )

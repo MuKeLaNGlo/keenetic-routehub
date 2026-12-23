@@ -405,7 +405,16 @@ async fn save(State(app): State<Arc<App>>, req: Request) -> Result<Json<Value>, 
 }
 
 fn plan_target_lists(plan: &Plan) -> (Vec<String>, Vec<String>) {
-    let global: Vec<_> = plan.rules.iter().map(|rule| rule.target.clone()).collect();
+    let global: Vec<_> = plan
+        .rules
+        .iter()
+        .map(|rule| rule.target.clone())
+        .chain(
+            plan.exit_groups
+                .iter()
+                .flat_map(|group| group.member_ids.iter().cloned()),
+        )
+        .collect();
     let devices: Vec<_> = plan
         .devices
         .iter()

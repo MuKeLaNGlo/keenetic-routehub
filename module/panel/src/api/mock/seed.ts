@@ -4,6 +4,7 @@
  * verification scenarios need. Every name/address here is invented.
  */
 import type {
+  AlertSettings,
   Capabilities,
   ClassifiedFlow,
   Config,
@@ -12,6 +13,7 @@ import type {
   GeoSource,
   JournalEvent,
   Revision,
+  RouterResources,
   Rule,
   Runtime,
   SubscriptionStatus,
@@ -20,6 +22,8 @@ import type {
   SystemUpdateStatus,
   Topology,
   UpdateInfo,
+  VpnHistoryResponse,
+  VpnPingSample,
   ZapretStrategy,
 } from '../contract'
 
@@ -311,7 +315,7 @@ export function seedConfig(): Config {
         id: 'dns-main', name: 'Домашний DNS', segmentIds: ['Bridge0', 'Bridge1', 'Bridge2'], managed: true,
         primary: { protocol: 'doh', address: 'https://cloudflare-dns.com/dns-query', via: NL_EE },
         fallback: { protocol: 'doh', address: 'https://dns.quad9.net/dns-query', via: DIRECT },
-        fallbackDirectAllowed: true, cache: true, blocklists: ['HaGeZi Pro', 'HaGeZi TIF'], exceptions: ['*.sberbank.ru', 'gosuslugi.ru'],
+        fallbackDirectAllowed: true, cache: true, ipv6Guard: 'vpn-only', blocklists: ['HaGeZi Pro', 'HaGeZi TIF'], exceptions: ['*.sberbank.ru', 'gosuslugi.ru'],
         rewrites: [
           { domain: 'proxmox.lan', match: 'exact', ip: '192.168.1.100' },
           { domain: 'home.lan', match: 'suffix', ip: '192.168.1.50' },
@@ -423,6 +427,8 @@ export function seedRuntime(): Runtime {
         primary: { state: 'ok', method: 'https', medianMs: 31, samples: 3, measuredAt: ago(1) },
         fallback: { state: 'ok', method: 'https', medianMs: 18, samples: 3, measuredAt: ago(1) },
         active: 'primary',
+        ipv6Guard: 'vpn-only',
+        ipv6DnsMode: 'nat6',
         blocklist: {
           entries: 177_587,
           sampleBlocked: true,
@@ -713,6 +719,8 @@ export function seedEvents(): JournalEvent[] {
 
 export function seedDnsLog(): DnsLogEntry[] {
   return [
+    { id: 1022, at: ago(0.05), client: '192.168.1.20', domain: 'chatgpt.com', qtype: 'AAAA', outcome: 'aaaa-suppressed', latencyMs: 1, answer: 'NODATA (IPv6 Guard)' },
+    { id: 1021, at: ago(0.08), client: '192.168.1.10', domain: 'www.youtube.com', qtype: 'AAAA', outcome: 'aaaa-suppressed', latencyMs: 1, answer: 'NODATA (IPv6 Guard)' },
     { id: 1020, at: ago(0.1), client: '192.168.1.55', domain: 'ads.youtube.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
     { id: 1019, at: ago(0.2), client: '192.168.1.20', domain: 'proxmox.lan', qtype: 'A', outcome: 'rewrite', latencyMs: 0, answer: '192.168.1.100' },
     { id: 1018, at: ago(0.3), client: '10.20.0.31', domain: 'telemetry.roborock.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
@@ -765,4 +773,110 @@ export function seedSystemLogs(source: SystemLogSource): string[] {
     '2026-11-19T08:58:00Z INFO  storage: auto-cleanup check scheduled (interval=24h, reclaimable=18.2 MiB)',
     '2026-11-19T08:59:15Z INFO  panel: HTTP API listening on 192.168.1.1:8088 (sessions=1)',
   ]
+}
+
+export function seedRouterResources(): RouterResources {
+  const nowMs = Date.now()
+  const samples = Array.from({ length: 31 }, (_, i) => {
+    const offsetSec = (30 - i) * 2
+    const t = nowMs - offsetSec * 1000
+    const wave = Math.sin(t / 7000) * 6 + Math.cos(t / 13000) * 4
+    const cpu = Math.max(4, Math.min(95, Math.round((18 + wave) * 10) / 10))
+    const ram = Math.max(25, Math.min(92, Math.round((54.2 + Math.sin(t / 19000) * 1.4) * 10) / 10))
+    return { at: new Date(t).toISOString(), cpu, ram }
+  })
+  const last = samples[samples.length - 1]
+  const ramTotal = 536_870_912
+  const ramUsed = Math.round(ramTotal * ((last.ram ?? 54) / 100))
+  const diskTotal = 268_435_456
+  const diskUsed = 98_566_144
+  const conntrackMax = 16_384
+  const conntrackCount = 1_842 + Math.round(Math.sin(nowMs / 15_000) * 120)
+  return {
+    at: new Date(nowMs).toISOString(),
+    windowSec: 60,
+    intervalSec: 2,
+    cpu: last.cpu,
+    ram: { used: ramUsed, total: ramTotal, available: ramTotal - ramUsed },
+    sharedRam: 14_680_064,
+    disk: { used: diskUsed, total: diskTotal, available: diskTotal - diskUsed },
+    routeHubRss: 26_214_400,
+    xrayRss: 39_845_888,
+    conntrack: {
+      count: conntrackCount,
+      max: conntrackMax,
+      percent: Math.round((conntrackCount / conntrackMax) * 1000) / 10,
+    },
+    temperatureC: Math.round((58.2 + Math.sin(nowMs / 30_000) * 1.1) * 10) / 10,
+    samples,
+  }
+}
+
+export function seedVpnHistory(primaryProfileId = 'p-nl-ams', outageNow = false): VpnHistoryResponse {
+  const count = 96
+  const stepMin = 15
+  const nowMs = Date.now()
+  const samples: VpnPingSample[] = []
+  let okCount = 0
+  let outages = 0
+  let prevOk = true
+  const latencies: number[] = []
+  for (let i = count - 1; i >= 0; i--) {
+    const at = new Date(nowMs - i * stepMin * 60_000).toISOString()
+    // Simulate one short 15-min outage ~7 hours ago, plus optional live outage
+    const down = i === 29 || (outageNow && i < 2)
+    if (down) {
+      if (prevOk) outages += 1
+      prevOk = false
+      samples.push({ at, profileId: primaryProfileId, ok: false, latencyMs: null })
+    } else {
+      prevOk = true
+      okCount += 1
+      const base = 78 + Math.round(Math.sin(i * 0.45) * 11 + (i % 7 === 0 ? 22 : 0) + (i % 13 === 0 ? 18 : 0))
+      const latencyMs = Math.max(42, base)
+      latencies.push(latencyMs)
+      samples.push({
+        at,
+        profileId: i === 28 ? 'p-ee-tll' : primaryProfileId,
+        ok: true,
+        latencyMs,
+      })
+    }
+  }
+  latencies.sort((a, b) => a - b)
+  const avgLatencyMs = latencies.length ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : null
+  const p95LatencyMs = latencies.length ? latencies[Math.min(latencies.length - 1, Math.floor(latencies.length * 0.95))] : null
+  return {
+    uptime24hPct: Math.round((okCount / count) * 1000) / 10,
+    avgLatencyMs,
+    p95LatencyMs,
+    outages24h: outages,
+    samples,
+  }
+}
+
+export function seedAlertSettings(): AlertSettings {
+  return {
+    enabled: false,
+    cooldownSec: 300,
+    telegram: {
+      enabled: false,
+      chatId: '',
+      botTokenConfigured: false,
+    },
+    webhook: {
+      enabled: false,
+      url: '',
+      secretConfigured: false,
+    },
+    events: {
+      vpnDown: true,
+      vpnRecovered: true,
+      failover: true,
+      xrayCrash: true,
+      conntrackHigh: true,
+      tempHigh: true,
+      updateAvailable: false,
+    },
+  }
 }

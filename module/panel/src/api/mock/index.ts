@@ -6,6 +6,8 @@
  * Read latency, long-running tasks and the trial-apply timer are simulated.
  */
 import type {
+  AlertSettings,
+  AlertTestResult,
   ApplyPlan,
   ApplyResult,
   ChangeTopic,
@@ -15,6 +17,9 @@ import type {
   DnsLogEntry,
   DnsLogResponse,
   DnsState,
+  EncryptedBackupExportRequest,
+  EncryptedBackupRestoreRequest,
+  EncryptedBackupRestoreResult,
   EntityChange,
   GeoSource,
   GeoSourceInput,
@@ -23,6 +28,7 @@ import type {
   ProfileImportCandidate,
   Revision,
   RouteHubApi,
+  RouterResources,
   RuleImportPreview,
   RuleImportRow,
   Runtime,
@@ -47,6 +53,7 @@ import type {
   TraceQuery,
   UpdateComponent,
   UpdateInfo,
+  VpnHistoryResponse,
   ZapretAutoSelectResult,
   ZapretCheckResult,
   ZapretServiceId,
@@ -58,6 +65,7 @@ import { DEFAULT_FLAGS, overlayCaps, overlayRuntime, overlayTopology, trafficSer
 import {
   ago,
   inMin,
+  seedAlertSettings,
   seedCapabilities,
   seedConfig,
   seedDnsLog,
@@ -65,6 +73,7 @@ import {
   seedFlows,
   seedGeo,
   seedRevisions,
+  seedRouterResources,
   seedRuntime,
   seedStrategies,
   seedSubscriptionStatus,
@@ -73,6 +82,7 @@ import {
   seedSystemUpdate,
   seedTopology,
   seedUpdates,
+  seedVpnHistory,
 } from './seed'
 
 // Bump when the stored shape changes (v2: set fetch status moved from Config to Runtime).
@@ -92,6 +102,7 @@ interface ServerState {
   systemStorage: SystemStorageReport
   systemUpdateStartedAt: string
   dnsLog: DnsLogEntry[]
+  alerts: AlertSettings
   flags: ScenarioFlags
   /** Config to restore if a trial expires. */
   trialPrev: Config | null
@@ -125,6 +136,7 @@ function fresh(): ServerState {
     systemStorage: seedSystemStorage(),
     systemUpdateStartedAt: new Date(Date.now() - 3 * 86_400_000).toISOString(),
     dnsLog: seedDnsLog(),
+    alerts: seedAlertSettings(),
     flags: { ...DEFAULT_FLAGS },
     trialPrev: null,
     subscriptionApplied: false,
@@ -328,6 +340,199 @@ export class MockRouteHub implements RouteHubApi {
   async getTraffic(period: '5m' | '15m' | '1h') {
     await this.latency(80, 160)
     return trafficSeries(period, this.s.flags)
+  }
+  async getRouterResources(): Promise<RouterResources> {
+    await this.latency(40, 100)
+    return seedRouterResources()
+  }
+  async getVpnHistory(): Promise<VpnHistoryResponse> {
+    await this.latency(60, 140)
+    return seedVpnHistory(this.s.config.primaryProfileId || 'p-nl-ams', this.s.flags.nlEeDown)
+  }
+  async getAlertSettings(): Promise<AlertSettings> {
+    await this.latency(60, 140)
+    const alerts = this.s.alerts ?? seedAlertSettings()
+    return clone({
+      ...alerts,
+      telegram: {
+        enabled: alerts.telegram.enabled,
+        chatId: alerts.telegram.chatId,
+        botTokenConfigured: alerts.telegram.botTokenConfigured,
+      },
+      webhook: {
+        enabled: alerts.webhook.enabled,
+        url: alerts.webhook.url,
+        secretConfigured: alerts.webhook.secretConfigured,
+      },
+    })
+  }
+  async saveAlertSettings(patch: AlertSettings): Promise<AlertSettings> {
+    await this.latency(140, 280)
+    this.requireWrite()
+    const current = this.s.alerts ?? seedAlertSettings()
+    const nextBotConfigured = patch.telegram.botToken !== undefined
+      ? patch.telegram.botToken.trim().length > 0
+      : current.telegram.botTokenConfigured
+    const nextSecretConfigured = patch.webhook.secret !== undefined
+      ? patch.webhook.secret.trim().length > 0
+      : current.webhook.secretConfigured
+    this.s.alerts = {
+      enabled: Boolean(patch.enabled),
+      cooldownSec: Math.max(60, Math.min(3600, Math.round(patch.cooldownSec || 300))),
+      telegram: {
+        enabled: Boolean(patch.telegram.enabled),
+        chatId: patch.telegram.chatId.trim(),
+        botTokenConfigured: nextBotConfigured,
+      },
+      webhook: {
+        enabled: Boolean(patch.webhook.enabled),
+        url: patch.webhook.url.trim(),
+        secretConfigured: nextSecretConfigured,
+      },
+      events: {
+        vpnDown: Boolean(patch.events.vpnDown),
+        vpnRecovered: Boolean(patch.events.vpnRecovered),
+        failover: Boolean(patch.events.failover),
+        xrayCrash: Boolean(patch.events.xrayCrash),
+        conntrackHigh: Boolean(patch.events.conntrackHigh),
+        tempHigh: Boolean(patch.events.tempHigh),
+        updateAvailable: Boolean(patch.events.updateAvailable),
+      },
+    }
+    this.event({
+      type: 'apply',
+      severity: 'ok',
+      object: { kind: 'component', name: 'Уведомления' },
+      title: this.s.alerts.enabled ? 'Настройки уведомлений сохранены' : 'Уведомления отключены',
+    })
+    this.save()
+    return this.getAlertSettings()
+  }
+  async testAlertSettings(): Promise<AlertTestResult> {
+    await this.latency(220, 420)
+    this.requireWrite()
+    const alerts = this.s.alerts ?? seedAlertSettings()
+    const tgReady = alerts.telegram.enabled && alerts.telegram.botTokenConfigured && Boolean(alerts.telegram.chatId.trim())
+    const whReady = alerts.webhook.enabled && Boolean(alerts.webhook.url.trim())
+    if (!tgReady && !whReady) {
+      return {
+        ok: false,
+        message: 'Включите и настройте Telegram (токен и Chat ID) или Webhook URL перед отправкой теста.',
+      }
+    }
+    const result: AlertTestResult = {
+      ok: true,
+      ...(alerts.telegram.enabled
+        ? { telegram: tgReady ? { ok: true } : { ok: false, error: 'Не задан токен бота или Chat ID' } }
+        : {}),
+      ...(alerts.webhook.enabled
+        ? { webhook: whReady ? { ok: true } : { ok: false, error: 'Не указан Webhook URL' } }
+        : {}),
+      message: 'Тестовое уведомление отправлено (демо-режим)',
+    }
+    this.event({
+      type: 'task',
+      severity: 'ok',
+      object: { kind: 'component', name: 'Уведомления' },
+      title: 'Отправлено тестовое уведомление',
+    })
+    return result
+  }
+  async exportEncryptedBackup(req: EncryptedBackupExportRequest): Promise<Blob> {
+    await this.latency(180, 320)
+    this.requireWrite()
+    if (!req.password || req.password.length < 8) {
+      throw new Error('Пароль шифрования должен содержать минимум 8 символов.')
+    }
+    const payload = {
+      config: clone(this.s.config),
+      includeDns: req.includeDns ?? true,
+      includeRuntime: req.includeRuntime ?? true,
+      includeAlerts: req.includeAlerts ?? true,
+      alerts: (req.includeAlerts ?? true) ? clone(this.s.alerts ?? seedAlertSettings()) : undefined,
+    }
+    const envelope = await encryptDemoBackup(payload, req.password)
+    this.event({
+      type: 'task',
+      severity: 'info',
+      object: { kind: 'component', name: 'Резервная копия' },
+      title: 'Создана зашифрованная резервная копия (.rhbackup)',
+    })
+    return new Blob([JSON.stringify(envelope, null, 2)], { type: 'application/json;charset=utf-8' })
+  }
+  async restoreEncryptedBackup(req: EncryptedBackupRestoreRequest): Promise<EncryptedBackupRestoreResult> {
+    await this.latency(220, 420)
+    this.requireWrite()
+    if (req.baseRevision && String(this.s.config.revision) !== req.baseRevision) {
+      throw new Error('Конфигурация на роутере изменилась. Повторите предпросмотр перед восстановлением.')
+    }
+    const decrypted = await decryptDemoBackup(req.backup, req.password)
+    const restoredConfig = clone(decrypted.config)
+    const warnings: string[] = []
+    if (req.preserveNetwork !== false) {
+      restoredConfig.segmentPolicies = clone(this.s.config.segmentPolicies)
+      warnings.push('Сетевые настройки роутера и сегментов сохранены текущими (preserveNetwork).')
+    }
+    restoredConfig.revision = this.s.config.revision
+    const changes = diffConfig(this.s.config, restoredConfig)
+    const rulesBefore = this.s.config.policies.reduce((sum, p) => sum + p.rules.length, 0)
+    const rulesAfter = restoredConfig.policies.reduce((sum, p) => sum + p.rules.length, 0)
+    const preview: EncryptedBackupRestoreResult = {
+      ok: true,
+      dryRun: req.dryRun,
+      formatVersion: 1,
+      createdAt: decrypted.createdAt,
+      appVersion: decrypted.appVersion,
+      included: {
+        config: true,
+        dns: decrypted.includeDns,
+        runtime: decrypted.includeRuntime,
+        alerts: decrypted.includeAlerts,
+      },
+      diff: {
+        profiles: { before: this.s.config.profiles.length, after: restoredConfig.profiles.length },
+        rules: { before: rulesBefore, after: rulesAfter },
+        devices: { before: this.s.config.devicePolicies.length, after: restoredConfig.devicePolicies.length },
+        exitGroups: { before: this.s.config.exitGroups.length, after: restoredConfig.exitGroups.length },
+        subscriptions: { before: this.s.config.subscriptions.length, after: restoredConfig.subscriptions.length },
+        networkPreserved: req.preserveNetwork !== false,
+        profilesAdded: changes.filter((c) => c.collection === 'profiles' && c.op === 'add').length,
+        profilesRemoved: changes.filter((c) => c.collection === 'profiles' && c.op === 'remove').length,
+        profilesChanged: changes.filter((c) => c.collection === 'profiles' && c.op === 'change').length,
+        rulesBefore,
+        rulesAfter,
+        devicesBefore: this.s.config.devicePolicies.length,
+        devicesAfter: restoredConfig.devicePolicies.length,
+        exitGroupsBefore: this.s.config.exitGroups.length,
+        exitGroupsAfter: restoredConfig.exitGroups.length,
+        dnsChanged: changes.some((c) => c.collection === 'dns'),
+        runtimeChanged: Boolean(decrypted.includeRuntime),
+        alertsChanged: Boolean(decrypted.includeAlerts && decrypted.alerts && JSON.stringify(decrypted.alerts) !== JSON.stringify(this.s.alerts)),
+        summary: changes.length ? changes.slice(0, 12).map((c) => `${c.op === 'add' ? '+' : c.op === 'remove' ? '−' : '~'} ${c.label}`) : ['Изменений в конфигурации нет'],
+      },
+      changes,
+      warnings,
+      errors: [],
+    }
+    if (!req.dryRun) {
+      if (decrypted.includeAlerts && decrypted.alerts) {
+        this.s.alerts = clone(decrypted.alerts)
+      }
+      this.commit(restoredConfig, 'Восстановление .rhbackup', 'Восстановлена зашифрованная резервная копия', 'ok', true)
+      this.event({
+        type: 'restore',
+        severity: 'ok',
+        object: { kind: 'revision', name: `r${this.s.config.revision}` },
+        title: 'Конфигурация восстановлена из зашифрованной копии',
+      })
+      return {
+        ...preview,
+        restored: true,
+        newRevision: String(this.s.config.revision),
+        reloaded: true,
+      }
+    }
+    return preview
   }
   async getEvents() {
     await this.latency(80, 160)
@@ -1951,4 +2156,117 @@ function stepItems(task: Task, items: { id: string; label: string; proto: string
       st?.state === 'done' ? 'ok' : st?.state === 'error' ? 'fail' : st?.state === 'skipped' ? (/^Недоступно/.test(st.detail ?? '') ? 'unavailable' : 'untested') : 'interrupted'
     return { ...it, state, ms: ms ? Number(ms[1]) : undefined, detail: st?.detail }
   })
+}
+
+interface DemoBackupPayload {
+  config: Config
+  includeDns: boolean
+  includeRuntime: boolean
+  includeAlerts: boolean
+  alerts?: AlertSettings
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = ''
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i])
+  return btoa(binary)
+}
+
+function fromBase64(b64: string): Uint8Array {
+  const binary = atob(b64)
+  const out = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i)
+  return out
+}
+
+async function encryptDemoBackup(payload: DemoBackupPayload, password: string) {
+  const plain = new TextEncoder().encode(JSON.stringify(payload))
+  const createdAt = new Date().toISOString()
+  const appVersion = '0.1.0-alpha.8'
+  if (globalThis.crypto?.subtle) {
+    const salt = crypto.getRandomValues(new Uint8Array(16))
+    const iv = crypto.getRandomValues(new Uint8Array(12))
+    const baseKey = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey'])
+    const key = await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt, iterations: 100_000, hash: 'SHA-256' },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt'],
+    )
+    const encrypted = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain))
+    return {
+      format: 'routehub-backup',
+      version: 1,
+      formatVersion: 1,
+      cipher: 'aes-256-gcm',
+      kdf: 'pbkdf2-sha256',
+      createdAt,
+      appVersion,
+      salt: toBase64(salt),
+      iv: toBase64(iv),
+      ciphertext: toBase64(encrypted),
+    }
+  }
+  const keyBytes = new TextEncoder().encode(password)
+  const xored = plain.map((b, i) => b ^ keyBytes[i % keyBytes.length])
+  return {
+    format: 'routehub-backup',
+    version: 1,
+    formatVersion: 1,
+    cipher: 'demo-xor',
+    createdAt,
+    appVersion,
+    ciphertext: toBase64(xored),
+  }
+}
+
+async function decryptDemoBackup(raw: unknown, password: string): Promise<DemoBackupPayload & { createdAt?: string; appVersion?: string }> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Некорректный формат файла резервной копии.')
+  }
+  const env = raw as Record<string, unknown>
+  if ((env.format !== 'routehub-backup' && env.format !== 'routehub-encrypted-backup') || typeof env.ciphertext !== 'string') {
+    throw new Error('Файл не является зашифрованной резервной копией RouteHub (.rhbackup).')
+  }
+  if (!password) throw new Error('Введите пароль для расшифровки.')
+  try {
+    let text: string
+    if (env.cipher === 'aes-256-gcm') {
+      if (!globalThis.crypto?.subtle || typeof env.salt !== 'string' || typeof env.iv !== 'string') {
+        throw new Error('WebCrypto недоступен в этом контексте браузера.')
+      }
+      const salt = fromBase64(env.salt)
+      const iv = fromBase64(env.iv)
+      const cipher = fromBase64(env.ciphertext)
+      const baseKey = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey'])
+      const key = await crypto.subtle.deriveKey(
+        { name: 'PBKDF2', salt: salt as BufferSource, iterations: 100_000, hash: 'SHA-256' },
+        baseKey,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['decrypt'],
+      )
+      const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv as BufferSource }, key, cipher as BufferSource)
+      text = new TextDecoder().decode(decrypted)
+    } else if (env.cipher === 'demo-xor') {
+      const cipher = fromBase64(env.ciphertext)
+      const keyBytes = new TextEncoder().encode(password)
+      text = new TextDecoder().decode(cipher.map((b, i) => b ^ keyBytes[i % keyBytes.length]))
+    } else {
+      throw new Error('Неподдерживаемый алгоритм шифрования в файле копии.')
+    }
+    const parsed = JSON.parse(text) as DemoBackupPayload
+    if (!parsed?.config || !Array.isArray(parsed.config.policies)) {
+      throw new Error('Повреждённое содержимое резервной копии.')
+    }
+    return {
+      ...parsed,
+      createdAt: typeof env.createdAt === 'string' ? env.createdAt : undefined,
+      appVersion: typeof env.appVersion === 'string' ? env.appVersion : undefined,
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('WebCrypto')) throw err
+    throw new Error('Неверный пароль или повреждённый файл резервной копии.')
+  }
 }

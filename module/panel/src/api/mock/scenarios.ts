@@ -116,6 +116,8 @@ function overlayDns(out: Runtime, flags: ScenarioFlags, config: Pick<Config, 'dn
       fallback,
       active,
       since: primaryDown ? ago(4) : base?.since,
+      ipv6Guard: policy.ipv6Guard ?? 'off',
+      ipv6DnsMode: base?.ipv6DnsMode ?? 'nat6',
       ...(base?.blocklist ? { blocklist: base.blocklist } : {}),
     }
     if (active === 'fallback' && policy.fallback) fallbackHost = serverHost(policy.fallback.address)
@@ -127,8 +129,20 @@ function overlayDns(out: Runtime, flags: ScenarioFlags, config: Pick<Config, 'dn
   else if (changed && out.services.dns.state === 'running') out.services.dns = { state: 'running', label: 'Служба DNS работает' }
 }
 
-export function overlayRuntime(r: Runtime, f: ScenarioFlags, config: Pick<Config, 'dns' | 'primaryProfileId' | 'zapret'>): Runtime {
+export function overlayRuntime(r: Runtime, f: ScenarioFlags, config: Pick<Config, 'dns' | 'primaryProfileId' | 'zapret' | 'exitGroups'>): Runtime {
   const out: Runtime = structuredClone(r)
+  for (const group of config.exitGroups) {
+    if (!out.groups[group.id]) {
+      const selectedProfileId = group.pin?.profileId ?? group.memberIds[0] ?? null
+      out.groups[group.id] = {
+        selectedProfileId,
+        reason: group.pin ? 'Закреплён администратором' : selectedProfileId ? 'Первый доступный по порядку' : 'Нет доступных профилей',
+        since: ago(1),
+        state: selectedProfileId ? 'ok' : 'failed',
+        fallback: selectedProfileId ? null : { description: 'Новые подключения приостановлены', since: ago(1), reason: 'В группе нет кандидатов' },
+      }
+    }
+  }
   if (out.services.core.state === 'running') out.services.core.detail = `Конфигурация r${out.loadedRevision} загружена`
   if (f.link === 'slow') out.link = { state: 'slow', latencyMs: 1840, lastSyncAt: ago(0.4) }
   if (f.link === 'offline') out.link = { state: 'offline', latencyMs: 0, lastSyncAt: ago(3) }

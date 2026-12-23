@@ -10,6 +10,9 @@ autostart=/opt/etc/routehub/autostart
 allow_lan=/opt/etc/routehub/allow-lan
 panel_key=/opt/etc/routehub/panel.key
 pidfile=/opt/var/run/routehub.pid
+watchdog=/opt/lib/routehub/routehub-watchdog
+watchdog_pidfile=/opt/var/run/routehub-watchdog.pid
+sentinel=/opt/var/run/routehub.supervised
 log=/opt/var/log/routehub.log
 lock=/tmp/routehub-init.lock
 
@@ -24,8 +27,45 @@ service_pid() {
     esac
 }
 
+start_watchdog() {
+    : > "$sentinel"
+    [ -x "$watchdog" ] || return 0
+    if [ -r "$watchdog_pidfile" ]; then
+        read -r wpid < "$watchdog_pidfile" 2>/dev/null || wpid=''
+        case "$wpid" in
+            ''|*[!0-9]*|0|1) ;;
+            *) kill -0 "$wpid" 2>/dev/null && return 0 ;;
+        esac
+    fi
+    nohup "$watchdog" </dev/null >/dev/null 2>&1 &
+}
+
+stop_watchdog() {
+    rm -f "$sentinel"
+    if [ -r "$watchdog_pidfile" ]; then
+        read -r wpid < "$watchdog_pidfile" 2>/dev/null || wpid=''
+        case "$wpid" in
+            ''|*[!0-9]*|0|1) ;;
+            *)
+                if kill -0 "$wpid" 2>/dev/null; then
+                    kill -TERM "$wpid" 2>/dev/null || true
+                    wrem=3
+                    while [ "$wrem" -gt 0 ] && kill -0 "$wpid" 2>/dev/null; do
+                        sleep 1
+                        wrem=$((wrem - 1))
+                    done
+                fi
+                ;;
+        esac
+        rm -f "$watchdog_pidfile"
+    fi
+}
+
 start_service() {
-    service_pid >/dev/null 2>&1 && return 0
+    if service_pid >/dev/null 2>&1; then
+        start_watchdog
+        return 0
+    fi
     if [ ! -x "$daemon" ] || [ ! -r "$config" ]; then
         echo "RouteHub executable or configuration is missing" >&2
         return 1
@@ -47,6 +87,7 @@ start_service() {
         echo "RouteHub exited during startup. See $log." >&2
         return 1
     fi
+    start_watchdog
 }
 
 boot_enabled() {
@@ -56,6 +97,7 @@ boot_enabled() {
 }
 
 stop_service() {
+    stop_watchdog
     if pid=$(service_pid 2>/dev/null); then
         kill -TERM "$pid" 2>/dev/null
         remaining=12

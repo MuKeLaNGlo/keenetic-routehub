@@ -39,7 +39,7 @@ fn outbound(profile: &Profile, managed: &HashMap<String, u16>) -> Result<Value> 
             );
         }
         return Ok(
-            json!({"tag":profile.id,"protocol":"freedom","settings":{},"streamSettings":{"sockopt":{"interface":profile.interface}}}),
+            json!({"tag":profile.id,"protocol":"freedom","settings":{"domainStrategy":"UseIPv4"},"streamSettings":{"sockopt":{"interface":profile.interface}}}),
         );
     }
     if !profile.uri.is_empty() {
@@ -188,6 +188,11 @@ fn compile_with_assets(
     let mut groups = HashMap::new();
     let mut balancers = Vec::new();
     let mut selectors = Vec::new();
+    let exit_group_members: HashSet<&str> = plan
+        .exit_groups
+        .iter()
+        .flat_map(|g| g.member_ids.iter().map(String::as_str))
+        .collect();
     let referenced: HashSet<&str> = std::iter::once(plan.default_target.as_str())
         .chain(
             plan.rules
@@ -206,7 +211,15 @@ fn compile_with_assets(
         .chain(Some(plan.health_target.as_str()))
         .collect();
     for profile in &plan.profiles {
-        if profile.catalog_profile && !referenced.contains(profile.id.as_str()) {
+        let directly_referenced = referenced.contains(profile.id.as_str());
+        let in_exit_group = exit_group_members.contains(profile.id.as_str());
+        let is_managed_awg = profile.protocol == "amneziawg" && !profile.awg_config.is_empty();
+        // Critic H1: Do NOT pre-materialize idle managed_awg standby members;
+        // only emit managed_awg outbounds when actively started in `managed` or directly referenced.
+        if is_managed_awg && !directly_referenced && !managed.contains_key(&profile.id) {
+            continue;
+        }
+        if profile.catalog_profile && !directly_referenced && !in_exit_group {
             continue;
         }
         if let Some(group) = &profile.xray_group {
@@ -896,5 +909,83 @@ mod tests {
         assert!(f1.changes_only_rules(&f2));
         assert_ne!(f1.fingerprint().unwrap(), f2.fingerprint().unwrap());
         assert!(!f1.changes_only_rules(&f3));
+    }
+
+    #[test]
+    fn exit_group_switch_preserves_non_rule_digest_and_allows_hot_reload() {
+        use crate::exit_groups::ExitGroup;
+        use crate::runtime::Selected;
+        use crate::vpn_health::Health;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut plan = Plan {
+            default_target: "grp-main".into(),
+            profiles: vec![
+                Profile {
+                    id: "awg-main".into(),
+                    protocol: "amneziawg".into(),
+                    interface: "nwg2".into(),
+                    ..Default::default()
+                },
+                Profile {
+                    id: "vless-bkp".into(),
+                    protocol: "vless".into(),
+                    outbound: Some(json!({
+                        "protocol": "vless",
+                        "settings": {"vnext": [{"address": "203.0.113.10", "port": 443, "users": [{"id": "11111111-1111-1111-1111-111111111111", "encryption": "none"}]}]}
+                    })),
+                    ..Default::default()
+                },
+            ],
+            exit_groups: vec![ExitGroup {
+                id: "grp-main".into(),
+                member_ids: vec!["awg-main".into(), "vless-bkp".into()],
+                ..Default::default()
+            }],
+            ..Plan::default()
+        };
+        let geo = GeoCache::default();
+        plan.normalize(&geo).unwrap();
+
+        let selected = Selected {
+            vpn: true,
+            profile: "grp-main".into(),
+            ..Default::default()
+        };
+        let health = Health::from_adopted(19876, "u".into(), "p".into()).unwrap();
+
+        let active_a = HashMap::from([("grp-main".into(), "awg-main".into())]);
+        let prepared_a = selected.apply_with_groups(plan.clone(), &active_a);
+        let policy_a = prepared_a.policy(false, None, &geo).unwrap();
+        let mut rt_a =
+            compile_runtime(&prepared_a, false, &policy_a, &HashMap::new(), &geo).unwrap();
+        health.append_config(&mut rt_a.json, &prepared_a).unwrap();
+        // Critic B1 check: awgNative freedom outbound MUST set domainStrategy: UseIPv4
+        let awg_out = rt_a.json["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "awg-main")
+            .unwrap();
+        assert_eq!(awg_out["settings"]["domainStrategy"], "UseIPv4");
+        let file_a = rt_a.write(dir.path(), &geo, None).unwrap();
+
+        let active_b = HashMap::from([("grp-main".into(), "vless-bkp".into())]);
+        let prepared_b = selected.apply_with_groups(plan, &active_b);
+        let policy_b = prepared_b.policy(false, None, &geo).unwrap();
+        let mut rt_b =
+            compile_runtime(&prepared_b, false, &policy_b, &HashMap::new(), &geo).unwrap();
+        health.append_config(&mut rt_b.json, &prepared_b).unwrap();
+        let file_b = rt_b.write(dir.path(), &geo, Some(&file_a)).unwrap();
+
+        // Simulate Engine with active routing API socket dir
+        let api_dir = tempfile::tempdir_in(dir.path()).unwrap();
+        let engine = Engine::adopt(999999, file_a, Some(api_dir.path().to_path_buf()));
+        assert!(
+            engine.can_reload_rules(&file_b),
+            "ExitGroup active member switch MUST satisfy can_reload_rules() == true"
+        );
+        // Prevent Adopted drop from trying to delete api_dir before tempdir cleans up
+        let _ = engine.into_handoff();
     }
 }

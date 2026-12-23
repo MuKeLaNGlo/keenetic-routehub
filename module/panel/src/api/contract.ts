@@ -371,6 +371,10 @@ export interface DnsServer {
 
 export type DnsRewriteMatch = 'exact' | 'suffix'
 
+export type Ipv6GuardMode = 'off' | 'vpn-only' | 'all-external'
+
+export type Ipv6DnsMode = 'nat6' | 'reject6' | 'unavailable'
+
 export interface DnsRewrite {
   domain: string
   match: DnsRewriteMatch
@@ -390,6 +394,7 @@ export interface DnsPolicy {
   /** Defaults to whether a blocklist is configured in older policies. */
   filteringEnabled?: boolean
   lan?: boolean
+  ipv6Guard?: Ipv6GuardMode
   blocklists: string[]
   exceptions: string[]
   rewrites?: DnsRewrite[]
@@ -574,6 +579,8 @@ export interface DnsState {
   cache: boolean
   adblock: boolean
   lan?: boolean
+  ipv6Guard?: Ipv6GuardMode
+  ipv6DnsMode?: Ipv6DnsMode
   lists: string[]
   exceptions: string[]
   rewrites?: DnsRewrite[]
@@ -591,7 +598,7 @@ export interface DnsState {
   blocklistRefreshing?: boolean
 }
 
-export type DnsLogOutcome = 'allowed' | 'cached' | 'blocked' | 'native' | 'rewrite' | 'error'
+export type DnsLogOutcome = 'allowed' | 'cached' | 'blocked' | 'native' | 'rewrite' | 'aaaa-suppressed' | 'error'
 
 export interface DnsLogEntry {
   id: number
@@ -646,6 +653,8 @@ export interface Runtime {
     active: 'primary' | 'fallback' | 'none' | 'unknown'
     since?: IsoTime
     lanActive?: boolean
+    ipv6Guard?: Ipv6GuardMode
+    ipv6DnsMode?: Ipv6DnsMode
     error?: string
     blocklist?: DnsBlocklistState
     rewrites?: DnsRewrite[]
@@ -679,6 +688,12 @@ export interface ResourceCapacity {
   available: number
 }
 
+export interface RouterConntrack {
+  count: number
+  max: number
+  percent: number
+}
+
 export interface RouterResources {
   at: IsoTime
   windowSec: number
@@ -689,7 +704,25 @@ export interface RouterResources {
   disk: ResourceCapacity | null
   routeHubRss: number | null
   xrayRss: number | null
+  conntrack?: RouterConntrack
+  temperatureC?: number | null
   samples: { at: IsoTime; cpu: number | null; ram: number | null }[]
+}
+
+export interface VpnPingSample {
+  at: IsoTime
+  profileId: string
+  ok: boolean
+  latencyMs?: number | null
+}
+
+export interface VpnHistoryResponse {
+  sampleCount?: number
+  uptime24hPct?: number | null
+  avgLatencyMs?: number | null
+  p95LatencyMs?: number | null
+  outages24h: number
+  samples: VpnPingSample[]
 }
 
 export interface ServiceLogStorage {
@@ -1213,6 +1246,130 @@ export interface StorageCleanupResult {
   storage: SystemStorageReport
 }
 
+export interface EncryptedBackupExportRequest {
+  password: string
+  includeDns?: boolean
+  includeRuntime?: boolean
+  includeAlerts?: boolean
+}
+
+export interface EncryptedBackupRestoreRequest {
+  backup: unknown
+  password: string
+  dryRun: boolean
+  baseRevision: string
+  preserveNetwork?: boolean
+}
+
+export interface EncryptedBackupCountDiff {
+  before: number
+  after: number
+}
+
+export interface EncryptedBackupRestoreDiff {
+  profiles?: EncryptedBackupCountDiff
+  rules?: EncryptedBackupCountDiff
+  devices?: EncryptedBackupCountDiff
+  exitGroups?: EncryptedBackupCountDiff
+  subscriptions?: EncryptedBackupCountDiff
+  networkPreserved?: boolean
+  profilesAdded?: number
+  profilesRemoved?: number
+  profilesChanged?: number
+  rulesBefore?: number
+  rulesAfter?: number
+  devicesBefore?: number
+  devicesAfter?: number
+  exitGroupsBefore?: number
+  exitGroupsAfter?: number
+  dnsChanged?: boolean
+  runtimeChanged?: boolean
+  alertsChanged?: boolean
+  summary?: string[]
+}
+
+export interface EncryptedBackupRestorePreview {
+  ok: boolean
+  dryRun: boolean
+  formatVersion?: number
+  createdAt?: IsoTime
+  exportedAt?: IsoTime
+  appVersion?: string
+  routehubVersion?: string
+  included?: {
+    config?: boolean
+    dns?: boolean
+    runtime?: boolean
+    alerts?: boolean
+  }
+  diff?: EncryptedBackupRestoreDiff
+  changes?: EntityChange[]
+  summary?: string[]
+  warnings: string[]
+  errors?: string[]
+}
+
+export interface EncryptedBackupRestoreResult extends EncryptedBackupRestorePreview {
+  restored?: boolean
+  revision?: string
+  newRevision?: string
+  reloaded?: boolean
+}
+
+export interface AlertTelegramSettings {
+  enabled: boolean
+  chatId: string
+  botTokenConfigured: boolean
+  botTokenMasked?: string
+  botToken?: string
+}
+
+export interface AlertWebhookSettings {
+  enabled: boolean
+  url: string
+  secretConfigured: boolean
+  secretMasked?: string
+  secret?: string
+}
+
+export interface AlertEventsSettings {
+  vpnDown: boolean
+  vpnRecovered: boolean
+  failover: boolean
+  xrayCrash: boolean
+  conntrackHigh: boolean
+  tempHigh: boolean
+  updateAvailable: boolean
+}
+
+export interface AlertLastDelivery {
+  at: IsoTime
+  kind: string
+  ok: boolean
+  error?: string | null
+}
+
+export interface AlertSettings {
+  enabled: boolean
+  cooldownSec: number
+  telegram: AlertTelegramSettings
+  webhook: AlertWebhookSettings
+  events: AlertEventsSettings
+  lastDelivery?: AlertLastDelivery | null
+}
+
+export interface AlertTestChannelResult {
+  ok: boolean
+  error?: string
+}
+
+export interface AlertTestResult {
+  ok: boolean
+  telegram?: AlertTestChannelResult
+  webhook?: AlertTestChannelResult
+  message?: string
+}
+
 export interface SupportReport {
   sections: { title: string; lines: { key: string; value: string; redacted?: boolean }[] }[]
   redactedCount: number
@@ -1261,6 +1418,7 @@ export interface RouteHubApi {
   getRuntime(): Promise<Runtime>
   getTraffic(period: TrafficPeriod): Promise<TrafficSeries>
   getRouterResources?(): Promise<RouterResources>
+  getVpnHistory?(): Promise<VpnHistoryResponse>
   getServiceLogStorage?(): Promise<ServiceLogStorage>
   getSystemLogs?(params?: { source?: SystemLogSource; lines?: number; q?: string }): Promise<SystemLogResponse>
   getDnsLog?(params?: { onlyBlocked?: boolean; q?: string; client?: string; limit?: number }): Promise<DnsLogResponse>
@@ -1309,6 +1467,11 @@ export interface RouteHubApi {
   /** Operations */
   checkBoot?(): Promise<BootCheck[]>
   exportBackup?(scope: 'rules' | 'configuration', deviceMAC?: string): Promise<Blob>
+  exportEncryptedBackup?(req: EncryptedBackupExportRequest): Promise<Blob>
+  restoreEncryptedBackup?(req: EncryptedBackupRestoreRequest): Promise<EncryptedBackupRestoreResult>
+  getAlertSettings?(): Promise<AlertSettings>
+  saveAlertSettings?(patch: AlertSettings): Promise<AlertSettings>
+  testAlertSettings?(): Promise<AlertTestResult>
   probeProfiles(ids: Id[]): Promise<Task>
   refreshSubscription(subscriptionId: Id, token?: string): Promise<Task>
   zapretCheck(service: ZapretServiceId, strategyId: Id, phase: ZapretCheckResult['phase']): Promise<Task>

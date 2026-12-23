@@ -14,6 +14,7 @@ use serde::Serialize;
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::{
+    alerts::{AlertDispatcher, AlertKind},
     config::interface_name,
     storage::{Capacity, disk, read_proc_kib},
 };
@@ -24,21 +25,25 @@ const RESOURCE_LIMIT: usize = 31;
 const TRAFFIC_INTERVAL: Duration = Duration::from_secs(5);
 const TRAFFIC_WINDOW: Duration = Duration::from_secs(3600);
 const TRAFFIC_LIMIT: usize = 721;
+const CONNTRACK_ALERT_PCT: f64 = 85.0;
+const TEMP_ALERT_C: f64 = 80.0;
 
 pub struct Telemetry {
     data_dir: PathBuf,
     xray_pid: AtomicU32,
     resources: Mutex<Option<ResourceSnapshot>>,
     traffic: Mutex<TrafficState>,
+    alerts: Option<Arc<AlertDispatcher>>,
 }
 
 impl Telemetry {
-    pub fn new(data_dir: PathBuf) -> Self {
+    pub fn with_alerts(data_dir: PathBuf, alerts: Option<Arc<AlertDispatcher>>) -> Self {
         Self {
             data_dir,
             xray_pid: AtomicU32::new(0),
             resources: Mutex::new(None),
             traffic: Mutex::new(TrafficState::default()),
+            alerts,
         }
     }
 
@@ -106,6 +111,28 @@ impl Telemetry {
             .then(|| process_rss(&Path::new("/proc").join(pid.to_string()).join("status")))
             .flatten()
             .filter(|_| self.xray_pid.load(Ordering::Relaxed) == pid);
+        let conntrack = read_conntrack();
+        let temperature_c = read_temperature_c();
+        if let Some(dispatcher) = &self.alerts {
+            if let Some(ct) = &conntrack
+                && ct.percent >= CONNTRACK_ALERT_PCT
+            {
+                dispatcher.notify(
+                    AlertKind::ConntrackHigh,
+                    format!("Высокая загрузка conntrack ({:.1}%)", ct.percent),
+                    format!("Активных соединений: {} из {}.", ct.count, ct.max),
+                );
+            }
+            if let Some(temp) = temperature_c
+                && temp >= TEMP_ALERT_C
+            {
+                dispatcher.notify(
+                    AlertKind::TempHigh,
+                    format!("Высокая температура роутера ({temp:.1} °C)"),
+                    "Проверьте охлаждение и нагрузку на процессор.",
+                );
+            }
+        }
         let sample = ResourceSample {
             at,
             cpu,
@@ -128,6 +155,8 @@ impl Telemetry {
             disk,
             route_hub_rss,
             xray_rss,
+            conntrack,
+            temperature_c,
             samples,
         });
     }
@@ -135,6 +164,66 @@ impl Telemetry {
 
 fn process_rss(path: &Path) -> Option<u64> {
     read_proc_kib(&fs::read_to_string(path).ok()?, "VmRSS")
+}
+
+fn read_conntrack() -> Option<ConntrackUsage> {
+    read_conntrack_from(
+        Path::new("/proc/sys/net/netfilter/nf_conntrack_count"),
+        Path::new("/proc/sys/net/netfilter/nf_conntrack_max"),
+    )
+}
+
+fn read_conntrack_from(count_path: &Path, max_path: &Path) -> Option<ConntrackUsage> {
+    let count: u64 = fs::read_to_string(count_path).ok()?.trim().parse().ok()?;
+    let max: u64 = fs::read_to_string(max_path).ok()?.trim().parse().ok()?;
+    if max == 0 {
+        return None;
+    }
+    let percent = ((count as f64 / max as f64) * 1000.0).round() / 10.0;
+    Some(ConntrackUsage {
+        count,
+        max,
+        percent,
+    })
+}
+
+fn read_temperature_c() -> Option<f64> {
+    read_temperature_from(Path::new("/sys/class/thermal"))
+}
+
+fn read_temperature_from(root: &Path) -> Option<f64> {
+    let entries = fs::read_dir(root).ok()?;
+    let mut best: Option<f64> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(|n| n.starts_with("thermal_zone")) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(entry.path().join("temp")) else {
+            continue;
+        };
+        let Ok(val) = raw.trim().parse::<i64>() else {
+            continue;
+        };
+        let celsius = if val >= 1000 {
+            val as f64 / 1000.0
+        } else {
+            val as f64
+        };
+        if (0.0..=150.0).contains(&celsius) {
+            let rounded = (celsius * 10.0).round() / 10.0;
+            best = Some(best.map_or(rounded, |prev| prev.max(rounded)));
+        }
+    }
+    best
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConntrackUsage {
+    pub count: u64,
+    pub max: u64,
+    pub percent: f64,
 }
 
 #[derive(Clone, Serialize)]
@@ -150,6 +239,10 @@ pub struct ResourceSnapshot {
     disk: Option<Capacity>,
     route_hub_rss: Option<u64>,
     xray_rss: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conntrack: Option<ConntrackUsage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature_c: Option<f64>,
     samples: VecDeque<ResourceSample>,
 }
 
@@ -422,5 +515,32 @@ mod tests {
             serde_json::to_value(state.snapshot).unwrap(),
             serde_json::json!({"samples":[]})
         );
+    }
+
+    #[test]
+    fn conntrack_and_thermal_readers_parse_and_degrade_gracefully() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("nf_conntrack_count");
+        let max = dir.path().join("nf_conntrack_max");
+        assert_eq!(read_conntrack_from(&count, &max), None);
+
+        fs::write(&count, "4096\n").unwrap();
+        fs::write(&max, "16384\n").unwrap();
+        assert_eq!(
+            read_conntrack_from(&count, &max),
+            Some(ConntrackUsage {
+                count: 4096,
+                max: 16384,
+                percent: 25.0,
+            })
+        );
+
+        let thermal = dir.path().join("thermal");
+        assert_eq!(read_temperature_from(&thermal), None);
+        fs::create_dir_all(thermal.join("thermal_zone0")).unwrap();
+        fs::create_dir_all(thermal.join("thermal_zone1")).unwrap();
+        fs::write(thermal.join("thermal_zone0/temp"), "54320\n").unwrap();
+        fs::write(thermal.join("thermal_zone1/temp"), "61850\n").unwrap();
+        assert_eq!(read_temperature_from(&thermal), Some(61.9));
     }
 }

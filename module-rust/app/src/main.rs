@@ -1,9 +1,12 @@
+mod alerts;
 mod auth;
+mod backup;
 mod config;
 mod core_api;
 mod core_store;
 mod diagnostics_api;
 mod dns;
+mod exit_groups;
 mod geo_cache;
 mod imports_api;
 mod lan;
@@ -128,11 +131,27 @@ fn access_key(path: &Path) -> Result<String> {
     Ok(value.trim().to_owned())
 }
 
+fn is_boot_enabled(config: &Path) -> Result<bool> {
+    if config.with_file_name("autostart").is_file() {
+        return Ok(true);
+    }
+    if Settings::load(config)?
+        .is_some_and(|s| s.boot.vpn || s.boot.zapret_youtube || s.boot.zapret_discord)
+    {
+        return Ok(true);
+    }
+    let dns_path = config.with_file_name("dns.json");
+    if dns_path.is_file()
+        && crate::dns::Settings::from_file(&dns_path).is_ok_and(|settings| settings.lan)
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 async fn run(args: Args, log: Option<Arc<storage::Log>>) -> Result<()> {
     if args.command == "boot-enabled" {
-        if Settings::load(&args.config)?
-            .is_some_and(|s| s.boot.vpn || s.boot.zapret_youtube || s.boot.zapret_discord)
-        {
+        if is_boot_enabled(&args.config)? {
             println!("enabled");
         }
         return Ok(());
@@ -207,4 +226,206 @@ async fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn boot_enabled_checks_autostart_runtime_and_dns_lan() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        assert!(!is_boot_enabled(&config).unwrap());
+
+        // dns.json with lan: true enables boot
+        let dns_path = dir.path().join("dns.json");
+        let dns_cfg = crate::dns::Settings {
+            lan: true,
+            ..crate::dns::Settings::fallback()
+        };
+        transaction::stage(&dns_path, &dns_cfg)
+            .unwrap()
+            .persist(&dns_path)
+            .unwrap();
+        assert!(is_boot_enabled(&config).unwrap());
+        fs::remove_file(&dns_path).unwrap();
+        assert!(!is_boot_enabled(&config).unwrap());
+
+        // autostart file enables boot
+        let autostart = dir.path().join("autostart");
+        fs::write(&autostart, b"").unwrap();
+        assert!(is_boot_enabled(&config).unwrap());
+        fs::remove_file(&autostart).unwrap();
+
+        // runtime.json with boot.vpn enables boot
+        let rt_path = dir.path().join("runtime.json");
+        let rt = Settings {
+            boot: runtime::Boot {
+                vpn: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        transaction::stage(&rt_path, &rt)
+            .unwrap()
+            .persist(&rt_path)
+            .unwrap();
+        assert!(is_boot_enabled(&config).unwrap());
+    }
+
+    #[test]
+    fn s98_internal_parses_minified_and_pretty_json_without_copying_binary() {
+        use std::process::Command;
+
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../module/packaging/S98routehub-internal");
+        assert!(script.is_file(), "S98routehub-internal must exist");
+
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path().join("opt/etc/routehub");
+        fs::create_dir_all(&etc).unwrap();
+
+        let check = || {
+            Command::new("sh")
+                .arg(&script)
+                .arg("check")
+                .env("ROUTEHUB_INTERNAL_ROOT", dir.path())
+                .output()
+                .unwrap()
+        };
+
+        // 1. Empty dir -> disabled
+        assert!(!check().status.success());
+
+        // 2. Minified runtime.json with string containing fake "vpn":true -> MUST NOT false-positive!
+        fs::write(
+            etc.join("runtime.json"),
+            r#"{"boot":{"vpn":false,"profile":"\"vpn\":true","zapretYouTube":false,"zapretDiscord":false},"lastProfile":"{\"lan\":true}"}"#,
+        )
+        .unwrap();
+        assert!(
+            !check().status.success(),
+            "fake json inside string values must not trigger boot"
+        );
+
+        // 3. Minified runtime.json with boot.vpn:true -> enabled
+        fs::write(
+            etc.join("runtime.json"),
+            r#"{"boot":{"vpn":true,"profile":"p1"}}"#,
+        )
+        .unwrap();
+        let out = check();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "enabled");
+
+        // 4. Pretty-printed runtime.json with boot.zapretDiscord: true -> enabled
+        fs::write(
+            etc.join("runtime.json"),
+            "{\n  \"boot\": {\n    \"vpn\": false,\n    \"zapretYouTube\": false,\n    \"zapretDiscord\": true\n  }\n}\n",
+        )
+        .unwrap();
+        assert!(check().status.success());
+
+        // 5. Runtime disabled, dns.json has nested object with "lan":true inside rewrites -> MUST NOT trigger!
+        fs::write(etc.join("runtime.json"), r#"{"boot":{"vpn":false}}"#).unwrap();
+        fs::write(
+            etc.join("dns.json"),
+            r#"{"protocol":"doh","lan":false,"rewrites":[{"domain":"x.lan","lan":true}]}"#,
+        )
+        .unwrap();
+        assert!(
+            !check().status.success(),
+            "nested lan:true must not trigger top-level dns.lan"
+        );
+
+        // 6. Pretty-printed dns.json with top-level "lan": true -> enabled!
+        fs::write(
+            etc.join("dns.json"),
+            "{\n  \"protocol\": \"doh\",\n  \"lan\": true\n}\n",
+        )
+        .unwrap();
+        assert!(check().status.success());
+
+        // 7. Reset dns.json, verify autostart file enables boot even with no JSON files.
+        fs::remove_file(etc.join("dns.json")).unwrap();
+        fs::remove_file(etc.join("runtime.json")).unwrap();
+        assert!(!check().status.success());
+        fs::write(etc.join("autostart"), b"").unwrap();
+        assert!(check().status.success());
+    }
+
+    #[test]
+    fn watchdog_yields_to_locks_requires_3_failures_and_stops_on_sentinel_removal() {
+        use std::process::Command;
+
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../module/packaging/routehub-watchdog");
+        assert!(script.is_file(), "routehub-watchdog must exist");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("watchdog.pid");
+        let sentinel = dir.path().join("routehub.supervised");
+        let daemon_pid = dir.path().join("routehub.pid");
+        let update_lock = dir.path().join("update.lock");
+        let init_lock = dir.path().join("init.lock");
+        let marker = dir.path().join("restarts.log");
+        let service = dir.path().join("fake-service.sh");
+
+        fs::write(&sentinel, b"").unwrap();
+        fs::write(&daemon_pid, b"999999\n").unwrap(); // non-existent daemon PID
+        fs::write(
+            &service,
+            format!(
+                "#!/bin/sh\necho \"$1\" >> \"{}\"\nrm -f \"{}\"\n",
+                marker.display(),
+                sentinel.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&service, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // While update_lock exists, watchdog MUST NOT restart even if daemon is dead.
+        fs::create_dir(&update_lock).unwrap();
+        let mut child = Command::new("sh")
+            .arg(&script)
+            .env("ROUTEHUB_WATCHDOG_PIDFILE", &pidfile)
+            .env("ROUTEHUB_WATCHDOG_SENTINEL", &sentinel)
+            .env("ROUTEHUB_DAEMON_PIDFILE", &daemon_pid)
+            .env("ROUTEHUB_SERVICE_SCRIPT", &service)
+            .env("ROUTEHUB_CONFIG", dir.path().join("missing.json"))
+            .env("ROUTEHUB_UPDATE_LOCK", &update_lock)
+            .env("ROUTEHUB_INIT_LOCK", &init_lock)
+            .env("ROUTEHUB_WATCHDOG_INTERVAL", "0")
+            .env("ROUTEHUB_WATCHDOG_FAIL_THRESHOLD", "3")
+            .spawn()
+            .unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(
+            !marker.exists(),
+            "watchdog must yield while update lock exists"
+        );
+
+        // Switch from update_lock to init_lock: must STILL yield!
+        fs::create_dir(&init_lock).unwrap();
+        fs::remove_dir(&update_lock).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(
+            !marker.exists(),
+            "watchdog must yield while init lock exists"
+        );
+
+        // Remove init_lock: after 3 consecutive failures it invokes fake-service.sh (which removes sentinel and exits loop).
+        fs::remove_dir(&init_lock).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let log = fs::read_to_string(&marker).expect("watchdog must trigger restart after unlock");
+        assert!(log.contains("restart"), "expected restart call, got: {log}");
+    }
 }

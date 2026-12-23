@@ -1,5 +1,5 @@
 import type {
-  Action, Config, Coverage, Device, DnsPolicy, DnsRewrite, DnsServer, EngineId, Family, GamePreset, Match, NamedSet, Policy, Profile,
+  Action, Config, Coverage, Device, DnsPolicy, DnsRewrite, DnsServer, EngineId, ExitGroup, ExitGroupRuntime, Family, GamePreset, Ipv6DnsMode, Ipv6GuardMode, Match, NamedSet, Policy, Profile,
   Proto, Rule, Runtime, SavedCheck, Segment, Subscription, Topology, ZapretServiceId,
 } from './contract'
 
@@ -52,6 +52,52 @@ export interface LegacyProfile {
 export interface LegacyGeoSource { id: string; name: string; asset: string; repository: string; frequency: number; auto: boolean }
 type LegacyNamedSet = Omit<NamedSet, 'source'>
 
+export interface LegacyExitGroupProbe {
+  intervalSec: number
+  failThreshold: number
+  switchPauseSec: number
+  samples?: number
+  minAdvantageMs?: number
+}
+
+export interface LegacyExitGroupRevert {
+  enabled: boolean
+  delaySec?: number
+  successStreak?: number
+}
+
+export interface LegacyExitGroupFailAction {
+  kind: 'block' | 'direct' | 'group' | string
+  groupId?: string
+}
+
+export interface LegacyExitGroup {
+  id: string
+  name?: string
+  memberIds: string[]
+  mode?: string
+  pin?: string | { profileId: string; until: string | null } | null
+  probe?: Partial<LegacyExitGroupProbe> & { url?: string }
+  failAction?: LegacyExitGroupFailAction | null
+  revertToPreferred?: boolean | LegacyExitGroupRevert
+}
+
+export interface LegacyExitGroupRuntimeView {
+  id: string
+  name?: string
+  mode?: string
+  activeMember?: string | null
+  effectiveTarget?: string
+  degraded?: boolean
+  lastSwitchAt?: string | null
+  lastReason?: string | null
+  selectedProfileId?: string | null
+  reason?: string
+  since?: string
+  state?: ExitGroupRuntime['state']
+  fallback?: ExitGroupRuntime['fallback']
+}
+
 export interface LegacyPlan {
   revision: string
   revisionNumber?: number
@@ -67,6 +113,7 @@ export interface LegacyPlan {
   savedChecks?: SavedCheck[]
   games?: GamePreset[]
   subscriptions?: Subscription[]
+  exitGroups?: LegacyExitGroup[]
 }
 
 export interface LegacyPlanUpdate {
@@ -79,10 +126,12 @@ export interface LegacyPlanUpdate {
   namedSets?: LegacyNamedSet[]
   savedChecks?: SavedCheck[]
   games?: GamePreset[]
+  exitGroups?: LegacyExitGroup[]
 }
 
 export interface LegacyRuntime {
   vpn: NonNullable<Runtime['vpn']>
+  groups?: Record<string, ExitGroupRuntime | LegacyExitGroupRuntimeView> | LegacyExitGroupRuntimeView[]
   xrayVersion?: string
   xrayRssBytes?: number
   zapret: {
@@ -111,6 +160,9 @@ export interface LegacyDNS {
   cache: boolean
   adblock: boolean
   lan?: boolean
+  ipv6Guard?: Ipv6GuardMode
+  ipv6GuardMode?: Ipv6GuardMode
+  ipv6DnsMode?: Ipv6DnsMode
   lists: string[]
   exceptions: string[]
   rewrites?: DnsRewrite[]
@@ -172,11 +224,14 @@ function family(value: string): Family {
   return value.includes(':') ? 'v6' : 'v4'
 }
 
-export function fromTarget(target = 'direct'): Action {
+export function fromTarget(target = 'direct', groupIds?: ReadonlySet<string>): Action {
   if (target === 'direct') return directAction
   if (target === '@block') return { kind: 'block' }
   if (target === '@vpn') return { kind: 'vpn', target: { type: 'primary' } }
   if (target === 'zapret') return { kind: 'zapret', strategyId: '', exit: 'direct' }
+  if (target.startsWith('@group:')) return { kind: 'vpn', target: { type: 'group', groupId: target.slice(7) } }
+  if (target.startsWith('group:')) return { kind: 'vpn', target: { type: 'group', groupId: target.slice(6) } }
+  if (groupIds?.has(target)) return { kind: 'vpn', target: { type: 'group', groupId: target } }
   return { kind: 'vpn', target: { type: 'profile', profileId: target } }
 }
 
@@ -188,7 +243,7 @@ export function toTarget(action: Action): string {
       return 'direct'
     case 'block': return '@block'
     case 'vpn':
-      if (action.target.type === 'group') throw new Error('Группы VPN не поддерживаются текущим обработчиком маршрутов.')
+      if (action.target.type === 'group') return action.target.groupId
       return action.target.type === 'primary' ? '@vpn' : action.target.profileId
     case 'zapret':
       if (action.strategyId || action.exit !== 'direct') throw new Error('Отдельная стратегия Zapret в произвольном правиле недоступна.')
@@ -197,7 +252,81 @@ export function toTarget(action: Action): string {
   }
 }
 
-export function fromRule(source: LegacyRule, id: string): Rule {
+export function fromExitGroup(source: LegacyExitGroup): ExitGroup {
+  const mode: ExitGroup['mode'] = source.mode === 'manual' || source.mode === 'best' ? source.mode : 'failover'
+  const pin: ExitGroup['pin'] = typeof source.pin === 'string'
+    ? (source.pin.trim() ? { profileId: source.pin.trim(), until: null } : null)
+    : source.pin ?? null
+  const failAction: ExitGroup['failAction'] =
+    source.failAction?.kind === 'direct'
+      ? { kind: 'direct', uplinkId: WAN_ID }
+      : source.failAction?.kind === 'group' && source.failAction.groupId
+        ? { kind: 'group', groupId: source.failAction.groupId }
+        : { kind: 'suspend' }
+  const revertToPreferred: ExitGroup['revertToPreferred'] = typeof source.revertToPreferred === 'boolean'
+    ? { enabled: source.revertToPreferred, delaySec: 300, successStreak: 5 }
+    : source.revertToPreferred
+      ? {
+          enabled: Boolean(source.revertToPreferred.enabled),
+          delaySec: source.revertToPreferred.delaySec ?? 300,
+          successStreak: source.revertToPreferred.successStreak ?? 5,
+        }
+      : { enabled: false, delaySec: 300, successStreak: 5 }
+  return {
+    id: source.id,
+    name: source.name || source.id,
+    memberIds: source.memberIds ?? [],
+    mode,
+    pin,
+    probe: {
+      url: source.probe?.url || 'https://cp.cloudflare.com/generate_204',
+      intervalSec: source.probe?.intervalSec ?? 30,
+      samples: source.probe?.samples ?? 5,
+      minAdvantageMs: source.probe?.minAdvantageMs ?? 30,
+      switchPauseSec: source.probe?.switchPauseSec ?? 30,
+      failThreshold: source.probe?.failThreshold ?? 3,
+    },
+    failAction,
+    revertToPreferred,
+    autoInclude: null,
+  }
+}
+
+export function toExitGroup(group: ExitGroup): LegacyExitGroup {
+  const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, Math.round(value)))
+  const failAction: LegacyExitGroupFailAction =
+    group.failAction.kind === 'direct'
+      ? { kind: 'direct' }
+      : group.failAction.kind === 'group'
+        ? { kind: 'group', groupId: group.failAction.groupId }
+        : { kind: 'block' }
+  return {
+    id: group.id,
+    ...(group.name.trim() ? { name: group.name.trim() } : {}),
+    memberIds: group.memberIds,
+    mode: group.mode,
+    ...(group.pin?.profileId ? { pin: group.pin.profileId } : {}),
+    probe: {
+      intervalSec: clamp(group.probe.intervalSec || 30, 15, 3600),
+      failThreshold: clamp(group.probe.failThreshold || 3, 2, 20),
+      switchPauseSec: clamp(group.probe.switchPauseSec || 30, 15, 3600),
+      ...(Number.isFinite(group.probe.samples) && group.probe.samples > 0
+        ? { samples: clamp(group.probe.samples, 1, 20) }
+        : {}),
+      ...(Number.isFinite(group.probe.minAdvantageMs) && group.probe.minAdvantageMs >= 0
+        ? { minAdvantageMs: clamp(group.probe.minAdvantageMs, 0, 5000) }
+        : {}),
+    },
+    failAction,
+    revertToPreferred: {
+      enabled: Boolean(group.revertToPreferred.enabled),
+      delaySec: clamp(group.revertToPreferred.delaySec ?? 300, 0, 86400),
+      successStreak: clamp(group.revertToPreferred.successStreak ?? 5, 1, 20),
+    },
+  }
+}
+
+export function fromRule(source: LegacyRule, id: string, groupIds?: ReadonlySet<string>): Rule {
   const matches: Match[] = []
   let condition: string | undefined
   if (source.domain) {
@@ -225,7 +354,7 @@ export function fromRule(source: LegacyRule, id: string): Rule {
     families: source.cidr ? [family(source.cidr)] : ['v4', 'v6'],
     protos,
     ...(source.port ? { ports: String(source.port) } : {}),
-    action: fromTarget(source.target),
+    action: fromTarget(source.target, groupIds),
     enabled: !source.disabled,
     source: { type: 'migration' },
     ...(condition ? { note: `Условие RouteHub · ${condition}` } : {}),
@@ -245,19 +374,19 @@ export function revisionKey(value: string): number {
   return (upper >>> 12) * 2 ** 32 + (lower >>> 0)
 }
 
-function ruleList(rules: LegacyRule[], policyId: string): Rule[] {
+function ruleList(rules: LegacyRule[], policyId: string, groupIds?: ReadonlySet<string>): Rule[] {
   const duplicates = new Map<number, number>()
   return rules.map((rule) => {
     // A temporary activation change must preserve the row and its focus.
     const hash = revisionKey(JSON.stringify({ ...rule, disabled: undefined }))
     const index = duplicates.get(hash) ?? 0
     duplicates.set(hash, index + 1)
-    return fromRule(rule, `${policyId}-${hash.toString(36)}-${index}`)
+    return fromRule(rule, `${policyId}-${hash.toString(36)}-${index}`, groupIds)
   })
 }
 
-function toRule(rule: Rule, old: LegacyRule | undefined, plan: LegacyPlan): LegacyRule[] {
-  if (old && same(fromRule(old, rule.id), rule)) return [old]
+function toRule(rule: Rule, old: LegacyRule | undefined, plan: LegacyPlan, groupIds?: ReadonlySet<string>): LegacyRule[] {
+  if (old && same(fromRule(old, rule.id, groupIds), rule)) return [old]
   if (!rule.protos.length || !rule.families.length) throw new Error('Выберите семейство IP и транспорт для каждого правила.')
   const target = toTarget(rule.action)
   const ports = rule.ports?.trim() ?? ''
@@ -271,7 +400,7 @@ function toRule(rule: Rule, old: LegacyRule | undefined, plan: LegacyPlan): Lega
     ...(rule.enabled ? {} : { disabled: true }),
     ...(rule.protos.length === 1 ? { network: rule.protos[0] } : {}),
   }
-  if (old && same(fromRule(old, rule.id).matches, rule.matches) && same(fromRule(old, rule.id).families, rule.families)) {
+  if (old && same(fromRule(old, rule.id, groupIds).matches, rule.matches) && same(fromRule(old, rule.id, groupIds).families, rule.families)) {
     const { group: _oldGroup, ...oldRest } = old
     const unchanged = { ...oldRest, ...base, disabled: !rule.enabled, network: base.network, port: port || undefined }
     return [unchanged]
@@ -401,14 +530,16 @@ export function makeTopology(plan: LegacyPlan, inventory: LegacyInventory, at: s
   return { segments: [segment], devices: [...devices.values()], ssids: [], fetchedAt: at }
 }
 
-function policy(id: string, name: string, kind: Policy['kind'], parentId: string | null, defaultAction: Action, rules: LegacyRule[]): Policy {
-  return { id, name, kind, parentId, defaultAction, rules: ruleList(rules, id), disabledParentRuleIds: [], fallbackOverride: null }
+function policy(id: string, name: string, kind: Policy['kind'], parentId: string | null, defaultAction: Action, rules: LegacyRule[], groupIds?: ReadonlySet<string>): Policy {
+  return { id, name, kind, parentId, defaultAction, rules: ruleList(rules, id, groupIds), disabledParentRuleIds: [], fallbackOverride: null }
 }
 
 export function projectConfig(plan: LegacyPlan, runtime: LegacyRuntime | null, dns: LegacyDNS | null): Config {
   const primaryProfileId = runtime?.vpn.profile ?? ''
+  const exitGroups = (plan.exitGroups ?? []).map(fromExitGroup)
+  const groupIds = new Set(exitGroups.map((g) => g.id))
   const segment = knownSegment(plan)
-  const root = policy(GLOBAL_ID, 'Общие правила', 'global', null, fromTarget(plan.defaultTarget), plan.rules ?? [])
+  const root = policy(GLOBAL_ID, 'Общие правила', 'global', null, fromTarget(plan.defaultTarget, groupIds), plan.rules ?? [], groupIds)
   const devicePolicies: Config['devicePolicies'] = []
   const policies = [root]
   for (const device of plan.devices ?? []) {
@@ -420,12 +551,12 @@ export function projectConfig(plan: LegacyPlan, runtime: LegacyRuntime | null, d
     const independent = device.mode === 'override'
     const devicePolicyId = !global && !fixed || device.rules?.length ? `device-${id}` : undefined
     if (devicePolicyId) {
-      policies.push(policy(devicePolicyId, alias || id, 'device', independent ? null : GLOBAL_ID, independent ? fromTarget(device.defaultTarget) : inherit, device.rules ?? []))
+      policies.push(policy(devicePolicyId, alias || id, 'device', independent ? null : GLOBAL_ID, independent ? fromTarget(device.defaultTarget, groupIds) : inherit, device.rules ?? [], groupIds))
     }
     if (global) {
       devicePolicies.push({ deviceId: id, alias, ipv4Bindings, mode: 'inherit-actual', policyId: devicePolicyId })
     } else if (fixed) {
-      devicePolicies.push({ deviceId: id, alias, ipv4Bindings, mode: 'fixed-exit', policyId: devicePolicyId, fixedExit: fromTarget(device.defaultTarget) })
+      devicePolicies.push({ deviceId: id, alias, ipv4Bindings, mode: 'fixed-exit', policyId: devicePolicyId, fixedExit: fromTarget(device.defaultTarget, groupIds) })
     } else {
       devicePolicies.push({ deviceId: id, alias, ipv4Bindings, mode: independent ? 'independent' : 'local-overrides', policyId: devicePolicyId })
     }
@@ -443,6 +574,9 @@ export function projectConfig(plan: LegacyPlan, runtime: LegacyRuntime | null, d
     blocklists: dns.lists ?? [],
     exceptions: dns.exceptions ?? [],
     ...(dns.rewrites !== undefined ? { rewrites: dns.rewrites } : {}),
+    ...((dns.ipv6Guard ?? dns.ipv6GuardMode) && (dns.ipv6Guard ?? dns.ipv6GuardMode) !== 'off'
+      ? { ipv6Guard: dns.ipv6Guard ?? dns.ipv6GuardMode }
+      : {}),
     lan: Boolean(dns.lan),
   } : null
   const autostart = {
@@ -468,15 +602,15 @@ export function projectConfig(plan: LegacyPlan, runtime: LegacyRuntime | null, d
     devicePolicies, profiles: (plan.profiles ?? []).map((item) => fromProfile(item)),
     dns: resolver ? [resolver] : [], zapret, autostart, primaryProfileId,
     sets: (plan.namedSets ?? []).map((set) => ({ ...set, entries: set.entries ?? [], source: { type: 'manual' } })),
-    deviceGroups: [], exitGroups: [], subscriptions: plan.subscriptions ?? [], games: plan.games ?? [], checks: plan.savedChecks ?? [],
+    deviceGroups: [], exitGroups, subscriptions: plan.subscriptions ?? [], games: plan.games ?? [], checks: plan.savedChecks ?? [],
   }
 }
 
-function encodeRules(policy: Policy, originals: Map<string, LegacyRule>, plan: LegacyPlan): LegacyRule[] {
-  return policy.rules.flatMap((rule) => toRule(rule, originals.get(rule.id), plan))
+function encodeRules(policy: Policy, originals: Map<string, LegacyRule>, plan: LegacyPlan, groupIds?: ReadonlySet<string>): LegacyRule[] {
+  return policy.rules.flatMap((rule) => toRule(rule, originals.get(rule.id), plan, groupIds))
 }
 
-function encodeDevice(entry: Config['devicePolicies'][number], candidate: Config, before: LegacyPlan, inventory: LegacyInventory, originals: Map<string, LegacyRule>): LegacyDevice {
+function encodeDevice(entry: Config['devicePolicies'][number], candidate: Config, before: LegacyPlan, inventory: LegacyInventory, originals: Map<string, LegacyRule>, groupIds: ReadonlySet<string>): LegacyDevice {
   const old = before.devices?.find(({ mac }) => mac.toLowerCase() === entry.deviceId)
   if (entry.mode === 'inherit-selected' || entry.sourcePolicyId && entry.sourcePolicyId !== GLOBAL_ID) throw new Error('Текущее ядро поддерживает только наследование общей политики.')
   if (entry.mode === 'inherit-actual' && old?.mode === 'global' && !entry.policyId && same(entry.ipv4Bindings ?? [], old.addresses ?? [])) {
@@ -502,7 +636,7 @@ function encodeDevice(entry: Config['devicePolicies'][number], candidate: Config
   return {
     mac: entry.deviceId, label: entry.alias, mode, addresses,
     ...(action && (mode === 'override' || mode === 'fixed') ? { defaultTarget: toTarget(action) } : {}),
-    rules: devicePolicy ? encodeRules(devicePolicy, originals, before) : old?.rules ?? [],
+    rules: devicePolicy ? encodeRules(devicePolicy, originals, before, groupIds) : old?.rules ?? [],
   }
 }
 
@@ -518,9 +652,10 @@ export function encodePlan(candidate: Config, base: Config, before: LegacyPlan, 
   })
   // Rule ids originate in the source scope. A move keeps the original
   // representation, including the legacy domain mode and port.
+  const beforeGroupIds = new Set((before.exitGroups ?? []).map((g) => g.id))
   const originals = new Map<string, LegacyRule>()
   function rememberRules(policyId: string, rules: LegacyRule[]) {
-    ruleList(rules, policyId).forEach(({ id }, index) => originals.set(id, rules[index]))
+    ruleList(rules, policyId, beforeGroupIds).forEach(({ id }, index) => originals.set(id, rules[index]))
   }
   rememberRules(GLOBAL_ID, before.rules ?? [])
   for (const device of before.devices ?? []) rememberRules(`device-${device.mac.toLowerCase()}`, device.rules ?? [])
@@ -537,22 +672,24 @@ export function encodePlan(candidate: Config, base: Config, before: LegacyPlan, 
     if (!same(oldSettings, settings)) throw new Error('Текущее ядро позволяет изменять только имя и локацию существующего профиля.')
     return { id: old.id, protocol: old.protocol, label: entry.alias || entry.name, location: entry.country }
   })
+  const nextGroupIds = new Set(candidate.exitGroups.map((g) => g.id))
   return {
     revision: before.revision,
     profiles,
-    rules: encodeRules(root, originals, before),
+    rules: encodeRules(root, originals, before, nextGroupIds),
     devices: candidate.devicePolicies.map((entry) => {
       const previous = base.devicePolicies.find(({ deviceId }) => deviceId === entry.deviceId)
       const previousPolicy = base.policies.find(({ id }) => id === previous?.policyId)
       const nextPolicy = candidate.policies.find(({ id }) => id === entry.policyId)
       const legacy = before.devices?.find(({ mac }) => mac.toLowerCase() === entry.deviceId)
       return legacy && same(entry, previous) && same(previousPolicy, nextPolicy)
-        ? legacy : encodeDevice(entry, candidate, before, inventory, originals)
+        ? legacy : encodeDevice(entry, candidate, before, inventory, originals, nextGroupIds)
     }),
     defaultTarget: toTarget(root.defaultAction),
     ...(!same(candidate.sets, base.sets) ? { namedSets } : {}),
     ...(candidate.checks.length || before.savedChecks?.length ? { savedChecks: candidate.checks } : {}),
     ...(!same(candidate.games, base.games) ? { games: candidate.games } : {}),
+    ...(!same(candidate.exitGroups, base.exitGroups) ? { exitGroups: candidate.exitGroups.map(toExitGroup) } : {}),
   }
 }
 
@@ -575,6 +712,7 @@ export function encodeDNS(policy: DnsPolicy, previous: DnsPolicy) {
     lists: policy.blocklists,
     exceptions: policy.exceptions,
     ...(policy.rewrites !== undefined ? { rewrites: policy.rewrites } : {}),
+    ...(policy.ipv6Guard && policy.ipv6Guard !== 'off' ? { ipv6Guard: policy.ipv6Guard } : {}),
   }
 }
 

@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { Reorder, useDragControls } from 'motion/react'
-import { AlertTriangle, ArrowRight, ChevronRight, GripVertical, Pin, RefreshCw, ShieldQuestion } from 'lucide-react'
+import { AlertTriangle, ArrowRight, ChevronRight, GripVertical, Pin, Plus, RefreshCw, ShieldQuestion, Trash2, X } from 'lucide-react'
 import type { Capabilities, Config, ExitGroup, ExitGroupRuntime, GroupMode, Profile } from '@/api/contract'
 import { api } from '@/api'
 import { useCaps, useCanWrite, useRuntime, useTask } from '@/state/resource'
@@ -10,17 +10,19 @@ import { EmptyState, KV, Notice, Panel, Section } from '@/components/rh/layout'
 import { ProbeBadge, StatusBadge } from '@/components/rh/status'
 import { TruthLadder, DraftMark } from '@/components/rh/truth'
 import { Mono, Segmented, SimpleSelect, TimeAgo, WriteButton } from '@/components/rh/controls'
-import { DetailSheet } from '@/components/rh/sheet'
+import { DetailSheet, Modal } from '@/components/rh/sheet'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { SavingSwitch } from '@/components/ui/switch'
-import { COUNTRY_FLAG } from '@/lib/labels'
+import { COUNTRY_FLAG, profileFormatLabel } from '@/lib/labels'
 import { count } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ExitDisclosure } from './disclosure'
 import { ExitSettingRow } from './setting-row'
-import { effectiveProbe, ProbeProgressStrip, profileLabel, startOperation } from './shared'
+import { effectiveProbe, isVisibleProfile, originLabel, ProbeProgressStrip, profileLabel, startOperation } from './shared'
 
 /* ═══════════════════════ вкладка ═══════════════════════ */
 
@@ -28,17 +30,41 @@ export default function GroupsTab({ compact = false }: { compact?: boolean }) {
   const { config } = useDraft()
   const { data: rt } = useRuntime()
   const openId = useRoute().query.get('g')
+  const [creating, setCreating] = useState(false)
   if (!config) return null
+
+  const availableProfiles = config.profiles.filter(isVisibleProfile)
+  const createAction = (
+    <WriteButton
+      variant="outline"
+      size="sm"
+      className="min-h-8 bg-card text-xs"
+      disabled={!availableProfiles.length}
+      reason={!availableProfiles.length ? 'Сначала добавьте хотя бы один профиль VPN' : undefined}
+      onClick={() => setCreating(true)}
+    >
+      <Plus aria-hidden="true" /> Создать группу
+    </WriteButton>
+  )
 
   return (
     <>
       <Section
         title={compact ? undefined : 'Группы выходов'}
-        description={compact ? undefined : 'Группа выбирает рабочий профиль из разрешённых кандидатов и хранит причину выбора. Профили разных источников можно смешивать в одной группе.'}
+        description={compact ? undefined : 'Группа выбирает рабочий профиль из разрешённых кандидатов и хранит причину выбора. Можно смешивать любые протоколы — например, AmneziaWG как основной и VLESS как резервный.'}
+        actions={!compact ? createAction : undefined}
       >
+        {compact && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <p className="min-w-0 flex-1 text-xs text-muted-foreground">
+              Смешивайте любые протоколы (AmneziaWG, VLESS, Hysteria2, Trojan, подписки) для автоматического failover.
+            </p>
+            {createAction}
+          </div>
+        )}
         {config.exitGroups.length === 0 ? (
-          <EmptyState icon={<ShieldQuestion />} title="Групп пока нет">
-            {!compact && 'Группа нужна, чтобы трафик переключался между профилями при отказе или выбирал лучший из подтверждённых.'}
+          <EmptyState icon={<ShieldQuestion />} title="Групп пока нет" action={createAction}>
+            {!compact && 'Группа нужна, чтобы трафик автоматически переключался между профилями разных протоколов (например, AmneziaWG → VLESS) при отказе или выбирал лучший из подтверждённых.'}
           </EmptyState>
         ) : (
           <div className={compact ? 'divide-y divide-border overflow-hidden rounded-xl border border-border bg-card' : 'space-y-3'}>
@@ -49,8 +75,148 @@ export default function GroupsTab({ compact = false }: { compact?: boolean }) {
         )}
       </Section>
 
+      <CreateGroupModal open={creating} onClose={() => setCreating(false)} config={config} />
       <GroupSheet groupId={openId} compact={compact} />
     </>
+  )
+}
+
+function CreateGroupModal({ open, onClose, config }: { open: boolean; onClose: () => void; config: Config }) {
+  const { edit } = useDraft()
+  const [name, setName] = useState('')
+  const [mode, setMode] = useState<GroupMode>('failover')
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const candidates = config.profiles.filter(isVisibleProfile)
+
+  useEffect(() => {
+    if (!open) return
+    setName('')
+    setMode('failover')
+    setSelectedIds(candidates.slice(0, Math.min(2, candidates.length)).map((p) => p.id))
+    setError(null)
+  }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const toggleMember = (id: string) => {
+    setSelectedIds((prev) => prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id])
+    if (error) setError(null)
+  }
+
+  const handleCreate = async () => {
+    const trimmed = name.trim()
+    if (!trimmed) {
+      setError('Укажите название группы.')
+      return
+    }
+    if (selectedIds.length < 2 || selectedIds.length > 8) {
+      setError('Выберите от 2 до 8 профилей для группы выходов.')
+      return
+    }
+    setSaving(true)
+    setError(null)
+    const slug = trimmed
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 20)
+    const id = `grp-${slug || 'exit'}-${Date.now().toString(36).slice(-4)}`
+    const nextGroup: ExitGroup = {
+      id,
+      name: trimmed,
+      memberIds: selectedIds,
+      mode,
+      pin: null,
+      probe: { url: 'https://cp.cloudflare.com/generate_204', intervalSec: 30, samples: 5, minAdvantageMs: 30, switchPauseSec: 30, failThreshold: 3 },
+      failAction: { kind: 'suspend' },
+      revertToPreferred: { enabled: mode === 'failover', delaySec: 300, successStreak: 5 },
+      autoInclude: null,
+    }
+    try {
+      const ok = await edit(`Создана группа выходов «${trimmed}»`, (c) => {
+        c.exitGroups.push(nextGroup)
+      })
+      if (ok) {
+        onClose()
+        setQuery({ g: id })
+      }
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      dismissible={!saving}
+      title="Новая группа выходов"
+      description="Можно смешивать любые протоколы — например, AmneziaWG как основной и VLESS или профиль подписки как резервный."
+      footer={
+        <div className="flex justify-end gap-2">
+          <Button variant="outline" disabled={saving} onClick={onClose}>Отмена</Button>
+          <WriteButton disabled={saving || !name.trim() || selectedIds.length < 2 || selectedIds.length > 8} onClick={() => void handleCreate()}>
+            {saving ? 'Создаём…' : 'Создать группу'}
+          </WriteButton>
+        </div>
+      }
+    >
+      <div className="space-y-4">
+        <div className="space-y-1.5">
+          <Label htmlFor="new-exit-group-name">Название</Label>
+          <Input
+            id="new-exit-group-name"
+            value={name}
+            onChange={(e) => { setName(e.target.value); if (error) setError(null) }}
+            placeholder="Например: AWG + VLESS резерв"
+            disabled={saving}
+          />
+        </div>
+        <div className="space-y-1.5">
+          <div className="text-[13px] font-medium">Режим выбора</div>
+          <Segmented
+            value={mode}
+            onChange={setMode}
+            options={(Object.keys(MODE) as GroupMode[]).map((m) => ({ value: m, label: MODE[m].label, hint: MODE[m].hint }))}
+            aria-label="Режим новой группы"
+            size="sm"
+          />
+          <p className="text-[12px] text-muted-foreground">{MODE[mode].hint}</p>
+        </div>
+        <div className="space-y-1.5">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-[13px] font-medium">Профили-кандидаты (от 2 до 8)</span>
+            <span className="tabular text-[11.5px] text-muted-foreground">Выбрано: {selectedIds.length}</span>
+          </div>
+          <div className="max-h-60 divide-y divide-border overflow-y-auto rounded-xl border border-border bg-card">
+            {candidates.map((p) => {
+              const checked = selectedIds.includes(p.id)
+              const orderIndex = selectedIds.indexOf(p.id)
+              return (
+                <label key={p.id} className="flex cursor-pointer items-center gap-2.5 px-3 py-2 text-[13px] hover:bg-surface-2">
+                  <Checkbox checked={checked} onCheckedChange={() => toggleMember(p.id)} disabled={saving} />
+                  <span className="w-4 shrink-0 text-center text-[14px]" aria-hidden>{COUNTRY_FLAG[p.country] ?? '🏳️'}</span>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate font-medium">{profileLabel(p)}</span>
+                      <StatusBadge tone="muted" className="h-4.5 px-1.5 text-[10.5px]">{profileFormatLabel(p)}</StatusBadge>
+                      {!p.enabled && <StatusBadge tone="muted" className="h-4.5 px-1.5 text-[10.5px]">отключён</StatusBadge>}
+                    </span>
+                    <span className="block truncate text-[11.5px] text-muted-foreground">{originLabel(p, config)}</span>
+                  </span>
+                  {orderIndex >= 0 && (
+                    <span className="tabular shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                      #{orderIndex + 1}
+                    </span>
+                  )}
+                </label>
+              )
+            })}
+          </div>
+        </div>
+        {error && <p role="alert" className="text-[12px] text-bad">{error}</p>}
+      </div>
+    </Modal>
   )
 }
 
@@ -100,9 +266,12 @@ function GroupCard({ group: g, runtime, config, onOpen, compact }: { group: Exit
   const change = useDrafted('exitGroups', g.id)
   const selected = runtime?.selectedProfileId ? config.profiles.find((p) => p.id === runtime.selectedProfileId) : undefined
   const failed = runtime?.state === 'failed' && !!runtime.fallback
+  const onBackup = Boolean(selected && g.mode === 'failover' && !g.pin && g.memberIds[0] && selected.id !== g.memberIds[0])
   const pinId = g.pin?.profileId
   const pinProfile = pinId ? config.profiles.find((p) => p.id === pinId) : undefined
-  const state = runtime ? groupState[runtime.state] : undefined
+  const state = runtime
+    ? (onBackup && runtime.state === 'ok' ? { label: 'Резерв', tone: 'warn' as const } : groupState[runtime.state])
+    : undefined
 
   if (compact) return (
     <button type="button" aria-haspopup="dialog" onClick={onOpen} className="flex min-h-[66px] w-full cursor-pointer items-center gap-2 px-3.5 py-2.5 text-left hover:bg-surface-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
@@ -111,10 +280,23 @@ function GroupCard({ group: g, runtime, config, onOpen, compact }: { group: Exit
           <span className="min-w-0 text-[13.5px] font-semibold [overflow-wrap:anywhere]">{g.name}</span>
           <DraftMark change={change} />
         </span>
-        <span className="block text-[12px] text-muted-foreground [overflow-wrap:anywhere]">
-          {runtime?.state === 'failed' ? runtime.fallback?.description ?? 'Нет доступного выхода' : selected ? profileLabel(selected) : 'Выход не выбран'}
+        <span className="flex flex-wrap items-center gap-x-1.5 text-[12px] text-muted-foreground [overflow-wrap:anywhere]">
+          <span>
+            {runtime?.state === 'failed'
+              ? runtime.fallback?.description ?? 'Нет доступного выхода'
+              : selected
+                ? `${profileLabel(selected)} (${profileFormatLabel(selected)})`
+                : 'Выход не выбран'}
+          </span>
         </span>
-        <span className="block text-[11.5px] text-muted-foreground">{MODE[g.mode].label} · {count(g.memberIds.length, ['кандидат', 'кандидата', 'кандидатов'])}{g.pin ? ' · закреплён' : ''}</span>
+        <span className="block text-[11.5px] text-muted-foreground">
+          {MODE[g.mode].label} · {count(g.memberIds.length, ['кандидат', 'кандидата', 'кандидатов'])}
+          {g.pin ? ' · закреплён' : ''}
+          {g.revertToPreferred.enabled ? ' · автовозврат' : ''}
+        </span>
+        {runtime?.reason && (
+          <span className="block truncate text-[11px] text-muted-foreground/90">{runtime.reason}</span>
+        )}
       </span>
       <span className="flex shrink-0 flex-col items-end gap-1 text-xs">
         <StatusBadge tone={state?.tone ?? 'muted'}>{state?.label ?? 'Нет данных'}</StatusBadge>
@@ -163,6 +345,7 @@ function GroupCard({ group: g, runtime, config, onOpen, compact }: { group: Exit
                   {COUNTRY_FLAG[p.country] ?? '🏳️'}
                 </span>
                 <span className={cn('min-w-0 flex-1 truncate text-[13px]', id === runtime?.selectedProfileId && 'font-medium')}>{profileLabel(p)}</span>
+                <StatusBadge tone="muted" className="h-4.5 px-1.5 text-[10.5px]">{profileFormatLabel(p)}</StatusBadge>
                 {id === runtime?.selectedProfileId && <StatusBadge tone="ok">выбран</StatusBadge>}
                 <ProbeBadge probe={effectiveProbe(p, rt)} />
               </div>
@@ -267,6 +450,7 @@ function GroupDetail({ group: g, compact }: { group: ExitGroup; compact: boolean
   const can = useCanWrite()
   const [taskId, setTaskId] = useState<string | null>(null)
   const [measuring, setMeasuring] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   const [openSetting, setOpenSetting] = useState<'mode' | 'failure' | 'probes' | 'thresholds' | 'revert' | null>(null)
   const measureTask = useTask(taskId)
   const change = useDrafted('exitGroups', g.id)
@@ -276,10 +460,30 @@ function GroupDetail({ group: g, compact }: { group: ExitGroup; compact: boolean
   const selected = runtime?.selectedProfileId ? config.profiles.find((p) => p.id === runtime.selectedProfileId) : undefined
   const otherGroups = config.exitGroups.filter((x) => x.id !== g.id)
   const failed = runtime?.state === 'failed' && !!runtime.fallback
+  const onBackup = Boolean(selected && g.mode === 'failover' && !g.pin && g.memberIds[0] && selected.id !== g.memberIds[0])
   const pinId = g.pin?.profileId
   const pinProfile = pinId ? config.profiles.find((p) => p.id === pinId) : undefined
   const toggleSetting = (setting: Exclude<typeof openSetting, null>) =>
     setOpenSetting((current) => current === setting ? null : setting)
+
+  const usedByRules = config.policies.some((pol) =>
+    (pol.defaultAction.kind === 'vpn' && pol.defaultAction.target.type === 'group' && pol.defaultAction.target.groupId === g.id)
+    || pol.rules.some((r) => r.action.kind === 'vpn' && r.action.target.type === 'group' && r.action.target.groupId === g.id),
+  ) || config.devicePolicies.some((dp) => dp.fixedExit?.kind === 'vpn' && dp.fixedExit.target.type === 'group' && dp.fixedExit.target.groupId === g.id)
+    || config.exitGroups.some((other) => other.id !== g.id && other.failAction.kind === 'group' && other.failAction.groupId === g.id)
+
+  const deleteGroup = async () => {
+    if (deleting || usedByRules) return
+    setDeleting(true)
+    try {
+      const ok = await edit(`Удалена группа выходов «${g.name}»`, (c) => {
+        c.exitGroups = c.exitGroups.filter((x) => x.id !== g.id)
+      })
+      if (ok) closeQuery('g')
+    } finally {
+      setDeleting(false)
+    }
+  }
 
   const patch = (label: string, fn: (x: ExitGroup) => void) =>
     edit(label, (c) => {
@@ -450,7 +654,7 @@ function GroupDetail({ group: g, compact }: { group: ExitGroup; compact: boolean
         value={g.probe.switchPauseSec}
         suffix="с"
         disabled={!can}
-        onCommit={(n) => patch(`Пауза смены группы «${g.name}»`, (x) => void (x.probe.switchPauseSec = n))}
+        onCommit={(n) => patch(`Пауза смены группы «${g.name}»`, (x) => void (x.probe.switchPauseSec = Math.max(15, n)))}
       />
       <NumberRow
         compact={compact}
@@ -458,7 +662,7 @@ function GroupDetail({ group: g, compact }: { group: ExitGroup; compact: boolean
         value={g.probe.failThreshold}
         suffix="проб"
         disabled={!can}
-        onCommit={(n) => patch(`Порог отказа группы «${g.name}»`, (x) => void (x.probe.failThreshold = Math.max(1, n)))}
+        onCommit={(n) => patch(`Порог отказа группы «${g.name}»`, (x) => void (x.probe.failThreshold = Math.max(2, n)))}
       />
     </>
   )
@@ -624,13 +828,35 @@ function GroupDetail({ group: g, compact }: { group: ExitGroup; compact: boolean
   )
 
 
-  if (!compact) return (
-    <div className="space-y-7">
-      {fallbackNotice}{current}{mode}{members}{probes}{revert}{failure}{trace}
+  const dangerDelete = (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3.5 py-2.5">
+      <div className="min-w-0 text-[12px] text-muted-foreground">
+        {usedByRules
+          ? 'Группа используется в правилах или других группах — сначала переназначьте их.'
+          : 'Удалить группу выходов. Профили внутри останутся в каталоге.'}
+      </div>
+      <WriteButton
+        size="sm"
+        variant="outline"
+        className="text-bad hover:text-bad"
+        disabled={usedByRules || deleting}
+        reason={usedByRules ? 'Группа используется в правилах' : undefined}
+        onClick={() => void deleteGroup()}
+      >
+        <Trash2 aria-hidden="true" /> {deleting ? 'Удаляем…' : 'Удалить группу'}
+      </WriteButton>
     </div>
   )
 
-  const state = runtime ? groupState[runtime.state] : undefined
+  if (!compact) return (
+    <div className="space-y-7">
+      {fallbackNotice}{current}{mode}{members}{probes}{revert}{failure}{trace}{dangerDelete}
+    </div>
+  )
+
+  const state = runtime
+    ? (onBackup && runtime.state === 'ok' ? { label: 'Резерв', tone: 'warn' as const } : groupState[runtime.state])
+    : undefined
   const candidateIds = g.memberIds.filter((id) => {
     const profile = server?.profiles.find((item) => item.id === id)
     if (!profile) return false
@@ -659,9 +885,17 @@ function GroupDetail({ group: g, compact }: { group: ExitGroup; compact: boolean
           <span className="font-medium [overflow-wrap:anywhere]">
             {runtime?.state === 'failed' ? runtime.fallback?.description ?? 'Нет доступного выхода' : selected ? profileLabel(selected) : 'Выход не выбран'}
           </span>
+          {selected && runtime?.state !== 'failed' && (
+            <StatusBadge tone="muted" className="h-4.5 px-1.5 text-[10.5px]">{profileFormatLabel(selected)}</StatusBadge>
+          )}
           {selected && runtime?.state !== 'failed' && <ProbeBadge probe={effectiveProbe(selected, rt)} />}
         </div>
         {runtime && <p className="text-xs text-muted-foreground">{runtime.reason} · <TimeAgo at={runtime.since} /></p>}
+        {onBackup && g.revertToPreferred.enabled && (
+          <p className="text-xs text-warn">
+            Работает резервный профиль. Автовозврат к основному через {g.revertToPreferred.delaySec} с после {count(g.revertToPreferred.successStreak, ['успешной пробы', 'успешных проб', 'успешных проб'])}.
+          </p>
+        )}
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="outline" className="min-h-8" disabled={!candidateIds.length || measuringNow} onClick={() => void measure()}>
             <RefreshCw aria-hidden="true" className={measuringNow ? 'motion-safe:animate-spin' : undefined} />
@@ -731,6 +965,7 @@ function GroupDetail({ group: g, compact }: { group: ExitGroup; compact: boolean
             <GroupLadder group={g} runtime={runtime} />
             {current}
           </ExitDisclosure>
+          {dangerDelete}
         </TabsContent>
       </Tabs>
     </div>
@@ -742,8 +977,12 @@ function GroupDetail({ group: g, compact }: { group: ExitGroup; compact: boolean
 function MemberList({ group: g, compact }: { group: ExitGroup; compact: boolean }) {
   const { config, edit } = useDraft()
   const can = useCanWrite()
+  const [addId, setAddId] = useState('')
+  const [adding, setAdding] = useState(false)
   if (!config) return null
   const members = g.memberIds.map((id) => config.profiles.find((p) => p.id === id)).filter((p): p is Profile => !!p)
+  const addable = config.profiles.filter((p) => isVisibleProfile(p) && !g.memberIds.includes(p.id))
+  const effectiveAddId = addable.some((p) => p.id === addId) ? addId : (addable[0]?.id ?? '')
 
   const reorder = (ids: string[]) =>
     edit(`Порядок профилей группы «${g.name}»`, (c) => {
@@ -751,19 +990,79 @@ function MemberList({ group: g, compact }: { group: ExitGroup; compact: boolean 
       if (x) x.memberIds = ids
     })
 
-  if (!can) {
-    return (
-      <div className="divide-y overflow-hidden rounded-xl ring-1 ring-border">
-        {members.map((p, i) => (
-          <MemberRow key={p.id} profile={p} group={g} index={i} compact={compact} />
-        ))}
-      </div>
-    )
+  const addMember = async () => {
+    if (!effectiveAddId || adding) return
+    const target = config.profiles.find((p) => p.id === effectiveAddId)
+    setAdding(true)
+    try {
+      const ok = await edit(`Добавлен профиль «${target ? profileLabel(target) : effectiveAddId}» в группу «${g.name}»`, (c) => {
+        const x = c.exitGroups.find((q) => q.id === g.id)
+        if (x && !x.memberIds.includes(effectiveAddId)) x.memberIds.push(effectiveAddId)
+      })
+      if (ok) setAddId('')
+    } finally {
+      setAdding(false)
+    }
   }
-  return <DraggableMembers group={g} members={members} onReorder={reorder} compact={compact} />
+
+  const removeMember = (profile: Profile) => {
+    if (g.memberIds.length <= 2) return
+    void edit(`Убран профиль «${profileLabel(profile)}» из группы «${g.name}»`, (c) => {
+      const x = c.exitGroups.find((q) => q.id === g.id)
+      if (!x) return
+      x.memberIds = x.memberIds.filter((id) => id !== profile.id)
+      if (x.pin?.profileId === profile.id) x.pin = null
+    })
+  }
+
+  return (
+    <div className="space-y-2.5">
+      {!can ? (
+        <div className="divide-y overflow-hidden rounded-xl ring-1 ring-border">
+          {members.map((p, i) => (
+            <MemberRow key={p.id} profile={p} group={g} index={i} compact={compact} />
+          ))}
+        </div>
+      ) : (
+        <DraggableMembers group={g} members={members} onReorder={reorder} onRemove={removeMember} compact={compact} />
+      )}
+      {can && addable.length > 0 && g.memberIds.length < 8 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <SimpleSelect
+            size="sm"
+            aria-label="Добавить профиль в группу"
+            className="min-w-[12rem] flex-1 bg-card"
+            value={effectiveAddId}
+            disabled={adding}
+            options={addable.map((p) => ({
+              value: p.id,
+              label: `${COUNTRY_FLAG[p.country] ?? '🏳️'} ${profileLabel(p)}`,
+              hint: `${profileFormatLabel(p)} · ${originLabel(p, config)}`,
+            }))}
+            onChange={setAddId}
+          />
+          <WriteButton size="sm" variant="outline" disabled={!effectiveAddId || adding} onClick={() => void addMember()}>
+            <Plus aria-hidden="true" /> {adding ? 'Добавляем…' : 'Добавить'}
+          </WriteButton>
+        </div>
+      )}
+    </div>
+  )
 }
 
-function DraggableMembers({ group: g, members, onReorder, compact }: { group: ExitGroup; members: Profile[]; onReorder: (ids: string[]) => void; compact: boolean }) {
+function DraggableMembers({
+  group: g,
+  members,
+  onReorder,
+  onRemove,
+  compact,
+}: {
+  group: ExitGroup
+  members: Profile[]
+  onReorder: (ids: string[]) => void
+  onRemove: (profile: Profile) => void
+  compact: boolean
+}) {
   const [order, setOrder] = useState(members.map((p) => p.id))
   useEffect(() => setOrder(members.map((p) => p.id)), [members])
   const byId = new Map(members.map((p) => [p.id, p]))
@@ -774,7 +1073,7 @@ function DraggableMembers({ group: g, members, onReorder, compact }: { group: Ex
         if (!p) return null
         return (
           <DraggableMember key={id} id={id} onDrop={() => order.join() !== g.memberIds.join() && onReorder(order)}>
-            {(handle) => <MemberRow profile={p} group={g} index={i} dragHandle={handle} compact={compact} />}
+            {(handle) => <MemberRow profile={p} group={g} index={i} dragHandle={handle} onRemove={g.memberIds.length > 2 ? () => onRemove(p) : undefined} compact={compact} />}
           </DraggableMember>
         )
       })}
@@ -808,10 +1107,25 @@ function DraggableMember({ id, children, onDrop }: { id: string; children: (hand
   )
 }
 
-function MemberRow({ profile: p, group: g, index, dragHandle, compact }: { profile: Profile; group: ExitGroup; index: number; dragHandle?: ReactNode; compact: boolean }) {
+function MemberRow({
+  profile: p,
+  group: g,
+  index,
+  dragHandle,
+  onRemove,
+  compact,
+}: {
+  profile: Profile
+  group: ExitGroup
+  index: number
+  dragHandle?: ReactNode
+  onRemove?: () => void
+  compact: boolean
+}) {
   const { edit } = useDraft()
   const { data: rt } = useRuntime()
   const pinned = g.pin?.profileId === p.id
+  const activeSelected = rt?.groups[g.id]?.selectedProfileId === p.id
   const togglePin = () =>
     edit(pinned ? `Снято закрепление профиля «${profileLabel(p)}»` : `Закрепление «${profileLabel(p)}» в группе «${g.name}»`, (c) => {
       const x = c.exitGroups.find((q) => q.id === g.id)
@@ -832,6 +1146,18 @@ function MemberRow({ profile: p, group: g, index, dragHandle, compact }: { profi
     </WriteButton>
   )
 
+  const removeButton = onRemove ? (
+    <WriteButton
+      size="icon-sm"
+      variant="ghost"
+      title={`Убрать «${profileLabel(p)}» из группы`}
+      aria-label={`Убрать «${profileLabel(p)}» из группы`}
+      onClick={onRemove}
+    >
+      <X className="size-3.5 text-muted-foreground" aria-hidden="true" />
+    </WriteButton>
+  ) : null
+
   if (compact) return (
     <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-1.5 bg-card px-2 py-1.5">
       <div className="flex items-center gap-0.5">
@@ -839,13 +1165,23 @@ function MemberRow({ profile: p, group: g, index, dragHandle, compact }: { profi
         <span className="tabular text-[11px] text-muted-foreground">{index + 1}</span>
       </div>
       <div className="min-w-0 [overflow-wrap:anywhere]">
-        <p className="text-[13px] leading-snug font-medium">{profileLabel(p)}{pinned && <Pin className="ml-1 inline size-3 text-warn" aria-label="Закреплён" />}</p>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[13px] leading-snug font-medium">
+            {profileLabel(p)}
+            {pinned && <Pin className="ml-1 inline size-3 text-warn" aria-label="Закреплён" />}
+          </span>
+          {activeSelected && <StatusBadge tone="ok" className="h-4.5 px-1.5 text-[10px]">активен</StatusBadge>}
+        </div>
         <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] text-muted-foreground">
-          {p.transport && <span>{p.transport}</span>}
+          <span className="font-medium text-foreground/75">{profileFormatLabel(p)}</span>
+          {p.transport && <span>· {p.transport}</span>}
           <ProbeBadge probe={effectiveProbe(p, rt)} compact />
         </div>
       </div>
-      {pinButton}
+      <div className="flex items-center">
+        {pinButton}
+        {removeButton}
+      </div>
     </div>
   )
 
@@ -857,8 +1193,10 @@ function MemberRow({ profile: p, group: g, index, dragHandle, compact }: { profi
         {COUNTRY_FLAG[p.country] ?? '🏳️'}
       </span>
       <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <span className="truncate text-[13px] font-medium">{profileLabel(p)}</span>
+          <StatusBadge tone="muted" className="h-4.5 px-1.5 text-[10.5px]">{profileFormatLabel(p)}</StatusBadge>
+          {activeSelected && <StatusBadge tone="ok" className="h-4.5 px-1.5 text-[10.5px]">активен</StatusBadge>}
           {pinned && (
             <StatusBadge tone="warn" icon={<Pin />}>
               закреплён
@@ -870,6 +1208,7 @@ function MemberRow({ profile: p, group: g, index, dragHandle, compact }: { profi
       </div>
       <ProbeBadge probe={effectiveProbe(p, rt)} compact />
       {pinButton}
+      {removeButton}
     </div>
   )
 }

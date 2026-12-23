@@ -109,3 +109,53 @@ impl Proxy {
         anyhow::bail!("Для управляемого AmneziaWG нужна сборка RouteHub с native-awg")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exit_groups::ExitGroup;
+    use routehub_subscriptions::Profile;
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn prepare_does_not_start_idle_managed_awg_standby_in_exit_group() {
+        let plan = Plan {
+            default_target: "grp1".into(),
+            profiles: vec![
+                Profile {
+                    id: "awg-native".into(),
+                    protocol: "amneziawg".into(),
+                    interface: "nwg2".into(),
+                    ..Default::default()
+                },
+                Profile {
+                    id: "awg-managed-standby".into(),
+                    protocol: "amneziawg".into(),
+                    // Intentionally invalid/unreachable managed config: if prepare() tried to
+                    // pre-materialize this standby member, start() would fail!
+                    awg_config: "[Interface]\nPrivateKey = invalid\n".into(),
+                    ..Default::default()
+                },
+            ],
+            exit_groups: vec![ExitGroup {
+                id: "grp1".into(),
+                member_ids: vec!["awg-native".into(), "awg-managed-standby".into()],
+                ..Default::default()
+            }],
+            ..Plan::default()
+        };
+        let selected = Selected {
+            vpn: true,
+            profile: "grp1".into(),
+            ..Default::default()
+        };
+        let active = HashMap::from([("grp1".into(), "awg-native".into())]);
+        let prepared = selected.apply_with_groups(plan, &active);
+
+        let pool = Pool::default().prepare(&prepared, &selected).await.unwrap();
+        assert!(
+            pool.ports().is_empty(),
+            "idle managed_awg standby must NOT be started; preserves SIGUSR2 adoption"
+        );
+    }
+}

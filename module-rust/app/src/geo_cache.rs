@@ -209,6 +209,14 @@ impl GeoCache {
         self.sources.iter().map(|s| s.id.clone()).collect()
     }
 
+    pub fn missing_source_ids(&self) -> Vec<String> {
+        self.sources
+            .iter()
+            .filter(|source| !self.assets.contains_key(&source.id))
+            .map(|source| source.id.clone())
+            .collect()
+    }
+
     pub fn apply_options(&self, options: &mut Options) {
         options
             .geo_sources

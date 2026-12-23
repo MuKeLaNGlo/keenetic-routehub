@@ -1,4 +1,4 @@
-use crate::geo_cache::GeoCache;
+use crate::{exit_groups::ExitGroup, geo_cache::GeoCache};
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
 use routehub_policy::{
@@ -48,8 +48,12 @@ pub struct Plan {
     pub saved_checks: Vec<crate::saved_checks::SavedCheck>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub subscriptions: Vec<Subscription>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exit_groups: Vec<ExitGroup>,
     #[serde(skip)]
     pub health_target: String,
+    #[serde(skip)]
+    pub exit_group_active: HashMap<String, String>,
 }
 
 impl Default for Plan {
@@ -71,7 +75,9 @@ impl Default for Plan {
             games: Vec::new(),
             saved_checks: Vec::new(),
             subscriptions: Vec::new(),
+            exit_groups: Vec::new(),
             health_target: String::new(),
+            exit_group_active: HashMap::new(),
         }
     }
 }
@@ -294,6 +300,7 @@ impl Plan {
                 _ => bail!("неизвестный протокол {:?}", profile.protocol),
             }
         }
+        crate::exit_groups::validate_exit_groups(&mut self.exit_groups, &mut ids, &self.profiles)?;
         self.subscriptions = routehub_subscriptions::validate_subscriptions(&self.subscriptions)
             .map_err(anyhow::Error::msg)?;
         crate::saved_checks::normalize(&mut self.saved_checks)?;
@@ -332,6 +339,11 @@ impl Plan {
             self.profiles
                 .iter()
                 .map(|p| (p.id.clone(), p.protocol.clone())),
+        );
+        options.targets.extend(
+            self.exit_groups
+                .iter()
+                .map(|g| (g.id.clone(), "exit-group".to_owned())),
         );
         geo.apply_options(&mut options);
         if let Some(capture) = self.transparent.as_ref().filter(|_| lan) {

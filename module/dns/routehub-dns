@@ -9,15 +9,31 @@ run=${ROUTEHUB_DNS_RUN:-/opt/var/run/routehub-dns}
 proc=${ROUTEHUB_DNS_PROC:-/proc}
 state=$run/active
 chain=RH_DNS_LAN
+chain6=RH_DNS_LAN6
 
 nat() { iptables -w -t nat "$@"; }
+filter6() { ip6tables -w -t filter "$@"; }
+
+has_ip6_filter() {
+    command -v ip6tables >/dev/null 2>&1 && filter6 -S >/dev/null 2>&1
+}
+
+ipv6_probe_mode() {
+    if has_ip6_filter; then
+        printf '%s\n' reject6
+    else
+        printf '%s\n' unavailable
+    fi
+}
 
 start_stamp() {
     awk '{sub(/^.*\) /, ""); if ($1 != "Z" && $20 ~ /^[0-9]+$/) print $20}' "$proc/$1/stat" 2>/dev/null || true
 }
 
 read_state() {
-    read -r interface source router port owner stamp generation < "$state"
+    ipv6_guard=off
+    read -r interface source router port owner stamp generation ipv6_guard < "$state"
+    [ -n "${ipv6_guard:-}" ] || ipv6_guard=off
 }
 
 owner_alive() {
@@ -49,10 +65,9 @@ valid_scope() {
 
 resolver_ready() {
     owner_alive || return 1
-    local endpoint links
-    endpoint=$(printf '%s\n' "$router" | awk -F. -v port="$port" '{printf "%02X%02X%02X%02X:%04X",$4,$3,$2,$1,port}')
-    links=$(ls -l "$proc/$owner/fd" 2>/dev/null) || return 1
-    printf '%s\n' "$links" | awk -v endpoint="$endpoint" '
+    rr_endpoint=$(printf '%s\n' "$router" | awk -F. -v port="$port" '{printf "%02X%02X%02X%02X:%04X",$4,$3,$2,$1,port}')
+    rr_links=$(ls -l "$proc/$owner/fd" 2>/dev/null) || return 1
+    printf '%s\n' "$rr_links" | awk -v endpoint="$rr_endpoint" '
         FNR==NR {
             if (match($0,/socket:\[[0-9]+\]$/)) owned[substr($0,RSTART+8,RLENGTH-9)]=1
             next
@@ -66,58 +81,150 @@ resolver_ready() {
 }
 
 anchor() {
-    local operation="$1" transport="$2"
+    an_op="$1"
+    an_tr="$2"
     shift 2
-    nat "$operation" PREROUTING "$@" -i "$interface" -s "$source" -d "$router" \
-        -p "$transport" --dport 53 -j "$chain"
+    nat "$an_op" PREROUTING "$@" -i "$interface" -s "$source" -d "$router" \
+        -p "$an_tr" --dport 53 -j "$chain"
 }
 
 redirect() {
     nat "$1" "$chain" -p "$2" --dport 53 -j DNAT --to-destination "$router:$port"
 }
 
-rules_ready() {
-    local rules
-    rules=$(nat -S "$chain" 2>/dev/null) || return 1
-    [ "$(printf '%s\n' "$rules" | awk '/^-A / {n++} END {print n+0}')" = 2 ] || return 1
-    for transport in tcp udp; do
-        anchor -C "$transport" >/dev/null 2>&1 && redirect -C "$transport" >/dev/null 2>&1 || return 1
+anchor6() {
+    op6="$1"
+    hook6="$2"
+    transport6="$3"
+    shift 3
+    filter6 "$op6" "$hook6" "$@" -i "$interface" -p "$transport6" --dport 53 -j "$chain6"
+}
+
+reject6() {
+    filter6 "$1" "$chain6" -p "$2" --dport 53 -j REJECT 2>/dev/null ||
+        filter6 "$1" "$chain6" -p "$2" --dport 53 -j DROP
+}
+
+rules6_ready() {
+    if [ "${ipv6_guard:-off}" = "off" ]; then
+        if has_ip6_filter && filter6 -S "$chain6" >/dev/null 2>&1; then
+            return 1
+        fi
+        return 0
+    fi
+    has_ip6_filter || return 0
+    rules6=$(filter6 -S "$chain6" 2>/dev/null) || return 1
+    [ "$(printf '%s\n' "$rules6" | awk '/^-A / {n++} END {print n+0}')" = 2 ] || return 1
+    for t6 in tcp udp; do
+        anchor6 -C INPUT "$t6" >/dev/null 2>&1 &&
+            anchor6 -C FORWARD "$t6" >/dev/null 2>&1 || return 1
     done
 }
 
+detach6() {
+    has_ip6_filter || return 0
+    for hook6 in INPUT FORWARD; do
+        for t6 in tcp udp; do
+            while anchor6 -C "$hook6" "$t6" >/dev/null 2>&1; do
+                anchor6 -D "$hook6" "$t6" || return 1
+            done
+        done
+    done
+}
+
+cleanup_orphan_chain6() {
+    has_ip6_filter || return 0
+    for hook6 in INPUT FORWARD; do
+        rules6=$(filter6 -S "$hook6" 2>/dev/null) || continue
+        noglob6=0
+        case $- in *f*) noglob6=1 ;; esac
+        set -f
+        old_ifs6=$IFS
+        IFS='
+'
+        for line6 in $rules6; do
+            case "$line6" in
+                "-A $hook6 "*" -j $chain6"|"-A $hook6 "*" -j $chain6 "*)
+                    IFS=$old_ifs6
+                    # shellcheck disable=SC2086
+                    filter6 -D "$hook6" ${line6#-A "$hook6" } || true
+                    IFS='
+'
+                    ;;
+            esac
+        done
+        IFS=$old_ifs6
+        [ "$noglob6" = 1 ] || set +f
+    done
+    if filter6 -S "$chain6" >/dev/null 2>&1; then
+        filter6 -F "$chain6" && filter6 -X "$chain6" || return 1
+    fi
+}
+
+attach6() {
+    if [ "${ipv6_guard:-off}" = "off" ]; then
+        cleanup_orphan_chain6 || true
+        return 0
+    fi
+    has_ip6_filter || return 0
+    rules6_ready && return 0
+    detach6 || return 1
+    if filter6 -S "$chain6" >/dev/null 2>&1; then
+        filter6 -F "$chain6" || return 1
+    else
+        filter6 -N "$chain6" || return 1
+    fi
+    for t6 in tcp udp; do
+        reject6 -A "$t6" || return 1
+    done
+    for hook6 in INPUT FORWARD; do
+        for t6 in tcp udp; do
+            anchor6 -I "$hook6" "$t6" 1 || return 1
+        done
+    done
+}
+
+rules_ready() {
+    rr_rules=$(nat -S "$chain" 2>/dev/null) || return 1
+    [ "$(printf '%s\n' "$rr_rules" | awk '/^-A / {n++} END {print n+0}')" = 2 ] || return 1
+    for rr_tr in tcp udp; do
+        anchor -C "$rr_tr" >/dev/null 2>&1 && redirect -C "$rr_tr" >/dev/null 2>&1 || return 1
+    done
+    rules6_ready
+}
+
 detach() {
-    local transport
-    for transport in tcp udp; do
-        while anchor -C "$transport" >/dev/null 2>&1; do
-            anchor -D "$transport" || return 1
+    for dt_tr in tcp udp; do
+        while anchor -C "$dt_tr" >/dev/null 2>&1; do
+            anchor -D "$dt_tr" || return 1
         done
     done
 }
 
 forget_redirected_sessions() {
     command -v conntrack >/dev/null 2>&1 || return 0
-    local transport
-    for transport in tcp udp; do
+    for fr_tr in tcp udp; do
         # The translated reply port differentiates our flows from native DNS.
-        conntrack -D -f ipv4 -p "$transport" --orig-src "$source" --orig-dst "$router" \
+        conntrack -D -f ipv4 -p "$fr_tr" --orig-src "$source" --orig-dst "$router" \
             --orig-port-dst 53 --reply-src "$router" --reply-port-src "$port" >/dev/null 2>&1 || true
     done
 }
 
 cleanup_orphan_chain() {
-    local rules old_ifs line noglob=0
-    rules=$(nat -S PREROUTING) || return 1
-    case $- in *f*) noglob=1 ;; esac
+    co_noglob=0
+    co_rules=$(nat -S PREROUTING) || return 1
+    case $- in *f*) co_noglob=1 ;; esac
     set -f
-    old_ifs=$IFS
+    co_old_ifs=$IFS
     IFS='
 '
-    for line in $rules; do
-        case "$line" in
+    for co_line in $co_rules; do
+        case "$co_line" in
             "-A PREROUTING "*" -j $chain"|"-A PREROUTING "*" -j $chain "*)
-                IFS=$old_ifs
-                if ! nat -D PREROUTING ${line#-A PREROUTING }; then
-                    [ "$noglob" = 1 ] || set +f
+                IFS=$co_old_ifs
+                # shellcheck disable=SC2086
+                if ! nat -D PREROUTING ${co_line#-A PREROUTING }; then
+                    [ "$co_noglob" = 1 ] || set +f
                     return 1
                 fi
                 IFS='
@@ -125,20 +232,19 @@ cleanup_orphan_chain() {
                 ;;
         esac
     done
-    IFS=$old_ifs
-    [ "$noglob" = 1 ] || set +f
+    IFS=$co_old_ifs
+    [ "$co_noglob" = 1 ] || set +f
     if nat -S "$chain" >/dev/null 2>&1; then
         nat -F "$chain" && nat -X "$chain" || return 1
     fi
 }
 
 cleanup() {
-    local rules
-    rules=$(nat -S) || return 1
+    cl_rules=$(nat -S) || return 1
     if [ -n "${interface:-}" ] && [ -n "${source:-}" ] && [ -n "${router:-}" ]; then
         detach || return 1
     fi
-    if printf '%s\n' "$rules" | awk -v owned="$chain" '$1=="-N" && $2==owned {found=1} END {exit !found}'; then
+    if printf '%s\n' "$cl_rules" | awk -v owned="$chain" '$1=="-N" && $2==owned {found=1} END {exit !found}'; then
         if ! (nat -F "$chain" && nat -X "$chain"); then
             cleanup_orphan_chain || return 1
         fi
@@ -146,6 +252,7 @@ cleanup() {
     if [ -n "${source:-}" ] && [ -n "${router:-}" ] && [ -n "${port:-}" ]; then
         forget_redirected_sessions
     fi
+    cleanup_orphan_chain6 || true
     rm -f "$state"
 }
 
@@ -158,30 +265,31 @@ attach() {
     else
         nat -N "$chain" || return 1
     fi
-    local transport
-    for transport in tcp udp; do
-        redirect -A "$transport" || return 1
+    for at_tr in tcp udp; do
+        redirect -A "$at_tr" || return 1
     done
-    for transport in tcp udp; do
-        anchor -I "$transport" 1 || return 1
+    for at_tr in tcp udp; do
+        anchor -I "$at_tr" 1 || return 1
     done
+    attach6
 }
 
 lock_state() {
-    local attempts=3 lock_tool
+    ls_attempts=3
     [ ! -L "$run" ] || return 1
-    lock_tool=${0%/*}/flock
-    if [ ! -x "$lock_tool" ]; then
-        lock_tool=$(command -v flock) || return 1
+    ls_tool=${0%/*}/flock
+    if [ ! -x "$ls_tool" ]; then
+        ls_tool=$(command -v flock) || return 1
     fi
     if [ ! -d "$run" ]; then
         mkdir -p "$run" 2>/dev/null || [ -d "$run" ] || return 1
     fi
+    # shellcheck disable=SC2012
     LC_ALL=C ls -ldn "$run" | awk '$1 == "drwx------" && $3 == 0 { valid=1 } END { exit !valid }' || return 1
     exec 9>"$run/lock" || return 1
-    while ! "$lock_tool" -n 9; do
-        [ "$attempts" -gt 0 ] || return 1
-        attempts=$((attempts - 1))
+    while ! "$ls_tool" -n 9; do
+        [ "$ls_attempts" -gt 0 ] || return 1
+        ls_attempts=$((ls_attempts - 1))
         sleep 1
     done
 }
@@ -207,20 +315,29 @@ case "$action" in
         fi
         exit 0
         ;;
-    start) [ "$#" -eq 6 ] || exit 2 ;;
+    ipv6-probe)
+        ipv6_probe_mode
+        exit 0
+        ;;
+    start) [ "$#" -eq 6 ] || [ "$#" -eq 7 ] || exit 2 ;;
     refresh|stop-if) [ -s "$state" ] || exit 0 ;;
     stop)
-        if [ ! -s "$state" ] && ! nat -S "$chain" >/dev/null 2>&1; then
+        if [ ! -s "$state" ] && ! nat -S "$chain" >/dev/null 2>&1 && ! { has_ip6_filter && filter6 -S "$chain6" >/dev/null 2>&1; }; then
             exit 0
         fi
         ;;
-    *) echo 'usage: routehub-dns start IFACE CIDR ROUTER_IPV4 PORT PID | stop | status | refresh' >&2; exit 2 ;;
+    *) echo 'usage: routehub-dns start IFACE CIDR ROUTER_IPV4 PORT PID [IPV6_GUARD] | stop | status | refresh | ipv6-probe' >&2; exit 2 ;;
 esac
 lock_state
 
 case "$action" in
     start)
-        interface=$2 source=$3 router=$4 port=$5 owner=$6
+        interface=$2 source=$3 router=$4 port=$5 owner=$6 req_ipv6_guard=${7:-off}
+        case "$req_ipv6_guard" in
+            off|vpn-only|all-external) ;;
+            *) exit 2 ;;
+        esac
+        ipv6_guard=$req_ipv6_guard
         printf '%s\n' "$interface" | grep -Eq '^[[:alnum:]_][[:alnum:]_.-]{0,14}$'
         printf '%s\n' "$port" "$owner" | awk '!/^[1-9][0-9]*$/ {exit 1}'
         [ "${#port}" -le 5 ] && [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] && [ "$owner" -gt 1 ]
@@ -231,8 +348,14 @@ case "$action" in
         resolver_ready
         if [ -s "$state" ]; then
             requested="$interface $source $router $port $owner $stamp"
-            interface='' source='' router='' port='' owner='' stamp='' generation=''
+            interface='' source='' router='' port='' owner='' stamp='' generation='' ipv6_guard=off
             if read_state && [ "$requested" = "$interface $source $router $port $owner $stamp" ]; then
+                if [ "$ipv6_guard" != "$req_ipv6_guard" ]; then
+                    ipv6_guard=$req_ipv6_guard
+                    pending=$(mktemp "$run/pending.XXXXXX")
+                    printf '%s %s %s %s %s %s %s %s\n' "$interface" "$source" "$router" "$port" "$owner" "$stamp" "$generation" "$ipv6_guard" > "$pending"
+                    mv "$pending" "$state"
+                fi
                 attach || { cleanup; exit 1; }
                 exit 0
             fi
@@ -242,7 +365,7 @@ case "$action" in
             fi
             cleanup || cleanup_orphan_chain
             rm -f "$state"
-            interface=$2 source=$3 router=$4 port=$5 owner=$6
+            interface=$2 source=$3 router=$4 port=$5 owner=$6 ipv6_guard=$req_ipv6_guard
             stamp=$(start_stamp "$owner")
         fi
         if nat -S "$chain" >/dev/null 2>&1; then
@@ -254,7 +377,7 @@ case "$action" in
         pending=$(mktemp "$run/pending.XXXXXX")
         generation=${pending##*.}
         trap 'rm -f "$pending"' EXIT
-        printf '%s %s %s %s %s %s %s\n' "$interface" "$source" "$router" "$port" "$owner" "$stamp" "$generation" > "$pending"
+        printf '%s %s %s %s %s %s %s %s\n' "$interface" "$source" "$router" "$port" "$owner" "$stamp" "$generation" "$ipv6_guard" > "$pending"
         mv "$pending" "$state"
         trap 'cleanup || true' EXIT
         trap 'exit 1' HUP INT TERM
@@ -278,6 +401,7 @@ case "$action" in
             cleanup
         elif [ "$action" = stop ]; then
             cleanup_orphan_chain
+            cleanup_orphan_chain6 || true
             rm -f "$state"
         fi
         ;;

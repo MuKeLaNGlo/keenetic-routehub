@@ -6,6 +6,7 @@ import { PreviewHeader } from '@/components/rh/preview-header'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ChangePassword } from '@/screens/auth/ChangePassword'
+import { AlertsCard } from '@/screens/system/AlertsCard'
 import { AutostartTab } from '@/screens/system/Autostart'
 import { Backup } from '@/screens/system/Backup'
 import { Revisions } from '@/screens/system/Revisions'
@@ -19,6 +20,7 @@ const views = [
   ['revisions', 'Ревизии'],
   ['updates', 'Обновления'],
   ['storage', 'Хранилище'],
+  ['alerts', 'Уведомления'],
   ['autostart', 'Автозапуск'],
   ['backup', 'Копии'],
   ['access', 'Доступ'],
@@ -56,6 +58,7 @@ export default function SystemPreview() {
         <TabsContent value="revisions"><PanelFeature name="revisions"><Revisions compact /></PanelFeature></TabsContent>
         <TabsContent value="updates"><PanelFeature name="updates"><Updates compact /></PanelFeature></TabsContent>
         <TabsContent value="storage"><StorageCard compact /></TabsContent>
+        <TabsContent value="alerts"><AlertsCard compact /></TabsContent>
         <TabsContent value="autostart">{(config.data || !config.error) && <AutostartTab compact />}</TabsContent>
         <TabsContent value="backup">{(config.data || !config.error) && <Backup compact />}</TabsContent>
         <TabsContent value="access" className="space-y-3">

@@ -433,11 +433,18 @@ async fn post_check(
             status.checked_at = Some(finished_at.clone());
             status.error = None;
             let (next_state, msg, to_ver) = match &candidate {
-                Some(avail) => (
-                    UpdateState::Available,
-                    format!("Доступно обновление до {}", avail.version),
-                    avail.version.clone(),
-                ),
+                Some(avail) => {
+                    app.alerts.notify(
+                        crate::alerts::AlertKind::UpdateAvailable,
+                        format!("Доступно обновление RouteHub {}", avail.version),
+                        format!("Текущая версия: {current_ver}."),
+                    );
+                    (
+                        UpdateState::Available,
+                        format!("Доступно обновление до {}", avail.version),
+                        avail.version.clone(),
+                    )
+                }
                 None => (
                     UpdateState::UpToDate,
                     format!("Установлена актуальная версия {current_ver}"),

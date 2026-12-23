@@ -91,6 +91,9 @@ pub(crate) struct App {
     xray_core_meta: RwLock<crate::core_store::XrayCoreMeta>,
     managed_awg_ports: RwLock<std::collections::HashMap<String, u16>>,
     geo_slot: tokio::sync::Semaphore,
+    pub(crate) exit_groups: Arc<crate::exit_groups::ExitGroupManager>,
+    pub(crate) alerts: Arc<crate::alerts::AlertDispatcher>,
+    pub(crate) backup_slot: tokio::sync::Semaphore,
 }
 
 #[derive(Debug)]
@@ -126,6 +129,12 @@ impl IntoResponse for ServerError {
     }
 }
 
+pub(crate) struct RestoreRollbackState {
+    pub(crate) prev_plan: Plan,
+    pub(crate) prev_settings: Settings,
+    pub(crate) prev_selected: Selected,
+}
+
 enum WorkerMessage {
     Plan(Box<PlanChange>),
     Runtime(RuntimeChange, oneshot::Sender<Result<Value, ServerError>>),
@@ -135,6 +144,20 @@ enum WorkerMessage {
         oneshot::Sender<Result<GeoBatchSummary, ServerError>>,
     ),
     PruneRevisions(usize, oneshot::Sender<Result<u64, ServerError>>),
+    ExitGroupSwitch(
+        crate::exit_groups::FailoverTransition,
+        oneshot::Sender<Result<(), ServerError>>,
+    ),
+    CommitRestore {
+        base_revision: String,
+        plan: Box<Plan>,
+        runtime: Option<Settings>,
+        result: oneshot::Sender<Result<(String, RestoreRollbackState), ServerError>>,
+    },
+    RollbackRestore {
+        state: Box<RestoreRollbackState>,
+        result: oneshot::Sender<Result<(), ServerError>>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -184,8 +207,22 @@ impl App {
         if let Some(rss) = self.telemetry.xray_rss() {
             state["xrayRssBytes"] = json!(rss);
         }
-        if let Some(status) = self.health.as_ref().and_then(|health| health.status()) {
-            state["vpn"]["health"] = status;
+        if let Some(health) = &self.health {
+            if let Some(status) = health.status() {
+                state["vpn"]["health"] = status;
+            }
+            let summary = health.history_summary();
+            if summary.sample_count > 0 {
+                if let Some(uptime) = summary.uptime24h_pct {
+                    state["vpn"]["uptime24hPct"] = json!(uptime);
+                }
+                if let Some(avg) = summary.avg_latency_ms {
+                    state["vpn"]["avgLatencyMs"] = json!(avg);
+                }
+            }
+        }
+        if !current.plan.exit_groups.is_empty() {
+            state["groups"] = json!(self.exit_groups.runtime_views(&current.plan));
         }
         if current.plan.zapret {
             let lan_mode = active_lan_mode(self.capture_active, current.plan.transparent.as_ref());
@@ -206,6 +243,82 @@ impl App {
             );
         }
         state
+    }
+
+    pub(crate) fn health_handle(&self) -> Option<Arc<crate::vpn_health::Health>> {
+        self.health.clone()
+    }
+
+    pub(crate) fn managed_awg_ports_snapshot(&self) -> std::collections::HashMap<String, u16> {
+        self.managed_awg_ports
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) async fn apply_exit_group_transition(
+        &self,
+        transition: crate::exit_groups::FailoverTransition,
+    ) -> Result<(), ServerError> {
+        let (result, recv) = oneshot::channel();
+        self.updates
+            .try_send(WorkerMessage::ExitGroupSwitch(transition, result))
+            .map_err(|_| ServerError::unavailable())?;
+        recv.await.map_err(|_| ServerError::unavailable())?
+    }
+
+    pub(crate) async fn dns_settings(&self) -> crate::dns::Settings {
+        self.dns.current_settings()
+    }
+
+    pub(crate) async fn restore_dns_settings(
+        &self,
+        settings: crate::dns::Settings,
+    ) -> Result<(), crate::dns::DnsError> {
+        self.dns.restore_settings(settings).await
+    }
+
+    pub(crate) fn trigger_dns_blocklist_refresh(&self) {
+        self.dns.trigger_blocklist_refresh();
+    }
+
+    pub(crate) async fn commit_restore(
+        &self,
+        base_revision: &str,
+        plan: Plan,
+        runtime: Option<Settings>,
+    ) -> Result<(String, RestoreRollbackState), ServerError> {
+        let (result, recv) = oneshot::channel();
+        self.updates
+            .try_send(WorkerMessage::CommitRestore {
+                base_revision: base_revision.to_owned(),
+                plan: Box::new(plan),
+                runtime,
+                result,
+            })
+            .map_err(|_| ServerError::unavailable())?;
+        recv.await.map_err(|_| ServerError::unavailable())?
+    }
+
+    pub(crate) async fn rollback_restore(
+        &self,
+        state: RestoreRollbackState,
+    ) -> Result<(), ServerError> {
+        let (result, recv) = oneshot::channel();
+        self.updates
+            .try_send(WorkerMessage::RollbackRestore {
+                state: Box::new(state),
+                result,
+            })
+            .map_err(|_| ServerError::unavailable())?;
+        recv.await.map_err(|_| ServerError::unavailable())?
+    }
+
+    pub(crate) async fn refresh_geo_ids_background(
+        &self,
+        ids: Vec<String>,
+    ) -> Result<GeoBatchSummary, ServerError> {
+        self.refresh_geo_ids(ids).await
     }
 
     pub(crate) fn diagnostics_status(&self) -> &Value {
@@ -271,6 +384,7 @@ impl App {
             1,
             None,
             Arc::new(GeoCache::default()),
+            &std::collections::HashMap::new(),
         )
         .expect("publish default test plan");
         let auth = Arc::new(Auth::new(data_dir.join("panel-password.json"), key));
@@ -296,7 +410,11 @@ impl App {
             }
         });
         let storage = crate::storage::StorageState::load(&data_dir);
-        let telemetry = Arc::new(crate::telemetry::Telemetry::new(data_dir.clone()));
+        let (alerts, _alerts_rx) = crate::alerts::AlertDispatcher::load(&data_dir);
+        let telemetry = Arc::new(crate::telemetry::Telemetry::with_alerts(
+            data_dir.clone(),
+            Some(alerts.clone()),
+        ));
         let zapret = Arc::new(Zapret::new(data_dir.join("helpers"), data_dir.clone()));
         Arc::new(Self {
             authority: "127.0.0.1:18387".into(),
@@ -328,6 +446,9 @@ impl App {
             }),
             managed_awg_ports: RwLock::new(std::collections::HashMap::new()),
             geo_slot: tokio::sync::Semaphore::new(1),
+            exit_groups: Arc::new(crate::exit_groups::ExitGroupManager::new()),
+            alerts,
+            backup_slot: tokio::sync::Semaphore::new(1),
         })
     }
 
@@ -508,6 +629,8 @@ struct HandoffState {
     last_profile: String,
     #[serde(default)]
     sessions: Vec<crate::auth::HandoffSession>,
+    #[serde(default)]
+    exit_group_active: std::collections::HashMap<String, String>,
 }
 
 enum ShutdownAction {
@@ -710,7 +833,11 @@ fn restore_handoff_selection(
     let Some(state) = handoff else {
         return (selected, Selected::default());
     };
-    let has_profile = |id: &str| !id.is_empty() && plan.profiles.iter().any(|p| p.id == id);
+    let has_profile = |id: &str| {
+        !id.is_empty()
+            && (plan.profiles.iter().any(|p| p.id == id)
+                || plan.exit_groups.iter().any(|g| g.id == id))
+    };
     if let Some(saved) = &state.selected {
         if has_profile(&saved.profile) {
             selected.profile = saved.profile.clone();
@@ -812,10 +939,13 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     let inventory = inventory_for(&topology, &plan, allow_lan).await;
     let data_dir = config.parent().unwrap_or(Path::new(".")).to_path_buf();
     let zapret = Arc::new(Zapret::new(helper_dir.clone(), data_dir.clone()));
+    let exit_groups = Arc::new(crate::exit_groups::ExitGroupManager::new());
+    exit_groups.sync_plan(&plan, handoff.as_ref().map(|s| &s.exit_group_active));
+    let active_groups = exit_groups.active_map();
     let mut settings = Settings::load(&config)?;
     let (mut selected, zapret_before) =
         restore_handoff_selection(&plan, &mut settings, handoff.as_ref(), allow_lan, &zapret);
-    let mut prepared = selected.apply(plan.clone());
+    let mut prepared = selected.apply_with_groups(plan.clone(), &active_groups);
     // Prepare managed AWG pools BEFORE checking whether live Xray adoption is possible,
     // because active managed AWG requires starting a fresh Xray wired to the new local SOCKS port.
     let awg = crate::managed_awg::Pool::default()
@@ -830,7 +960,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         && let Err(err) = crate::subscriptions_api::pin_catalog_profiles(&mut prepared).await
     {
         catalog_pin_pending = true;
-        prepared = selected.apply(plan.clone());
+        prepared = selected.apply_with_groups(plan.clone(), &active_groups);
         if let Some(log) = &log {
             let _ = log.append(&format!(
                 "Не удалось закрепить профили каталога при запуске: {err}"
@@ -873,6 +1003,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         revision_number,
         inventory.clone(),
         Arc::new(geo),
+        &active_groups,
     )?;
     let mut compiled = xray::compile_runtime(
         &prepared,
@@ -898,9 +1029,10 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
             published.revision_number,
             inventory,
             published.geo,
+            &active_groups,
         )?;
         compiled = xray::compile_runtime(
-            &selected.apply(prepared.clone()),
+            &selected.apply_with_groups(prepared.clone(), &active_groups),
             allow_lan,
             &published.policy,
             &awg.ports(),
@@ -996,12 +1128,14 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
             if skip_initial_pin {
                 // Handoff adoption failed (e.g. ConfigFile::adopt error): pin catalog profiles
                 // now and recompile Xray config before cold-starting Xray.
-                let mut re_prepared = selected.apply(published.plan.clone());
+                let mut re_prepared =
+                    selected.apply_with_groups(published.plan.clone(), &active_groups);
                 if let Err(err) =
                     crate::subscriptions_api::pin_catalog_profiles(&mut re_prepared).await
                 {
                     catalog_pin_pending = true;
-                    re_prepared = selected.apply(published.plan.clone());
+                    re_prepared =
+                        selected.apply_with_groups(published.plan.clone(), &active_groups);
                     if let Some(log) = &log {
                         let _ = log.append(&format!(
                             "Не удалось закрепить профили каталога при холодном старте: {err}"
@@ -1164,14 +1298,19 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
             return Err(error);
         }
     };
+    dns.update_policy(published.policy.clone());
     let mut status = json!({"socks":socks.to_string(),"lan":allow_lan,"zapret":false,"panel":format!("http://{address}"),
         "version":env!("CARGO_PKG_VERSION"),"startedAt":Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos,true),
         "canEdit":auth.can_edit()});
     if let Some(capture) = capture.as_ref() {
         status["lanMode"] = json!(capture.name());
     }
-    let (updates, receiver) = mpsc::channel(1);
-    let telemetry = Arc::new(crate::telemetry::Telemetry::new(data_dir.clone()));
+    let (updates, receiver) = mpsc::channel(4);
+    let (alerts, alerts_rx) = crate::alerts::AlertDispatcher::load(&data_dir);
+    let telemetry = Arc::new(crate::telemetry::Telemetry::with_alerts(
+        data_dir.clone(),
+        Some(alerts.clone()),
+    ));
     telemetry.set_xray_pid(xray.pid());
     if let Some(health) = &health {
         health.select(Some((&selected, &published.plan)));
@@ -1214,6 +1353,9 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         xray_core_meta: RwLock::new(xray_core_meta),
         managed_awg_ports: RwLock::new(awg.ports()),
         geo_slot: tokio::sync::Semaphore::new(1),
+        exit_groups,
+        alerts: alerts.clone(),
+        backup_slot: tokio::sync::Semaphore::new(1),
     });
     let routes = Router::new()
         .route(
@@ -1254,6 +1396,11 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         .route("/api/evaluate", post(evaluate))
         .route("/api/geoip/update", post(geo_update))
         .route("/api/runtime/vpn", axum::routing::put(set_vpn))
+        .route(
+            "/api/runtime/exit-group",
+            axum::routing::put(set_exit_group),
+        )
+        .route("/api/panel/vpn-history", get(vpn_history))
         .route("/api/dns", get(dns_status).put(dns_apply))
         .route("/api/dns/test", post(dns_test))
         .route("/api/dns/blocklist/refresh", post(dns_blocklist_refresh))
@@ -1315,6 +1462,8 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         .merge(crate::core_api::router())
         .merge(crate::updater::router())
         .merge(crate::storage::router())
+        .merge(crate::alerts::router())
+        .merge(crate::backup::router())
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(
             app.clone(),
@@ -1371,14 +1520,23 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         refresh.await;
         std::future::pending::<()>().await
     };
+    let alerts_for_health = Some(alerts.clone());
+    let health_for_alerts = health.clone();
     let health_worker = async {
         if let Some(health) = health {
-            health.run().await;
+            health.run(alerts_for_health).await;
         }
         std::future::pending::<()>().await
     };
+    let alerts_worker = async {
+        alerts.run(alerts_rx, health_for_alerts).await;
+        std::future::pending::<()>().await
+    };
+    let exit_group_prober = crate::exit_groups::run_prober(handoff_app.clone());
     let mut refresh = std::pin::pin!(refresh);
     let mut health_worker = std::pin::pin!(health_worker);
+    let mut alerts_worker = std::pin::pin!(alerts_worker);
+    let mut exit_group_prober = std::pin::pin!(exit_group_prober);
     let mut geo_refresh = std::pin::pin!(geo_refresh);
     let mut storage_cleanup = std::pin::pin!(storage_cleanup);
     let mut telemetry_run = std::pin::pin!(telemetry_run);
@@ -1442,6 +1600,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                 selected: Some(worker.selected.clone()),
                 last_profile: worker.settings.last_profile.clone(),
                 sessions: worker.app.auth.export_sessions(),
+                exit_group_active: worker.app.exit_groups.active_map(),
             };
             return Ok(TaskOutcome::Handoff(HandoffBundle {
                 state,
@@ -1477,6 +1636,8 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     let server_result: Result<()> = loop {
         tokio::select! {
             _ = &mut health_worker => unreachable!(),
+            _ = &mut alerts_worker => unreachable!(),
+            _ = &mut exit_group_prober => unreachable!(),
             _ = &mut geo_refresh => unreachable!(),
             _ = &mut storage_cleanup => unreachable!(),
             _ = &mut refresh => unreachable!(),
@@ -1574,8 +1735,9 @@ fn new_revision() -> Result<String> {
     Ok(hex::encode(entropy))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish(
-    plan: Plan,
+    mut plan: Plan,
     selected: &Selected,
     version: &str,
     boot: &crate::runtime::Boot,
@@ -1583,13 +1745,15 @@ fn publish(
     revision_number: u64,
     inventory: Option<Vec<Binding>>,
     geo: Arc<GeoCache>,
+    active_groups: &std::collections::HashMap<String, String>,
 ) -> Result<Published> {
+    plan.exit_group_active = active_groups.clone();
     let capture = inventory.is_some();
     let configured = Arc::new(plan.policy(capture, inventory.clone(), &geo)?);
     let policy = if selected.changes_policy(&plan) {
         Arc::new(
             selected
-                .apply(plan.clone())
+                .apply_with_groups(plan.clone(), active_groups)
                 .policy(capture, inventory, &geo)?,
         )
     } else {
@@ -1678,8 +1842,155 @@ async fn handle_worker_message(worker: &mut Worker, message: Option<WorkerMessag
             let _ = result.send(res);
             true
         }
+        Some(WorkerMessage::ExitGroupSwitch(transition, result)) => {
+            let _ = result.send(worker.switch_exit_group(transition).await);
+            true
+        }
+        Some(WorkerMessage::CommitRestore {
+            base_revision,
+            plan,
+            runtime,
+            result,
+        }) => {
+            let _ = result.send(worker.commit_restore(&base_revision, *plan, runtime).await);
+            true
+        }
+        Some(WorkerMessage::RollbackRestore { state, result }) => {
+            let _ = result.send(worker.rollback_restore(*state).await);
+            true
+        }
         None => false,
     }
+}
+
+fn compute_next_active_groups(
+    plan: &Plan,
+    manager: &crate::exit_groups::ExitGroupManager,
+) -> std::collections::HashMap<String, String> {
+    let now_utc = Utc::now();
+    let mut next_active_groups = manager.active_map();
+    next_active_groups.retain(|id, member| {
+        plan.exit_groups.iter().any(|g| {
+            g.id == *id
+                && (member == crate::exit_groups::FAIL_SENTINEL
+                    || g.member_ids.iter().any(|m| m == member))
+        })
+    });
+    for group in &plan.exit_groups {
+        if let Some(pinned) = group.active_pin_at(now_utc) {
+            next_active_groups.insert(group.id.clone(), pinned.to_owned());
+        } else if group.mode == "manual" {
+            if let Some(pref) = group.preferred_member() {
+                next_active_groups.insert(group.id.clone(), pref.to_owned());
+            }
+        } else {
+            next_active_groups
+                .entry(group.id.clone())
+                .or_insert_with(|| {
+                    group
+                        .preferred_member()
+                        .unwrap_or(crate::exit_groups::FAIL_SENTINEL)
+                        .to_owned()
+                });
+        }
+    }
+    next_active_groups
+}
+
+fn reconcile_restored_runtime(
+    plan: &Plan,
+    current_selected: &Selected,
+    current_settings: &Settings,
+    incoming_runtime: Option<&Settings>,
+    zapret: &Zapret,
+) -> (Selected, Settings) {
+    let selectable = |id: &str| {
+        !id.is_empty()
+            && (plan
+                .profiles
+                .iter()
+                .any(|p| p.id == id && !p.subscription_missing)
+                || plan.exit_groups.iter().any(|g| g.id == id))
+    };
+    let first_selectable = || {
+        if selectable(&plan.default_target) {
+            plan.default_target.clone()
+        } else {
+            plan.profiles
+                .iter()
+                .find(|p| !p.subscription_missing)
+                .map(|p| p.id.clone())
+                .or_else(|| plan.exit_groups.first().map(|g| g.id.clone()))
+                .unwrap_or_default()
+        }
+    };
+
+    let mut next_settings = incoming_runtime
+        .cloned()
+        .unwrap_or_else(|| current_settings.clone());
+
+    if !next_settings.boot.profile.is_empty() && !selectable(&next_settings.boot.profile) {
+        let replacement = first_selectable();
+        if replacement.is_empty() {
+            next_settings.boot.profile.clear();
+            next_settings.boot.vpn = false;
+        } else {
+            next_settings.boot.profile = replacement;
+        }
+    } else if next_settings.boot.vpn && next_settings.boot.profile.is_empty() {
+        let replacement = first_selectable();
+        if replacement.is_empty() {
+            next_settings.boot.vpn = false;
+        } else {
+            next_settings.boot.profile = replacement;
+        }
+    }
+    if !next_settings.last_profile.is_empty() && !selectable(&next_settings.last_profile) {
+        next_settings.last_profile = if selectable(&next_settings.boot.profile) {
+            next_settings.boot.profile.clone()
+        } else {
+            first_selectable()
+        };
+    }
+    if !plan.zapret {
+        next_settings.boot.zapret_youtube = false;
+        next_settings.boot.zapret_discord = false;
+    }
+
+    let mut next_selected = if incoming_runtime.is_some() {
+        let mut sel = Selected::boot(plan, Some(&next_settings));
+        // Keep VPN active if either restored boot wants VPN OR live VPN was active and a target exists.
+        if !sel.vpn && current_selected.vpn && selectable(&sel.profile) {
+            sel.vpn = true;
+        }
+        sel
+    } else {
+        let mut sel = current_selected.clone();
+        if !selectable(&sel.profile) {
+            let replacement = if selectable(&next_settings.boot.profile) {
+                next_settings.boot.profile.clone()
+            } else {
+                first_selectable()
+            };
+            sel.profile = replacement;
+            if sel.profile.is_empty() {
+                sel.vpn = false;
+            }
+        }
+        sel
+    };
+
+    if !plan.zapret {
+        next_selected.youtube = false;
+        next_selected.discord = false;
+    } else {
+        next_selected.youtube = next_selected.youtube
+            && zapret.has_strategy("youtube", &next_selected.youtube_strategy);
+        next_selected.discord = next_selected.discord
+            && zapret.has_strategy("discord", &next_selected.discord_strategy);
+    }
+
+    (next_selected, next_settings)
 }
 
 async fn run_transactions(
@@ -1709,6 +2020,11 @@ async fn run_transactions(
                         "engine",
                         "error",
                         "Xray",
+                        "Ядро Xray завершилось",
+                        &msg,
+                    );
+                    worker.app.alerts.notify(
+                        crate::alerts::AlertKind::XrayCrash,
                         "Ядро Xray завершилось",
                         &msg,
                     );
@@ -1789,9 +2105,402 @@ fn repoint_core(link: &Path, target: &Path) -> Result<()> {
 }
 
 impl Worker {
+    /// Apply a RAM-only active-member switch for an `ExitGroup`.
+    /// Performs ZERO flash writes and uses <50ms zero-downtime `Engine::reload_rules()`
+    /// whenever only `routing.rules` changed.
+    async fn switch_exit_group(
+        &mut self,
+        transition: crate::exit_groups::FailoverTransition,
+    ) -> Result<(), ServerError> {
+        let active = self.app.snapshot();
+        let active_groups = self.app.exit_groups.active_map();
+        let capture = self.capture.is_some();
+        let inventory = inventory_for(&self.app.topology, &active.plan, capture).await;
+        let published = publish(
+            active.plan.clone(),
+            &self.selected,
+            &self.version,
+            &self.settings.boot,
+            active.revision.clone(),
+            active.revision_number,
+            inventory,
+            active.geo.clone(),
+            &active_groups,
+        )
+        .map_err(ServerError::apply)?;
+        let mut prepared = self
+            .selected
+            .apply_with_groups(published.plan.clone(), &active_groups);
+        if crate::subscriptions_api::pin_catalog_profiles(&mut prepared)
+            .await
+            .is_err()
+        {
+            prepared = self
+                .selected
+                .apply_with_groups(published.plan.clone(), &active_groups);
+        }
+        let awg = self
+            .awg
+            .prepare(&prepared, &self.selected)
+            .await
+            .map_err(ServerError::apply)?;
+        let config = xray::compile_runtime(
+            &prepared,
+            capture,
+            &published.policy,
+            &awg.ports(),
+            &published.geo,
+        )
+        .and_then(|mut compiled| {
+            if let Some(health) = &self.app.health {
+                health.append_config(&mut compiled.json, &prepared)?;
+            }
+            compiled.write(
+                self._runtime_dir.path(),
+                &published.geo,
+                self.engine.as_ref().map(xray::Engine::config_file),
+            )
+        })
+        .map_err(ServerError::apply)?;
+        let digest = config.fingerprint().map_err(ServerError::apply)?;
+        let changed = digest != self.digest;
+        let hot_reload = changed
+            && self
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.can_reload_rules(&config));
+        if hot_reload {
+            let path = self.app.xray_path().to_path_buf();
+            let engine = self.engine.as_mut().ok_or_else(ServerError::unavailable)?;
+            match engine.reload_rules(&path, &config).await {
+                Ok(xray::RulesReload::Applied) => {
+                    engine.remember_config(config);
+                    self.last_config = xray::private_copy(engine.config_file()).ok();
+                }
+                Ok(xray::RulesReload::MessageTooLarge) => {
+                    xray::check(&path, &config)
+                        .await
+                        .map_err(ServerError::apply)?;
+                    self.replace_config(true, config, || Ok(()))
+                        .await
+                        .map_err(ServerError::apply)?;
+                }
+                Err(err) => {
+                    if !matches!(
+                        engine.reload_rules(&path, engine.config_file()).await,
+                        Ok(xray::RulesReload::Applied)
+                    ) && let Ok(last_good) = xray::private_copy(engine.config_file())
+                    {
+                        let _ = self.replace_config(true, last_good, || Ok(())).await;
+                    }
+                    return Err(ServerError::apply(err));
+                }
+            }
+        } else if changed {
+            xray::check(self.app.xray_path(), &config)
+                .await
+                .map_err(ServerError::apply)?;
+            self.replace_config(true, config, || Ok(()))
+                .await
+                .map_err(ServerError::apply)?;
+        }
+        self.digest = digest;
+        self.app.update_awg_ports(&awg);
+        self.awg = awg;
+        if let Some(health) = &self.app.health {
+            health.select(Some((&self.selected, &published.plan)));
+        }
+        self.app.dns.update_policy(published.policy.clone());
+        *self
+            .app
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(published);
+        self.app.diagnostics.event(
+            "failover",
+            "warn",
+            "ExitGroup",
+            "Переключение группы выходов",
+            format!("{}: {}", transition.group_id, transition.reason),
+        );
+        self.app.alerts.notify(
+            crate::alerts::AlertKind::Failover,
+            format!(
+                "Failover группы {}: {} → {}",
+                transition.group_id, transition.from, transition.to
+            ),
+            &transition.reason,
+        );
+        Ok(())
+    }
+
+    /// Atomically validate and apply an encrypted backup's `Plan` and optional
+    /// `runtime::Settings` together, reconciling `self.selected` and `self.settings`
+    /// against the incoming plan instead of rejecting when old active/boot profiles differ.
+    async fn commit_restore(
+        &mut self,
+        expected: &str,
+        mut plan: Plan,
+        incoming_runtime: Option<Settings>,
+    ) -> Result<(String, RestoreRollbackState), ServerError> {
+        let active = self.app.snapshot();
+        if expected != active.revision {
+            return Err(ServerError::conflict());
+        }
+        let geo = if plan.geo_sources == active.plan.geo_sources {
+            active.geo.clone()
+        } else {
+            Arc::new(
+                GeoCache::load(&self.app.data_dir, &plan.geo_sources)
+                    .map_err(ServerError::apply)?,
+            )
+        };
+        plan.normalize(&geo).map_err(ServerError::apply)?;
+
+        let prev_state = RestoreRollbackState {
+            prev_plan: active.plan.clone(),
+            prev_settings: self.settings.clone(),
+            prev_selected: self.selected.clone(),
+        };
+
+        let (next_selected, next_settings) = reconcile_restored_runtime(
+            &plan,
+            &self.selected,
+            &self.settings,
+            incoming_runtime.as_ref(),
+            &self.app.zapret,
+        );
+
+        let revision = new_revision().map_err(ServerError::apply)?;
+        let next_seq = active.revision_number + 1;
+        let capture = self.capture.is_some();
+        let inventory = inventory_for(&self.app.topology, &plan, capture).await;
+        let next_active_groups = compute_next_active_groups(&plan, &self.app.exit_groups);
+        let mut published = publish(
+            plan,
+            &next_selected,
+            &self.version,
+            &next_settings.boot,
+            revision.clone(),
+            next_seq,
+            inventory,
+            geo,
+            &next_active_groups,
+        )
+        .map_err(ServerError::apply)?;
+
+        let mut prepared =
+            next_selected.apply_with_groups(published.plan.clone(), &next_active_groups);
+        crate::subscriptions_api::pin_catalog_profiles(&mut prepared)
+            .await
+            .map_err(ServerError::apply)?;
+        let awg = self
+            .awg
+            .prepare(&prepared, &next_selected)
+            .await
+            .map_err(ServerError::apply)?;
+        let config = xray::compile_runtime(
+            &prepared,
+            capture,
+            &published.policy,
+            &awg.ports(),
+            &published.geo,
+        )
+        .and_then(|mut compiled| {
+            if let Some(health) = &self.app.health {
+                health.append_config(&mut compiled.json, &prepared)?;
+            }
+            compiled.write(
+                self._runtime_dir.path(),
+                &published.geo,
+                self.engine.as_ref().map(xray::Engine::config_file),
+            )
+        })
+        .map_err(ServerError::apply)?;
+        let digest = config.fingerprint().map_err(ServerError::apply)?;
+        let changed = digest != self.digest;
+        let hot_reload = changed
+            && self
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.can_reload_rules(&config));
+        if changed && !hot_reload {
+            xray::check(self.app.xray_path(), &config)
+                .await
+                .map_err(ServerError::apply)?;
+        }
+
+        let history = self.app.data_dir.join("revisions");
+        let pending_cfg =
+            transaction::stage(&self.config, &published.plan).map_err(ServerError::apply)?;
+        let runtime_path = self.config.with_file_name("runtime.json");
+        let pending_rt = if incoming_runtime.is_some()
+            || serde_json::to_vec(&next_settings).ok() != serde_json::to_vec(&self.settings).ok()
+        {
+            Some(transaction::stage(&runtime_path, &next_settings).map_err(ServerError::apply)?)
+        } else {
+            None
+        };
+        let snapshot = transaction::archive(&history, &active.revision, &active.plan)
+            .map_err(ServerError::apply)?;
+        let destination = self.config.clone();
+
+        if self.selected.zapret_differs(&next_selected) {
+            self.app
+                .zapret
+                .select(&self.selected, &next_selected)
+                .await
+                .map_err(|err| {
+                    let _ = std::fs::remove_file(&snapshot);
+                    ServerError::apply(err)
+                })?;
+        }
+
+        let result = if hot_reload {
+            self.reload_rules(config, pending_cfg, &destination).await
+        } else {
+            self.activate(changed, config, pending_cfg, &destination)
+                .await
+                .map(|()| changed)
+        };
+        if let Err(err) = result {
+            let _ = std::fs::remove_file(snapshot);
+            if self.selected.zapret_differs(&next_selected) {
+                let _ = self.app.zapret.select(&next_selected, &self.selected).await;
+            }
+            return Err(ServerError::apply(err));
+        }
+        if let Some(pending_rt) = pending_rt {
+            pending_rt
+                .persist(&runtime_path)
+                .map_err(|err| ServerError::apply(err.error))?;
+        }
+
+        self.digest = digest;
+        self.app.update_awg_ports(&awg);
+        self.awg = awg;
+        self.selected = next_selected;
+        self.settings = next_settings;
+        self.app.exit_groups.sync_plan(&published.plan, None);
+        if let Some(health) = &self.app.health {
+            health.select(Some((&self.selected, &published.plan)));
+        }
+        self.app.dns.update_policy(published.policy.clone());
+        if let Ok(index) = transaction::record_commit(
+            &history,
+            &self.config,
+            &published.plan,
+            &revision,
+            "Резервная копия".into(),
+            "Восстановление из зашифрованной резервной копии".into(),
+            1,
+            "ok".into(),
+        ) && index.active.seq != published.revision_number
+        {
+            published.revision_number = index.active.seq;
+            published.public = public_plan(
+                &published.plan,
+                &published.revision,
+                published.revision_number,
+            )
+            .map_err(ServerError::apply)?;
+        }
+        *self
+            .app
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(published);
+        transaction::prune(&history);
+        Ok((revision, prev_state))
+    }
+
+    /// Restore prior in-memory `Plan`, `Settings`, `Selected`, and Xray state
+    /// after a subsequent step (DNS or alerts) failed during backup restore.
+    /// Does NOT write `runtime.json` or `config.json` (handled by `FourFileSnapshot::restore_all`).
+    async fn rollback_restore(&mut self, state: RestoreRollbackState) -> Result<(), ServerError> {
+        let RestoreRollbackState {
+            prev_plan,
+            prev_settings,
+            prev_selected,
+        } = state;
+        let active = self.app.snapshot();
+        let geo = Arc::new(
+            GeoCache::load(&self.app.data_dir, &prev_plan.geo_sources)
+                .unwrap_or_else(|_| active.geo.as_ref().clone()),
+        );
+        let capture = self.capture.is_some();
+        let inventory = inventory_for(&self.app.topology, &prev_plan, capture).await;
+        let active_groups = compute_next_active_groups(&prev_plan, &self.app.exit_groups);
+        let revision = new_revision().map_err(ServerError::apply)?;
+        let published = publish(
+            prev_plan,
+            &prev_selected,
+            &self.version,
+            &prev_settings.boot,
+            revision,
+            active.revision_number + 1,
+            inventory,
+            geo,
+            &active_groups,
+        )
+        .map_err(ServerError::apply)?;
+        let mut prepared = prev_selected.apply_with_groups(published.plan.clone(), &active_groups);
+        let _ = crate::subscriptions_api::pin_catalog_profiles(&mut prepared).await;
+        if let Ok(awg) = self.awg.prepare(&prepared, &prev_selected).await {
+            if let Ok(config) = xray::compile_runtime(
+                &prepared,
+                capture,
+                &published.policy,
+                &awg.ports(),
+                &published.geo,
+            )
+            .and_then(|mut compiled| {
+                if let Some(health) = &self.app.health {
+                    health.append_config(&mut compiled.json, &prepared)?;
+                }
+                compiled.write(
+                    self._runtime_dir.path(),
+                    &published.geo,
+                    self.engine.as_ref().map(xray::Engine::config_file),
+                )
+            }) && let Ok(digest) = config.fingerprint()
+            {
+                let changed = digest != self.digest;
+                if self
+                    .replace_config(changed, config, || Ok(()))
+                    .await
+                    .is_ok()
+                {
+                    self.digest = digest;
+                }
+            }
+            self.app.update_awg_ports(&awg);
+            self.awg = awg;
+        }
+        if self.selected.zapret_differs(&prev_selected) {
+            let _ = self.app.zapret.select(&self.selected, &prev_selected).await;
+        }
+        self.selected = prev_selected;
+        self.settings = prev_settings;
+        self.app.exit_groups.sync_plan(&published.plan, None);
+        if let Some(health) = &self.app.health {
+            health.select(Some((&self.selected, &published.plan)));
+        }
+        self.app.dns.update_policy(published.policy.clone());
+        *self
+            .app
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(published);
+        Ok(())
+    }
+
     async fn retry_catalog_pin(&mut self) {
         let active = self.app.snapshot();
-        let mut prepared = self.selected.apply(active.plan.clone());
+        let active_groups = self.app.exit_groups.active_map();
+        let mut prepared = self
+            .selected
+            .apply_with_groups(active.plan.clone(), &active_groups);
         if crate::subscriptions_api::pin_catalog_profiles(&mut prepared)
             .await
             .is_err()
@@ -1849,12 +2558,17 @@ impl Worker {
             xray::private_copy(last)?
         } else {
             let active = self.app.snapshot();
-            let mut prepared = self.selected.apply(active.plan.clone());
+            let active_groups = self.app.exit_groups.active_map();
+            let mut prepared = self
+                .selected
+                .apply_with_groups(active.plan.clone(), &active_groups);
             if crate::subscriptions_api::pin_catalog_profiles(&mut prepared)
                 .await
                 .is_err()
             {
-                prepared = self.selected.apply(active.plan.clone());
+                prepared = self
+                    .selected
+                    .apply_with_groups(active.plan.clone(), &active_groups);
             }
             let mut compiled = xray::compile_runtime(
                 &prepared,
@@ -1903,6 +2617,7 @@ impl Worker {
         } else {
             None
         };
+        let active_groups = self.app.exit_groups.active_map();
         let updated = if has_updates {
             publish(
                 plan.clone(),
@@ -1913,6 +2628,7 @@ impl Worker {
                 active.revision_number,
                 inventory,
                 geo.clone(),
+                &active_groups,
             )?
         } else {
             let mut unchanged = active.as_ref().clone();
@@ -1928,7 +2644,9 @@ impl Worker {
 
         let mut reloaded = false;
         if reload {
-            let mut prepared_plan = self.selected.apply(plan.clone());
+            let mut prepared_plan = self
+                .selected
+                .apply_with_groups(plan.clone(), &active_groups);
             crate::subscriptions_api::pin_catalog_profiles(&mut prepared_plan).await?;
             let mut config = xray::compile_runtime(
                 &prepared_plan,
@@ -1999,6 +2717,7 @@ impl Worker {
         }
         geo.persist_sync_state_if_changed_async(&active.geo).await;
 
+        self.app.dns.update_policy(updated.policy.clone());
         *self
             .app
             .state
@@ -2212,6 +2931,7 @@ impl Worker {
             plan.profiles
                 .iter()
                 .any(|profile| profile.id == id && !profile.subscription_missing)
+                || plan.exit_groups.iter().any(|group| group.id == id)
         };
         let choose = || {
             if selectable(&settings.last_profile) {
@@ -2353,6 +3073,7 @@ impl Worker {
         } else {
             (plan.clone(), false)
         };
+        let active_groups = self.app.exit_groups.active_map();
         let inventory = inventory_for(&self.app.topology, &next_plan, capture).await;
         let mut published = publish(
             next_plan,
@@ -2363,9 +3084,10 @@ impl Worker {
             active.revision_number,
             inventory.clone(),
             active.geo.clone(),
+            &active_groups,
         )
         .map_err(ServerError::apply)?;
-        let mut prepared = next.apply(published.plan.clone());
+        let mut prepared = next.apply_with_groups(published.plan.clone(), &active_groups);
         crate::subscriptions_api::pin_catalog_profiles(&mut prepared)
             .await
             .map_err(ServerError::apply)?;
@@ -2455,6 +3177,7 @@ impl Worker {
                         active.revision_number,
                         inventory,
                         active.geo.clone(),
+                        &active_groups,
                     ) {
                         published = reconciled;
                     }
@@ -2469,6 +3192,7 @@ impl Worker {
         if let Some(health) = &self.app.health {
             health.select(Some((&self.selected, &published.plan)));
         }
+        self.app.dns.update_policy(published.policy.clone());
         *self
             .app
             .state
@@ -2515,6 +3239,7 @@ impl Worker {
         };
         let capture = self.capture.is_some();
         let inventory = inventory_for(&self.app.topology, &plan, capture).await;
+        let next_active_groups = compute_next_active_groups(&plan, &self.app.exit_groups);
         let mut published = publish(
             plan,
             &self.selected,
@@ -2524,6 +3249,7 @@ impl Worker {
             next_seq,
             inventory.clone(),
             geo,
+            &next_active_groups,
         )
         .map_err(ServerError::apply)?;
         let history = self.app.data_dir.join("revisions");
@@ -2595,7 +3321,9 @@ impl Worker {
             transaction::prune(&history);
             return Ok(revision);
         }
-        let mut prepared = self.selected.apply(published.plan.clone());
+        let mut prepared = self
+            .selected
+            .apply_with_groups(published.plan.clone(), &next_active_groups);
         crate::subscriptions_api::pin_catalog_profiles(&mut prepared)
             .await
             .map_err(ServerError::apply)?;
@@ -2660,6 +3388,7 @@ impl Worker {
                     .profiles
                     .iter()
                     .any(|p| p.id == id && !p.subscription_missing)
+                    || published.plan.exit_groups.iter().any(|g| g.id == id)
             };
             let next_valid = || {
                 if selectable(&published.plan.default_target) {
@@ -2700,9 +3429,11 @@ impl Worker {
                 );
             }
         }
+        self.app.exit_groups.sync_plan(&published.plan, None);
         if restarted && let Some(health) = &self.app.health {
             health.select(Some((&self.selected, &published.plan)));
         }
+        self.app.dns.update_policy(published.policy.clone());
         if let Ok(index) = transaction::record_commit(
             &history,
             &self.config,
@@ -2935,6 +3666,53 @@ async fn boundary(
         );
     }
     response
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExitGroupSwitchRequest {
+    group_id: String,
+    member_id: String,
+}
+
+async fn set_exit_group(State(app): State<Arc<App>>, request: Request) -> Response {
+    let input: ExitGroupSwitchRequest = match authenticated_json(&app, request, 1024).await {
+        Ok(input) => input,
+        Err(response) => return *response,
+    };
+    let snapshot = app.snapshot();
+    let Some(group) = snapshot
+        .plan
+        .exit_groups
+        .iter()
+        .find(|g| g.id == input.group_id)
+    else {
+        return error(StatusCode::NOT_FOUND, "Группа выходов не найдена");
+    };
+    let transition = match app.exit_groups.set_active_member(
+        group,
+        &input.member_id,
+        format!("Ручное переключение на {}", input.member_id),
+    ) {
+        Ok(tr) => tr,
+        Err(err) => return error(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
+    if let Some(transition) = transition
+        && let Err(err) = app.apply_exit_group_transition(transition.clone()).await
+    {
+        app.exit_groups.rollback_transition(&transition);
+        return err.into_response();
+    }
+    Json(app.runtime_view().await).into_response()
+}
+
+async fn vpn_history(State(app): State<Arc<App>>) -> Json<crate::vpn_health::VpnHistorySnapshot> {
+    let snapshot = app
+        .health
+        .as_ref()
+        .map(|health| health.history_snapshot())
+        .unwrap_or_default();
+    Json(snapshot)
 }
 
 async fn set_vpn(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -3207,6 +3985,8 @@ fn public_plan(plan: &Plan, revision: &str, revision_number: u64) -> Result<Byte
         saved_checks: &'a [crate::saved_checks::SavedCheck],
         #[serde(skip_serializing_if = "Vec::is_empty")]
         subscriptions: Vec<routehub_subscriptions::Subscription>,
+        #[serde(skip_serializing_if = "<[crate::exit_groups::ExitGroup]>::is_empty")]
+        exit_groups: &'a [crate::exit_groups::ExitGroup],
         revision: &'a str,
         revision_number: u64,
     }
@@ -3230,6 +4010,7 @@ fn public_plan(plan: &Plan, revision: &str, revision_number: u64) -> Result<Byte
         games: &plan.games,
         saved_checks: &plan.saved_checks,
         subscriptions: routehub_subscriptions::public_subscriptions(&plan.subscriptions),
+        exit_groups: &plan.exit_groups,
         revision,
         revision_number,
     })?;
@@ -3251,6 +4032,7 @@ fn plan_only_saved_checks(old: &Plan, new: &Plan) -> bool {
         && field_eq(&old.named_sets, &new.named_sets)
         && field_eq(&old.games, &new.games)
         && field_eq(&old.subscriptions, &new.subscriptions)
+        && field_eq(&old.exit_groups, &new.exit_groups)
         && !field_eq(&old.saved_checks, &new.saved_checks)
 }
 
@@ -3296,6 +4078,10 @@ fn describe_commit(old: &Plan, new: &Plan) -> (String, String, usize) {
     if !field_eq(&old.zapret_services, &new.zapret_services) {
         parts.push("Zapret");
         changes += 1;
+    }
+    if !field_eq(&old.exit_groups, &new.exit_groups) {
+        parts.push("группы выходов");
+        changes += old.exit_groups.len().abs_diff(new.exit_groups.len()).max(1);
     }
     let subscriptions_changed = !field_eq(&old.subscriptions, &new.subscriptions);
     if subscriptions_changed {
@@ -3427,6 +4213,7 @@ struct PlanUpdate {
     named_sets: Option<Vec<routehub_policy::NamedSet>>,
     games: Option<Vec<crate::config::GamePreset>>,
     saved_checks: Option<Vec<crate::saved_checks::SavedCheck>>,
+    exit_groups: Option<Vec<crate::exit_groups::ExitGroup>>,
 }
 
 #[derive(Deserialize)]
@@ -3564,7 +4351,8 @@ fn merge_plan_update(current: &Plan, update: PlanUpdate) -> Result<(Plan, bool)>
         && update.zapret_services.is_none()
         && update.geo_sources.is_none()
         && update.named_sets.is_none()
-        && update.games.is_none();
+        && update.games.is_none()
+        && update.exit_groups.is_none();
     let games_only = update.games.is_some()
         && update.profiles.is_none()
         && update.rules.is_none()
@@ -3573,6 +4361,17 @@ fn merge_plan_update(current: &Plan, update: PlanUpdate) -> Result<(Plan, bool)>
         && update.zapret_services.is_none()
         && update.geo_sources.is_none()
         && update.named_sets.is_none()
+        && update.saved_checks.is_none()
+        && update.exit_groups.is_none();
+    let exit_groups_only = update.exit_groups.is_some()
+        && update.profiles.is_none()
+        && update.rules.is_none()
+        && update.default_target.is_none()
+        && update.devices.is_none()
+        && update.zapret_services.is_none()
+        && update.geo_sources.is_none()
+        && update.named_sets.is_none()
+        && update.games.is_none()
         && update.saved_checks.is_none();
     if let (Some(profiles), Some(rules)) = (update.profiles, update.rules) {
         next.profiles = profiles
@@ -3580,7 +4379,7 @@ fn merge_plan_update(current: &Plan, update: PlanUpdate) -> Result<(Plan, bool)>
             .map(|profile| profile.merge(&current.profiles))
             .collect::<Result<Vec<_>>>()?;
         next.rules = rules;
-    } else if !checks_only && !games_only {
+    } else if !checks_only && !games_only && !exit_groups_only {
         anyhow::bail!("Укажите ревизию и данные для сохранения");
     }
     if let Some(value) = update.default_target {
@@ -3603,6 +4402,9 @@ fn merge_plan_update(current: &Plan, update: PlanUpdate) -> Result<(Plan, bool)>
     }
     if let Some(value) = update.saved_checks {
         next.saved_checks = value;
+    }
+    if let Some(value) = update.exit_groups {
+        next.exit_groups = value;
     }
     Ok((next, checks_only))
 }
@@ -3645,7 +4447,10 @@ async fn saved_check_results(State(app): State<Arc<App>>) -> Response {
 }
 
 fn validate_runtime_references(plan: &Plan, runtime: &Value) -> Result<()> {
-    let contains = |id: &str| plan.profiles.iter().any(|profile| profile.id == id);
+    let contains = |id: &str| {
+        plan.profiles.iter().any(|profile| profile.id == id)
+            || plan.exit_groups.iter().any(|group| group.id == id)
+    };
     let selected = runtime["vpn"]["profile"].as_str().unwrap_or_default();
     let boot = runtime["boot"]["profile"].as_str().unwrap_or_default();
     ensure!(
@@ -3654,7 +4459,7 @@ fn validate_runtime_references(plan: &Plan, runtime: &Value) -> Result<()> {
         "сначала смените профиль в VPN или в автозапуске"
     );
     ensure!(
-        runtime["boot"]["vpn"] != true || !plan.profiles.is_empty(),
+        runtime["boot"]["vpn"] != true || !plan.profiles.is_empty() || !plan.exit_groups.is_empty(),
         "для автозапуска VPN нужен хотя бы один профиль"
     );
     Ok(())
@@ -3782,6 +4587,7 @@ async fn restore_revision(State(app): State<Arc<App>>, request: Request) -> Resp
     next.named_sets = saved.named_sets;
     next.games = saved.games;
     next.subscriptions = saved.subscriptions;
+    next.exit_groups = saved.exit_groups;
     match app
         .commit_edit(&input.base_revision, next, false, "Панель".into(), note)
         .await
@@ -4185,7 +4991,7 @@ async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
             "activeVpnHealth":availability(app.health.is_some(),"Локальный канал проверки VPN недоступен"),
             "gamePresets":availability(true,""),
             "subscriptions":availability(true,""),
-            "exitGroups":availability(false,"Автоматический выбор и резервирование выходов пока недоступны"),
+            "exitGroups":availability(true,""),
             "engineSelection":availability(false,"Ядро определяется типом профиля и установкой модуля"),
             "updates":availability(cfg!(all(target_os="linux",target_arch="aarch64")),"Обновление Xray доступно для установленного ядра Linux ARM64"),
             "savedChecks":availability(lan,"Для проверок маршрутов нужен перехват LAN"),
@@ -4395,6 +5201,7 @@ mod tests {
             named_sets: None,
             games: Some(vec![preset]),
             saved_checks: None,
+            exit_groups: None,
         };
         let (merged, checks_only) = merge_plan_update(&plan, games_update).unwrap();
         assert!(!checks_only);
@@ -4412,6 +5219,7 @@ mod tests {
             named_sets: None,
             games: None,
             saved_checks: None,
+            exit_groups: None,
         };
         assert!(merge_plan_update(&plan, empty_update).is_err());
     }
@@ -4463,6 +5271,7 @@ mod tests {
                 digest: "ab".repeat(32),
                 remaining_secs: 600,
             }],
+            exit_group_active: std::collections::HashMap::new(),
         };
         transaction::stage(&path, &state)
             .unwrap()
@@ -4506,6 +5315,7 @@ mod tests {
             selected: None,
             last_profile: String::new(),
             sessions: Vec::new(),
+            exit_group_active: std::collections::HashMap::new(),
         };
         assert!(can_adopt_handoff_xray(Some(&state), true, |_| true));
         // Active managed AWG disables adoption (must NOT skip pin_catalog_profiles).
@@ -4582,6 +5392,7 @@ mod tests {
             }),
             last_profile: "p2".into(),
             sessions: Vec::new(),
+            exit_group_active: std::collections::HashMap::new(),
         };
 
         let (restored, zapret_before) =
@@ -4662,6 +5473,7 @@ mod tests {
             3,
             None,
             Arc::new(GeoCache::default()),
+            &std::collections::HashMap::new(),
         )
         .unwrap();
 
@@ -5054,5 +5866,320 @@ mod tests {
         assert_eq!(clear_body["cleared"], true);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn encrypted_backup_restore_reconciles_different_profiles_and_rolls_back_without_recreating_alerts()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("etc");
+        let rt_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let config_path = data_dir.join("config.json");
+
+        // Reserve a free port for the mock SOCKS5 Xray process.
+        let sock_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socks_port = sock_probe.local_addr().unwrap().port();
+        drop(sock_probe);
+
+        // Minimal mock Xray executable (handles `run -test` and `run -c` serving SOCKS5 handshake).
+        let mock_xray = dir.path().join("mock-xray");
+        let py_script = [
+            "#!/usr/bin/env python3",
+            "import sys, socket, signal",
+            "if '-test' in sys.argv:",
+            "    sys.exit(0)",
+            "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+            "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)",
+            &format!("s.bind(('127.0.0.1', {socks_port}))"),
+            "s.listen(8)",
+            "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))",
+            "while True:",
+            "    c, _ = s.accept()",
+            "    try:",
+            "        c.recv(16)",
+            "        c.sendall(b'\\x05\\x00')",
+            "    finally:",
+            "        c.close()",
+            "",
+        ]
+        .join("\n");
+        std::fs::write(&mock_xray, py_script).unwrap();
+        std::fs::set_permissions(&mock_xray, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Live state has active & boot profile "old-awg-0" (completely absent from backup!).
+        let mut live_plan = Plan {
+            panel_host: "127.0.0.1".into(),
+            panel_port: 18387,
+            socks_port,
+            default_target: "old-awg-0".into(),
+            profiles: vec![routehub_subscriptions::Profile {
+                id: "old-awg-0".into(),
+                protocol: "amneziawg".into(),
+                interface: "nwg2".into(),
+                ..Default::default()
+            }],
+            ..Plan::default()
+        };
+        let geo = Arc::new(GeoCache::default());
+        live_plan.normalize(&geo).unwrap();
+        transaction::stage(&config_path, &live_plan)
+            .unwrap()
+            .persist(&config_path)
+            .unwrap();
+
+        let live_settings = Settings {
+            boot: crate::runtime::Boot {
+                vpn: true,
+                profile: "old-awg-0".into(),
+                ..Default::default()
+            },
+            last_profile: "old-awg-0".into(),
+            ..Default::default()
+        };
+        let rt_path = config_path.with_file_name("runtime.json");
+        transaction::stage(&rt_path, &live_settings)
+            .unwrap()
+            .persist(&rt_path)
+            .unwrap();
+
+        let live_selected = Selected {
+            vpn: true,
+            profile: "old-awg-0".into(),
+            ..Default::default()
+        };
+        let initial_rev = "11111111111111111111111111111111".to_owned();
+        let published = publish(
+            live_plan.clone(),
+            &live_selected,
+            "26.11.9",
+            &live_settings.boot,
+            initial_rev.clone(),
+            1,
+            None,
+            geo.clone(),
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+
+        let key = "0123456789abcdef0123456789abcdef".to_owned();
+        let auth = Arc::new(Auth::new(
+            data_dir.join("panel-password.json"),
+            Some(key.clone()),
+        ));
+        let dns = crate::dns::DnsControl::start(
+            data_dir.clone(),
+            None,
+            "127.0.0.0/8".parse().unwrap(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let (updates, receiver) = mpsc::channel(4);
+        let (alerts, _alerts_rx) = crate::alerts::AlertDispatcher::load(&data_dir);
+        let telemetry = Arc::new(crate::telemetry::Telemetry::with_alerts(
+            data_dir.clone(),
+            Some(alerts.clone()),
+        ));
+        let zapret = Arc::new(Zapret::new(data_dir.join("helpers"), data_dir.clone()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let app = Arc::new(App {
+            authority: addr.to_string(),
+            allowed: "127.0.0.0/8".parse().unwrap(),
+            auth,
+            state: RwLock::new(Arc::new(published)),
+            status: json!({}),
+            log: None,
+            config_path: config_path.clone(),
+            helper_dir: data_dir.join("helpers"),
+            engine_path: mock_xray.clone(),
+            data_dir: data_dir.clone(),
+            updates,
+            topology: crate::topology::TopologyCache::default(),
+            capture_active: false,
+            telemetry,
+            zapret,
+            health: None,
+            subscriptions: Default::default(),
+            core_runtime_dir: rt_dir.path().to_path_buf(),
+            cores: Default::default(),
+            updater: Default::default(),
+            storage: crate::storage::StorageState::load(&data_dir),
+            diagnostics: crate::diagnostics_api::Diagnostics::default(),
+            dns,
+            xray_core_meta: RwLock::new(crate::core_store::XrayCoreMeta::default()),
+            managed_awg_ports: RwLock::new(std::collections::HashMap::new()),
+            geo_slot: tokio::sync::Semaphore::new(1),
+            exit_groups: Arc::new(crate::exit_groups::ExitGroupManager::new()),
+            alerts,
+            backup_slot: tokio::sync::Semaphore::new(1),
+        });
+
+        let mut worker = Worker {
+            app: Arc::clone(&app),
+            config: config_path.clone(),
+            receiver,
+            engine: None,
+            last_config: None,
+            digest: [0u8; 32],
+            selected: live_selected,
+            settings: live_settings,
+            version: "25.1.1".into(),
+            socks: SocketAddr::from(([127, 0, 0, 1], socks_port)),
+            capture: None,
+            capture_activated: false,
+            awg: crate::managed_awg::Pool::default(),
+            managed: None,
+            handoff_managed_path: None,
+            catalog_pin_pending: false,
+            backoff_step: 0,
+            _runtime_dir: RuntimeDir::Temp(rt_dir),
+        };
+        let (_stop_tx, stop_rx) = oneshot::channel::<ShutdownAction>();
+        let worker_task = tokio::spawn(async move {
+            let _ = run_transactions(&mut worker, stop_rx).await;
+            if let Some(engine) = worker.engine.take() {
+                let _ = engine.stop().await;
+            }
+        });
+
+        let routes = Router::new()
+            .route(
+                "/api/runtime",
+                get(|State(a): State<Arc<App>>| async move { Json(a.runtime_view().await) }),
+            )
+            .merge(crate::backup::router())
+            .layer(middleware::from_fn_with_state(app.clone(), boundary))
+            .with_state(Arc::clone(&app));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                routes.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        // Build an encrypted backup with a completely different profile ID ("new-vless-1")!
+        let backup_plan = Plan {
+            panel_host: "10.99.0.1".into(),
+            panel_network: "10.99.0.0/24".into(),
+            panel_port: 19999,
+            socks_port: 19998,
+            default_target: "new-vless-1".into(),
+            profiles: vec![routehub_subscriptions::Profile {
+                id: "new-vless-1".into(),
+                protocol: "vless".into(),
+                outbound: Some(json!({
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": "203.0.113.20", "port": 443, "users": [{"id": "11111111-1111-1111-1111-111111111111", "encryption": "none"}]}]}
+                })),
+                ..Default::default()
+            }],
+            ..Plan::default()
+        };
+        let backup_bundle = crate::backup::BackupBundle {
+            schema_version: crate::backup::BUNDLE_SCHEMA_VERSION,
+            config: backup_plan,
+            dns: Some(crate::dns::Settings::fallback()),
+            runtime: Some(Settings {
+                boot: crate::runtime::Boot {
+                    vpn: true,
+                    profile: "new-vless-1".into(),
+                    ..Default::default()
+                },
+                last_profile: "new-vless-1".into(),
+                ..Default::default()
+            }),
+            alerts: None,
+        };
+        let password = "restore-test-password";
+        let envelope = crate::backup::encrypt_bundle(&backup_bundle, password).unwrap();
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. dryRun: true MUST succeed with 200 OK
+        let dry_body = serde_json::to_vec(&json!({
+            "backup": envelope,
+            "password": password,
+            "dryRun": true,
+            "baseRevision": initial_rev,
+            "preserveNetwork": true
+        }))
+        .unwrap();
+        let dry_res = client
+            .post(format!("{base}/api/backup/restore"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(dry_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dry_res.status(), reqwest::StatusCode::OK);
+        let dry_json: Value = serde_json::from_slice(&dry_res.bytes().await.unwrap()).unwrap();
+        assert_eq!(dry_json["ok"], true);
+        assert_eq!(dry_json["dryRun"], true);
+
+        // 2. dryRun: false MUST succeed (200 OK, NOT 422!) and update selected.profile to "new-vless-1"!
+        assert!(
+            !crate::alerts::alerts_path(&data_dir).exists(),
+            "alerts.json should be absent initially"
+        );
+        let live_body = serde_json::to_vec(&json!({
+            "backup": envelope,
+            "password": password,
+            "dryRun": false,
+            "baseRevision": initial_rev,
+            "preserveNetwork": true
+        }))
+        .unwrap();
+        let live_res = client
+            .post(format!("{base}/api/backup/restore"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(live_body)
+            .send()
+            .await
+            .unwrap();
+        let status = live_res.status();
+        let bytes = live_res.bytes().await.unwrap();
+        assert_eq!(
+            status,
+            reqwest::StatusCode::OK,
+            "cross-profile restore failed: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let restored_json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored_json["ok"], true);
+        assert_eq!(restored_json["dryRun"], false);
+
+        let rt_res = client
+            .get(format!("{base}/api/runtime"))
+            .send()
+            .await
+            .unwrap();
+        let rt_json: Value = serde_json::from_slice(&rt_res.bytes().await.unwrap()).unwrap();
+        assert_eq!(rt_json["vpn"]["profile"], "new-vless-1");
+        assert_eq!(rt_json["vpn"]["enabled"], true);
+        assert_eq!(rt_json["boot"]["profile"], "new-vless-1");
+        assert_eq!(app.snapshot().plan.panel_host, "127.0.0.1");
+        assert_eq!(app.snapshot().plan.socks_port, socks_port);
+        assert!(
+            !crate::alerts::alerts_path(&data_dir).exists(),
+            "alerts.json must remain absent when not in backup"
+        );
+
+        server.abort();
+        drop(_stop_tx);
+        let _ = worker_task.await;
     }
 }

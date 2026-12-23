@@ -120,6 +120,9 @@ def package_files(binary):
     update_helper = PACKAGING / "routehub-update-helper"
     if update_helper.is_file():
         files["opt/lib/routehub/routehub-update-helper"] = (update_helper, 0o755)
+    watchdog = PACKAGING / "routehub-watchdog"
+    if watchdog.is_file():
+        files["opt/lib/routehub/routehub-watchdog"] = (watchdog, 0o755)
 
     integrations = {
         "redirect": {

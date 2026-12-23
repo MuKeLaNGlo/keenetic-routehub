@@ -70,8 +70,13 @@ export function copyFileName(now = new Date()): string {
   return `routehub-config-${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}.json`
 }
 
-export function downloadJson(fileName: string, text: string) {
-  const url = URL.createObjectURL(new Blob([text], { type: 'application/json;charset=utf-8' }))
+export function encryptedBackupFileName(now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `routehub-backup-${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}.rhbackup`
+}
+
+export function downloadBlob(fileName: string, blob: Blob) {
+  const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
   a.download = fileName
@@ -79,6 +84,47 @@ export function downloadJson(fileName: string, text: string) {
   a.click()
   a.remove()
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+export function downloadJson(fileName: string, text: string) {
+  downloadBlob(fileName, new Blob([text], { type: 'application/json;charset=utf-8' }))
+}
+
+export interface EncryptedBackupEnvelopeMeta {
+  format: 'routehub-backup' | 'routehub-encrypted-backup'
+  formatVersion?: number
+  createdAt?: string
+  appVersion?: string
+}
+
+export function detectEncryptedBackup(text: string): { raw: Record<string, unknown>; meta: EncryptedBackupEnvelopeMeta } | null {
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (!isRecord(parsed) || (parsed.format !== 'routehub-backup' && parsed.format !== 'routehub-encrypted-backup')) return null
+    return {
+      raw: parsed,
+      meta: {
+        format: parsed.format,
+        formatVersion: typeof parsed.version === 'number'
+          ? parsed.version
+          : typeof parsed.formatVersion === 'number'
+            ? parsed.formatVersion
+            : undefined,
+        createdAt: typeof parsed.createdAt === 'string'
+          ? parsed.createdAt
+          : typeof parsed.exportedAt === 'string'
+            ? parsed.exportedAt
+            : undefined,
+        appVersion: typeof parsed.appVersion === 'string'
+          ? parsed.appVersion
+          : typeof parsed.routehubVersion === 'string'
+            ? parsed.routehubVersion
+            : undefined,
+      },
+    }
+  } catch {
+    return null
+  }
 }
 
 /* ───────────────────────────── reading a copy ───────────────────────────── */

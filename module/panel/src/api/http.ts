@@ -1,17 +1,18 @@
 import { diffConfig } from '@/lib/configDiff'
 import { subscriptionPreviewFailure } from '@/lib/subscriptions'
 import type {
-  ApplyPlan, ApplyResult, Capabilities, ChangeTopic, CheckComparison, Config, ConnectionObservation, DnsBlocklistState, DnsCheckResult, DnsLogResponse, DnsState, EngineInfo,
+  AlertSettings, AlertTestResult, ApplyPlan, ApplyResult, Capabilities, ChangeTopic, CheckComparison, Config, ConnectionObservation, DnsBlocklistState, DnsCheckResult, DnsLogResponse, DnsState,
+  EncryptedBackupExportRequest, EncryptedBackupRestoreRequest, EncryptedBackupRestoreResult, EngineInfo, ExitGroupRuntime,
   GeoSource, GeoSourceInput, GeoSourceStatus, GeoUpdateResult, JournalEvent, ProfileImportCandidate, ProfileImportOptions, ProbeResult, ProfileProbeUpdate, Proto, Revision, RouteHubApi,
   RouterResources, RuleImportOptions, RuleImportPreview, Runtime, ServiceCheckItem, ServiceLogStorage, StorageCleanupRequest, StorageCleanupResult, StorageSettingsRequest, SubscriptionInput, SubscriptionPreview, SubscriptionStatus, SupportReport,
   SystemLogResponse, SystemLogSource, SystemStorageReport, SystemUpdateActionResponse, SystemUpdateChannel, SystemUpdateStatus,
-  Task, TaskKind, Topology, TraceQuery, TraceResult, TrafficPeriod, TrafficSeries, UpdateComponent, UpdateInfo,
+  Task, TaskKind, Topology, TraceQuery, TraceResult, TrafficPeriod, TrafficSeries, UpdateComponent, UpdateInfo, VpnHistoryResponse,
   ZapretAutoSelectResult, ZapretCheckResult, ZapretServiceId, ZapretStrategy, ZapretTelemetry,
 } from './contract'
 import {
   dateUnknown, DNS_ID, encodeDNS, encodePlan, fromProfile, fromRule, fromTarget, GLOBAL_ID, knownSegment,
   makeTopology, noCapability, projectConfig, same, toTarget, untestedCoverage, WAN_ID, zapretIds,
-  type LegacyDNS, type LegacyInventory, type LegacyPlan, type LegacyPlanUpdate, type LegacyProfile, type LegacyRule, type LegacyRuntime,
+  type LegacyDNS, type LegacyExitGroupRuntimeView, type LegacyInventory, type LegacyPlan, type LegacyPlanUpdate, type LegacyProfile, type LegacyRule, type LegacyRuntime,
 } from './legacy'
 
 export class RequestError extends Error {
@@ -194,7 +195,118 @@ function actionLabel(legacy: string, config: Config): string {
     case '@block': return 'Заблокировать'
     case '@vpn': return 'Основной VPN'
     case 'zapret': return 'Zapret'
-    default: return config.profiles.find(({ id }) => id === legacy)?.name ?? legacy
+    default: {
+      if (legacy.startsWith('@group:') || legacy.startsWith('group:')) {
+        const groupId = legacy.startsWith('@group:') ? legacy.slice(7) : legacy.slice(6)
+        const name = config.exitGroups.find(({ id }) => id === groupId)?.name ?? groupId
+        return `Группа «${name}»`
+      }
+      const group = config.exitGroups.find(({ id }) => id === legacy)
+      if (group) return `Группа «${group.name}»`
+      return config.profiles.find(({ id }) => id === legacy)?.name ?? legacy
+    }
+  }
+}
+
+function normalizeExitGroupRuntime(
+  raw: ExitGroupRuntime | LegacyExitGroupRuntimeView,
+  groupConfig?: Config['exitGroups'][number],
+  allGroups?: Config['exitGroups'],
+): ExitGroupRuntime {
+  if ('selectedProfileId' in raw && raw.selectedProfileId !== undefined && 'state' in raw && raw.state !== undefined) {
+    return raw as ExitGroupRuntime
+  }
+  const view = raw as LegacyExitGroupRuntimeView
+  const active = view.activeMember && view.activeMember !== '@fail' ? view.activeMember : null
+  const failed = !active || view.effectiveTarget === '@block' || view.effectiveTarget === '@fail'
+  const state: ExitGroupRuntime['state'] = failed ? 'failed' : view.degraded ? 'degraded' : 'ok'
+  const since = view.lastSwitchAt || view.since || dateUnknown
+  const reason = view.lastReason || view.reason || (failed ? 'Все профили группы недоступны' : 'Активный профиль группы')
+  const fallbackDescription = (() => {
+    if (groupConfig?.failAction.kind === 'group') {
+      const backupGroupId = groupConfig.failAction.groupId
+      const backupName = allGroups?.find((g) => g.id === backupGroupId)?.name
+      return backupName ? `Переключено на резервную группу «${backupName}»` : 'Переключено на резервную группу'
+    }
+    if (view.effectiveTarget === 'direct' || groupConfig?.failAction.kind === 'direct') {
+      return 'Временный прямой выход'
+    }
+    if (view.effectiveTarget && view.effectiveTarget !== '@block' && view.effectiveTarget !== '@fail') {
+      return 'Переключено на резервную группу'
+    }
+    return 'Новые подключения приостановлены'
+  })()
+  return {
+    selectedProfileId: active,
+    reason,
+    since,
+    state,
+    fallback: failed ? {
+      description: fallbackDescription,
+      since,
+      reason,
+    } : null,
+  }
+}
+
+function parseRuntimeGroups(raw: LegacyRuntime['groups'], exitGroups?: Config['exitGroups']): Runtime['groups'] {
+  if (!raw) return {}
+  const byId = new Map((exitGroups ?? []).map((g) => [g.id, g]))
+  if (Array.isArray(raw)) {
+    return Object.fromEntries(raw.map((item) => [item.id, normalizeExitGroupRuntime(item, byId.get(item.id), exitGroups)]))
+  }
+  return Object.fromEntries(Object.entries(raw).map(([id, item]) => [id, normalizeExitGroupRuntime(item, byId.get(id), exitGroups)]))
+}
+
+interface RawAlertPublicView {
+  enabled?: boolean
+  cooldownSec?: number
+  telegram?: {
+    enabled?: boolean
+    chatId?: string
+    hasBotToken?: boolean
+    botTokenConfigured?: boolean
+    botTokenMasked?: string
+  }
+  webhook?: {
+    enabled?: boolean
+    url?: string
+    hasSecret?: boolean
+    secretConfigured?: boolean
+    secretMasked?: string
+  }
+  events?: Partial<AlertSettings['events']>
+  lastDelivery?: AlertSettings['lastDelivery']
+}
+
+function normalizeAlertSettings(raw: RawAlertPublicView): AlertSettings {
+  return {
+    enabled: Boolean(raw.enabled),
+    cooldownSec: typeof raw.cooldownSec === 'number' && Number.isFinite(raw.cooldownSec) && raw.cooldownSec >= 60 && raw.cooldownSec <= 3600
+      ? Math.round(raw.cooldownSec)
+      : 300,
+    telegram: {
+      enabled: Boolean(raw.telegram?.enabled),
+      chatId: raw.telegram?.chatId ?? '',
+      botTokenConfigured: Boolean(raw.telegram?.botTokenConfigured ?? raw.telegram?.hasBotToken),
+      ...(raw.telegram?.botTokenMasked ? { botTokenMasked: raw.telegram.botTokenMasked } : {}),
+    },
+    webhook: {
+      enabled: Boolean(raw.webhook?.enabled),
+      url: raw.webhook?.url ?? '',
+      secretConfigured: Boolean(raw.webhook?.secretConfigured ?? raw.webhook?.hasSecret),
+      ...(raw.webhook?.secretMasked ? { secretMasked: raw.webhook.secretMasked } : {}),
+    },
+    events: {
+      vpnDown: raw.events?.vpnDown ?? true,
+      vpnRecovered: raw.events?.vpnRecovered ?? true,
+      failover: raw.events?.failover ?? true,
+      xrayCrash: raw.events?.xrayCrash ?? true,
+      conntrackHigh: raw.events?.conntrackHigh ?? true,
+      tempHigh: raw.events?.tempHigh ?? true,
+      updateAvailable: raw.events?.updateAvailable ?? true,
+    },
+    ...(raw.lastDelivery !== undefined ? { lastDelivery: raw.lastDelivery } : {}),
   }
 }
 
@@ -413,6 +525,8 @@ export class HttpRouteHub implements RouteHubApi {
           fallback,
           active,
           lanActive: dns.lanActive,
+          ...((dns.ipv6Guard ?? dns.ipv6GuardMode) ? { ipv6Guard: dns.ipv6Guard ?? dns.ipv6GuardMode } : {}),
+          ...(dns.ipv6DnsMode ? { ipv6DnsMode: dns.ipv6DnsMode } : {}),
           error: dnsError,
           ...(blocklist ? { blocklist } : {}),
           ...(dns.rewrites !== undefined ? { rewrites: dns.rewrites } : {}),
@@ -483,7 +597,7 @@ export class HttpRouteHub implements RouteHubApi {
         collector: { state: traffic.state === 'error' ? 'failed' : traffic.state === 'stale' ? 'degraded' : 'running', label: traffic.object },
       },
       profiles,
-      groups: {}, sets: {}, dns: dnsRuntime, zapret, zapretTelemetry,
+      groups: parseRuntimeGroups(runtime?.groups, config.exitGroups), sets: {}, dns: dnsRuntime, zapret, zapretTelemetry,
       engines: [
         engine('xray', 'Xray', runtime?.xrayVersion?.trim() || 'версия не сообщена', activeProfiles.length - awgProfiles.length, true,
           ['VLESS', 'Hysteria2', 'Trojan'], 'Пакет RouteHub или GitHub Releases', xrayRamMb, null),
@@ -505,6 +619,10 @@ export class HttpRouteHub implements RouteHubApi {
 
   getRouterResources(): Promise<RouterResources> {
     return json<RouterResources>('/api/panel/router-resources')
+  }
+
+  getVpnHistory(): Promise<VpnHistoryResponse> {
+    return json<VpnHistoryResponse>('/api/panel/vpn-history')
   }
 
   getServiceLogStorage(): Promise<ServiceLogStorage> {
@@ -932,10 +1050,10 @@ export class HttpRouteHub implements RouteHubApi {
     if (!changes.length) return null
     const collections = new Set(changes.map(({ collection }) => collection))
     const unsupportedCollection = [...collections].find((name) =>
-      !['policies', 'devicePolicies', 'profiles', 'sets', 'checks', 'games', 'dns', 'zapret', 'autostart', 'primaryProfileId'].includes(name))
+      !['policies', 'devicePolicies', 'profiles', 'exitGroups', 'sets', 'checks', 'games', 'dns', 'zapret', 'autostart', 'primaryProfileId'].includes(name))
     if (unsupportedCollection) throw new Error('Эти настройки не поддерживаются текущим обработчиком маршрутов.')
 
-    const subsystem = (collection: string) => ['policies', 'devicePolicies', 'profiles', 'sets', 'checks', 'games'].includes(collection) ? 'plan' : collection
+    const subsystem = (collection: string) => ['policies', 'devicePolicies', 'profiles', 'exitGroups', 'sets', 'checks', 'games'].includes(collection) ? 'plan' : collection
     if (new Set([...collections].map(subsystem)).size > 1) throw new Error('Правила, DNS, Zapret, VPN и автозапуск применяются по отдельности. Сохраните изменения по одной области.')
 
     if (collections.size === 1 && collections.has('games')) {
@@ -973,7 +1091,9 @@ export class HttpRouteHub implements RouteHubApi {
     }
 
     if (collections.has('primaryProfileId')) {
-      if (!runtime || !config.profiles.some(({ id }) => id === config.primaryProfileId)) throw new Error('Выберите существующий профиль VPN.')
+      const validPrimaryTarget = config.profiles.some(({ id }) => id === config.primaryProfileId)
+        || config.exitGroups.some(({ id }) => id === config.primaryProfileId)
+      if (!runtime || !validPrimaryTarget) throw new Error('Выберите существующий профиль или группу VPN.')
       return { path: '/api/runtime/vpn', method: 'PUT', body: { enabled: runtime.vpn.enabled, profile: config.primaryProfileId } }
     }
 
@@ -1135,9 +1255,10 @@ export class HttpRouteHub implements RouteHubApi {
     const global = active.config.policies.find(({ id }) => id === GLOBAL_ID)
     const matched = local ? personal : global
     const rule = matched?.rules.find(({ name }) => name === decision.rule)
+    const groupIds = new Set(active.config.exitGroups.map(({ id }) => id))
     const configuredTarget = decision.configuredTarget ?? decision.target
-    const configured = fromTarget(configuredTarget)
-    const effective = fromTarget(decision.target)
+    const configured = fromTarget(configuredTarget, groupIds)
+    const effective = fromTarget(decision.target, groupIds)
     const label = actionLabel(decision.target, active.config)
     const ip = query.target.includes(':') || /^(?:\d+\.){3}\d+$/.test(query.target)
     const family = (query.resolvedIp ?? query.target).includes(':') ? 'v6' : 'v4'
@@ -1555,6 +1676,78 @@ export class HttpRouteHub implements RouteHubApi {
 
   async exportBackup(scope: 'rules' | 'configuration', deviceMAC?: string): Promise<Blob> {
     return (await request('/api/backup', 'POST', { scope, ...(deviceMAC ? { deviceMAC } : {}) })).blob()
+  }
+
+  async exportEncryptedBackup(req: EncryptedBackupExportRequest): Promise<Blob> {
+    return (await request('/api/backup/export', 'POST', req)).blob()
+  }
+
+  async restoreEncryptedBackup(req: EncryptedBackupRestoreRequest): Promise<EncryptedBackupRestoreResult> {
+    let baseRevision = req.baseRevision
+    const numericRev = /^\d+$/.test(baseRevision) ? Number(baseRevision) : NaN
+    if (!baseRevision || Number.isInteger(numericRev)) {
+      const remembered = Number.isInteger(numericRev) ? this.recent.get(numericRev)?.planRevision : undefined
+      baseRevision = remembered ?? (await this.readConfig(false, false)).plan.revision
+    }
+    const result = await json<EncryptedBackupRestoreResult>('/api/backup/restore', 'POST', {
+      ...req,
+      baseRevision,
+    })
+    if (!req.dryRun && result.ok) {
+      this.cacheUntil = 0
+      this.lastApply = undefined
+      this.publish('config', 'runtime', 'topology', 'capabilities', 'events')
+    }
+    return result
+  }
+
+  async getAlertSettings(): Promise<AlertSettings> {
+    const raw = await json<RawAlertPublicView>('/api/panel/alerts')
+    return normalizeAlertSettings(raw)
+  }
+
+  async saveAlertSettings(patch: AlertSettings): Promise<AlertSettings> {
+    const cooldownSec = Math.max(60, Math.min(3600, Math.round(patch.cooldownSec || 300)))
+    const body = {
+      enabled: Boolean(patch.enabled),
+      cooldownSec,
+      telegram: {
+        enabled: Boolean(patch.telegram.enabled),
+        chatId: patch.telegram.chatId.trim(),
+        ...(patch.telegram.botToken === ''
+          ? { clearBotToken: true }
+          : patch.telegram.botToken?.trim()
+            ? { botToken: patch.telegram.botToken.trim(), clearBotToken: false }
+            : { clearBotToken: false }),
+      },
+      webhook: {
+        enabled: Boolean(patch.webhook.enabled),
+        url: patch.webhook.url.trim(),
+        ...(patch.webhook.secret === ''
+          ? { clearSecret: true }
+          : patch.webhook.secret?.trim()
+            ? { secret: patch.webhook.secret.trim(), clearSecret: false }
+            : { clearSecret: false }),
+      },
+      events: {
+        vpnDown: Boolean(patch.events.vpnDown),
+        vpnRecovered: Boolean(patch.events.vpnRecovered),
+        failover: Boolean(patch.events.failover),
+        xrayCrash: Boolean(patch.events.xrayCrash),
+        conntrackHigh: Boolean(patch.events.conntrackHigh),
+        tempHigh: Boolean(patch.events.tempHigh),
+        updateAvailable: Boolean(patch.events.updateAvailable),
+      },
+    }
+    const raw = await json<RawAlertPublicView>('/api/panel/alerts', 'PUT', body)
+    this.publish('events')
+    return normalizeAlertSettings(raw)
+  }
+
+  async testAlertSettings(): Promise<AlertTestResult> {
+    const result = await json<AlertTestResult>('/api/panel/alerts/test', 'POST', {})
+    this.publish('events')
+    return result
   }
 
   async checkBoot(): Promise<{ id: string; status: string; message: string }[]> {

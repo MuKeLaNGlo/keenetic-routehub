@@ -3,19 +3,155 @@
 PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 077
-root=/storage/routehub
-config=$root/opt/etc/routehub/config.json
+root=${ROUTEHUB_INTERNAL_ROOT:-/storage/routehub}
+etc=$root/opt/etc/routehub
+
+# Slurped, brace- and string-aware BusyBox awk JSON check.
+# Mode "runtime": true if boot.{vpn,zapretYouTube,zapretDiscord} == true.
+# Mode "dns":     true if top-level lan == true.
+json_boot_flag_enabled() {
+    jbf_mode="$1"
+    jbf_file="$2"
+    [ -r "$jbf_file" ] || return 1
+    awk -v mode="$jbf_mode" '
+        BEGIN { buf = "" }
+        { gsub(/\r/, ""); buf = buf $0 "\n" }
+        END {
+            n = length(buf)
+            i = 1
+            depth = 0
+            in_str = 0
+            esc = 0
+            str_val = ""
+            pending_key = ""
+            expect_val = 0
+            found = 0
+
+            while (i <= n && !found) {
+                c = substr(buf, i, 1)
+                if (in_str) {
+                    if (esc) {
+                        str_val = str_val c
+                        esc = 0
+                    } else if (c == "\\") {
+                        esc = 1
+                    } else if (c == "\"") {
+                        in_str = 0
+                        if (!expect_val && depth >= 1 && kind[depth] == "obj") {
+                            pending_key = str_val
+                        } else if (expect_val) {
+                            expect_val = 0
+                            pending_key = ""
+                        }
+                        str_val = ""
+                    } else {
+                        str_val = str_val c
+                    }
+                    i++
+                    continue
+                }
+
+                if (c == " " || c == "\t" || c == "\n") {
+                    i++
+                    continue
+                }
+                if (c == "\"") {
+                    in_str = 1
+                    str_val = ""
+                    i++
+                    continue
+                }
+                if (c == ":") {
+                    if (depth >= 1 && kind[depth] == "obj") {
+                        expect_val = 1
+                    }
+                    i++
+                    continue
+                }
+                if (c == ",") {
+                    expect_val = 0
+                    pending_key = ""
+                    i++
+                    continue
+                }
+                if (c == "{") {
+                    depth++
+                    kind[depth] = "obj"
+                    obj_key[depth] = expect_val ? pending_key : ""
+                    expect_val = 0
+                    pending_key = ""
+                    i++
+                    continue
+                }
+                if (c == "[") {
+                    depth++
+                    kind[depth] = "arr"
+                    obj_key[depth] = ""
+                    expect_val = 0
+                    pending_key = ""
+                    i++
+                    continue
+                }
+                if (c == "}" || c == "]") {
+                    if (depth > 0) depth--
+                    expect_val = 0
+                    pending_key = ""
+                    i++
+                    continue
+                }
+
+                # Bare literal (true/false/null/number)
+                j = i
+                while (j <= n) {
+                    ch = substr(buf, j, 1)
+                    if (ch ~ /[A-Za-z0-9_.+-]/) {
+                        j++
+                    } else {
+                        break
+                    }
+                }
+                tok = substr(buf, i, j - i)
+                if (expect_val && tok == "true") {
+                    if (mode == "runtime" && depth == 2 && kind[1] == "obj" && kind[2] == "obj" && obj_key[2] == "boot") {
+                        if (pending_key == "vpn" || pending_key == "zapretYouTube" || pending_key == "zapretDiscord") {
+                            found = 1
+                        }
+                    } else if (mode == "dns" && depth == 1 && kind[1] == "obj" && pending_key == "lan") {
+                        found = 1
+                    }
+                }
+                expect_val = 0
+                pending_key = ""
+                i = (j > i) ? j : i + 1
+            }
+            exit !found
+        }
+    ' "$jbf_file" 2>/dev/null
+}
+
+should_autostart() {
+    [ -f "$etc/autostart" ] && return 0
+    json_boot_flag_enabled runtime "$etc/runtime.json" && return 0
+    json_boot_flag_enabled dns "$etc/dns.json" && return 0
+    return 1
+}
 
 case "${1:-}" in
+    check)
+        if should_autostart; then
+            printf 'enabled\n'
+            exit 0
+        fi
+        exit 1
+        ;;
     start)
-        [ -r "$root/opt/etc/routehub/runtime.json" ] || exit 0
-        binary=$(mktemp /tmp/routehub-boot.XXXXXX) || exit 1
-        trap 'rm -f "$binary"' EXIT
-        cp "$root/opt/sbin/routehub" "$binary" && chmod 0700 "$binary" || exit 1
-        enabled=$("$binary" boot-enabled -config "$config") || exit 1
-        if [ "$enabled" = enabled ]; then sh "$root/service.sh" start; fi
+        if should_autostart && [ -r "$root/service.sh" ]; then
+            sh "$root/service.sh" start
+        fi
         ;;
     stop)
-        if [ -r "$root/service.sh" ]; then sh "$root/service.sh" stop; fi
+        if [ -r "$root/service.sh" ]; then
+            sh "$root/service.sh" stop
+        fi
         ;;
 esac

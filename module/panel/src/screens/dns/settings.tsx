@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { ArrowRight, Plus, RefreshCw, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/api'
-import type { DnsPolicy, DnsRewrite, DnsRewriteMatch } from '@/api/contract'
+import type { DnsPolicy, DnsRewrite, DnsRewriteMatch, Ipv6DnsMode, Ipv6GuardMode } from '@/api/contract'
 import { isDemo } from '@/api/mode'
 import { Input } from '@/components/ui/input'
 import { SavingSwitch } from '@/components/ui/switch'
@@ -345,16 +345,31 @@ function RewritesEditor({
   )
 }
 
+const IPV6_GUARD_OPTIONS: { value: Ipv6GuardMode; label: string; hint: string }[] = [
+  { value: 'off', label: 'Выключена', hint: 'AAAA-записи возвращаются без изменений.' },
+  { value: 'vpn-only', label: 'Для VPN-доменов (рекомендуется)', hint: 'Скрывает AAAA для доменов, идущих через VPN, чтобы трафик не утекал по IPv6 провайдера.' },
+  { value: 'all-external', label: 'Для всех внешних', hint: 'Скрывает AAAA для всех внешних доменов, оставляя локальные и Rewrites.' },
+]
+
+const IPV6_DNS_MODE_META: Record<Ipv6DnsMode, { label: string; tone: 'ok' | 'warn' | 'muted' }> = {
+  nat6: { label: 'IPv6 DNS: перехват (NAT6)', tone: 'ok' },
+  reject6: { label: 'IPv6 DNS: блокировка (REJECT6)', tone: 'warn' },
+  unavailable: { label: 'IPv6 DNS: недоступен', tone: 'muted' },
+}
+
 export function PolicySettings({ policy, compact = false, disabled = false }: { policy: DnsPolicy; compact?: boolean; disabled?: boolean }) {
   const { edit } = useDraft()
   const canWrite = useCanWrite()
   const { data: caps } = useCaps()
   const runtime = useRuntime()
   const [savingList, setSavingList] = useState(false)
+  const [savingIpv6Guard, setSavingIpv6Guard] = useState(false)
   const [refreshingBlocklist, setRefreshingBlocklist] = useState(false)
   const editable = canWrite && policy.managed && !disabled
   const dnsLAN = caps?.features?.dnsLAN
   const lanChecked = policy.lan ?? false
+  const ipv6Guard: Ipv6GuardMode = policy.ipv6Guard ?? 'off'
+  const ipv6DnsMode = runtime.data?.dns[policy.id]?.ipv6DnsMode
   const filteringEnabled = policy.filteringEnabled ?? policy.blocklists.length > 0
   const blocklist = runtime.data?.dns[policy.id]?.blocklist
   const blocklistBusy = refreshingBlocklist || Boolean(blocklist?.refreshing)
@@ -414,6 +429,43 @@ export function PolicySettings({ policy, compact = false, disabled = false }: { 
         checked={policy.cache}
         onChange={(on) => mutate(on ? 'кэш включён' : 'кэш выключен', (target) => { target.cache = on })}
       />
+      <div className={cn('space-y-2 bg-card', compact ? 'px-3.5 py-2.5' : 'px-4 py-3')}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-[13px] font-medium">Защита от утечек IPv6 (Leak Guard)</div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {ipv6DnsMode && (
+              <StatusBadge tone={IPV6_DNS_MODE_META[ipv6DnsMode].tone} className="h-5 px-2 text-[10.5px]">
+                {IPV6_DNS_MODE_META[ipv6DnsMode].label}
+              </StatusBadge>
+            )}
+            {savingIpv6Guard && <span role="status" className="text-xs text-muted-foreground">Сохраняем…</span>}
+          </div>
+        </div>
+        <p className="text-[12px] leading-relaxed text-muted-foreground">
+          {IPV6_GUARD_OPTIONS.find((opt) => opt.value === ipv6Guard)?.hint}
+        </p>
+        <SimpleSelect
+          aria-label="Защита от утечек IPv6 (Leak Guard)"
+          value={ipv6Guard}
+          disabled={!editable || savingIpv6Guard}
+          className="w-full"
+          options={IPV6_GUARD_OPTIONS}
+          onChange={async (value) => {
+            const next = value as Ipv6GuardMode
+            if (next === ipv6Guard) return
+            setSavingIpv6Guard(true)
+            try {
+              const label = IPV6_GUARD_OPTIONS.find((opt) => opt.value === next)?.label ?? next
+              await mutate(`защита IPv6: ${label}`, (target) => {
+                if (next === 'off') delete target.ipv6Guard
+                else target.ipv6Guard = next
+              })
+            } finally {
+              setSavingIpv6Guard(false)
+            }
+          }}
+        />
+      </div>
       {compact && (
         <ToggleRow
           compact

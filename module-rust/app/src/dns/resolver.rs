@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
     time::{Duration, Instant},
 };
 
@@ -11,10 +11,15 @@ use hickory_proto::{
     op::{Message, MessageType, OpCode, Query, ResponseCode},
     rr::{
         DNSClass, Name, RData, Record, RecordType,
-        rdata::{A, AAAA, opt::EdnsCode},
+        rdata::{
+            A, AAAA, HTTPS, SVCB,
+            opt::EdnsCode,
+            svcb::{SvcParamKey, SvcParamValue},
+        },
     },
 };
 use ipnet::IpNet;
+use routehub_policy::{Destination as PolicyDestination, Plan as PolicyPlan};
 use serde::Serialize;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -26,7 +31,13 @@ use tokio_rustls::{
     rustls::{ClientConfig, RootCertStore, crypto::ring, pki_types::ServerName, version},
 };
 
-use super::settings::{Blocklist, RewriteMatch, Settings, canonical_name};
+use super::settings::{Blocklist, Ipv6GuardMode, RewriteMatch, Settings, canonical_name};
+
+#[derive(Clone)]
+pub struct LivePolicy {
+    pub policy_gen: u64,
+    pub policy: Arc<PolicyPlan>,
+}
 
 const WIRE_LIMIT: usize = u16::MAX as usize;
 const CACHE_LIMIT: usize = 1024;
@@ -222,6 +233,115 @@ fn first_answer_ip(message: &Message) -> Option<String> {
         }
     }
     None
+}
+
+fn build_nodata_reply(request: &Message, question: &Query) -> Message {
+    let mut reply = Message::new(
+        request.metadata.id,
+        MessageType::Response,
+        request.metadata.op_code,
+    );
+    reply.metadata.recursion_desired = request.metadata.recursion_desired;
+    reply.metadata.recursion_available = true;
+    reply.metadata.response_code = ResponseCode::NoError;
+    reply.queries.push(question.clone());
+    reply
+}
+
+fn is_rrsig_covering(record: &Record, covered_types: &[RecordType]) -> bool {
+    if record.record_type() != RecordType::RRSIG {
+        return false;
+    }
+    match &record.data {
+        RData::Unknown { rdata, .. } => {
+            let bytes = &rdata.anything;
+            if bytes.len() < 2 {
+                return true;
+            }
+            let covered = RecordType::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+            covered_types.contains(&covered)
+        }
+        _ => true,
+    }
+}
+
+fn strip_svcb_ipv6_hint(svcb: &SVCB) -> Option<SVCB> {
+    let has_v6 = svcb.svc_params.iter().any(|(key, val)| {
+        *key == SvcParamKey::Ipv6Hint || matches!(val, SvcParamValue::Ipv6Hint(_))
+    });
+    if !has_v6 {
+        return None;
+    }
+    let filtered = svcb
+        .svc_params
+        .iter()
+        .filter(|(key, val)| {
+            *key != SvcParamKey::Ipv6Hint && !matches!(val, SvcParamValue::Ipv6Hint(_))
+        })
+        .cloned()
+        .collect();
+    Some(SVCB::new(
+        svcb.svc_priority,
+        svcb.target_name.clone(),
+        filtered,
+    ))
+}
+
+/// Strip `SvcParamValue::Ipv6Hint` from `HTTPS` (Type 65) records and remove
+/// `AAAA` glue in `additionals`. Whenever any record is modified, drop matching
+/// `RRSIG` records and clear the `AD` flag so DNSSEC validators never `SERVFAIL`.
+pub(super) fn strip_https_ipv6_hints(reply: &mut Message) -> bool {
+    let mut stripped_https = false;
+    let mut stripped_aaaa = false;
+
+    for record in reply.answers.iter_mut().chain(reply.additionals.iter_mut()) {
+        match &record.data {
+            RData::HTTPS(https) => {
+                if let Some(updated) = strip_svcb_ipv6_hint(&https.0) {
+                    record.data = RData::HTTPS(HTTPS(updated));
+                    stripped_https = true;
+                }
+            }
+            RData::SVCB(svcb) => {
+                if let Some(updated) = strip_svcb_ipv6_hint(svcb) {
+                    record.data = RData::SVCB(updated);
+                    stripped_https = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let before_add = reply.additionals.len();
+    reply
+        .additionals
+        .retain(|record| !matches!(record.data, RData::AAAA(_)));
+    if reply.additionals.len() != before_add {
+        stripped_aaaa = true;
+    }
+
+    if stripped_https || stripped_aaaa {
+        let mut drop_types = Vec::new();
+        if stripped_https {
+            drop_types.push(RecordType::HTTPS);
+            drop_types.push(RecordType::SVCB);
+        }
+        if stripped_aaaa {
+            drop_types.push(RecordType::AAAA);
+        }
+        reply
+            .answers
+            .retain(|record| !is_rrsig_covering(record, &drop_types));
+        reply
+            .authorities
+            .retain(|record| !is_rrsig_covering(record, &drop_types));
+        reply
+            .additionals
+            .retain(|record| !is_rrsig_covering(record, &drop_types));
+        reply.metadata.authentic_data = false;
+        return true;
+    }
+    false
 }
 
 fn build_rewrite_reply(request: &Message, question: &Query, ip: IpAddr) -> Message {
@@ -820,6 +940,7 @@ pub struct Resolver {
     cache: Mutex<Cache>,
     health: Mutex<HealthTracker>,
     query_log: Arc<Mutex<DnsQueryLog>>,
+    live_policy: Arc<RwLock<Option<LivePolicy>>>,
 }
 
 impl Resolver {
@@ -828,6 +949,7 @@ impl Resolver {
         blocklist: Arc<Blocklist>,
         native: Option<SocketAddr>,
         query_log: Arc<Mutex<DnsQueryLog>>,
+        live_policy: Arc<RwLock<Option<LivePolicy>>>,
     ) -> Self {
         let rewrites = settings
             .rewrites
@@ -850,6 +972,43 @@ impl Resolver {
             cache: Mutex::new(Cache::default()),
             health: Mutex::new(HealthTracker::default()),
             query_log,
+            live_policy,
+        }
+    }
+
+    fn should_suppress_ipv6(&self, name: &str, client: Option<IpAddr>) -> bool {
+        if self.settings.ipv6_guard.is_off() || native_name(name) {
+            return false;
+        }
+        match self.settings.ipv6_guard {
+            Ipv6GuardMode::Off => false,
+            Ipv6GuardMode::AllExternal => true,
+            Ipv6GuardMode::VpnOnly => {
+                let guard = self
+                    .live_policy
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(live) = guard.as_ref() else {
+                    return false;
+                };
+                let client_ip = match client {
+                    Some(IpAddr::V4(v4)) => v4.to_string(),
+                    _ => String::new(),
+                };
+                let destination = PolicyDestination {
+                    host: name.to_owned(),
+                    network: "tcp".into(),
+                    port: 443,
+                    client_ip,
+                    ..Default::default()
+                };
+                live.policy.evaluate(&destination).is_ok_and(|decision| {
+                    !matches!(
+                        decision.target.as_str(),
+                        "direct" | "zapret" | "@block" | ""
+                    )
+                })
+            }
         }
     }
 
@@ -1014,6 +1173,24 @@ impl Resolver {
             self.log_query(client, &name, &qtype, "blocked", started, None, None);
             return error_reply(request, ResponseCode::NXDomain);
         }
+        // Critic B2 & H2: Evaluate IPv6 guard strictly AFTER match_rewrite, native_name,
+        // and blocked, and BEFORE cache lookup for AAAA so per-client policy in vpn-only
+        // mode never poisons cache between devices.
+        let suppress_v6 = matches!(question.query_type(), RecordType::AAAA | RecordType::HTTPS)
+            && self.should_suppress_ipv6(&name, client);
+        if question.query_type() == RecordType::AAAA && suppress_v6 {
+            let reply = build_nodata_reply(request, question);
+            self.log_query(
+                client,
+                &name,
+                &qtype,
+                "aaaa-suppressed",
+                started,
+                None,
+                None,
+            );
+            return reply;
+        }
         let has_ecs = request.edns.as_ref().is_some_and(|edns| {
             edns.options()
                 .as_ref()
@@ -1031,12 +1208,15 @@ impl Resolver {
             checking: request.metadata.checking_disabled,
         };
         if use_cache
-            && let Some(answer) =
+            && let Some(mut answer) =
                 self.cache
                     .lock()
                     .expect("DNS cache")
                     .get(&key, request, Instant::now())
         {
+            if question.query_type() == RecordType::HTTPS && suppress_v6 {
+                strip_https_ipv6_hints(&mut answer);
+            }
             let first_ip = first_answer_ip(&answer);
             self.log_query(client, &name, &qtype, "cached", started, None, first_ip);
             return answer;
@@ -1137,7 +1317,11 @@ impl Resolver {
                     .expect("DNS cache")
                     .insert(key, &answer, Instant::now());
             }
-            let first_ip = first_answer_ip(&answer);
+            let mut reply = answer;
+            if question.query_type() == RecordType::HTTPS && suppress_v6 {
+                strip_https_ipv6_hints(&mut reply);
+            }
+            let first_ip = first_answer_ip(&reply);
             self.log_query(
                 client,
                 &name,
@@ -1147,7 +1331,7 @@ impl Resolver {
                 Some(endpoint.to_owned()),
                 first_ip,
             );
-            return answer;
+            return reply;
         }
         self.health.lock().expect("DNS health").active = ActiveUpstream::None;
         self.log_query(client, &name, &qtype, "error", started, None, None);
@@ -1346,6 +1530,7 @@ mod tests {
             Arc::default(),
             None,
             Arc::new(Mutex::new(DnsQueryLog::default())),
+            Arc::default(),
         );
         let exchange = Exchange::new().unwrap();
 
@@ -1437,6 +1622,7 @@ mod tests {
             Arc::default(),
             None,
             Arc::new(Mutex::new(DnsQueryLog::default())),
+            Arc::default(),
         );
         let exchange = Exchange::new().unwrap();
 
@@ -1593,6 +1779,7 @@ mod tests {
             blocklist,
             Some("127.0.0.1:53".parse().unwrap()),
             Arc::clone(&query_log),
+            Arc::default(),
         );
         let exchange = Exchange::new().unwrap();
 
@@ -1703,5 +1890,259 @@ mod tests {
         assert_eq!(snap.entries[6].domain, "nas.homelab.lan");
         assert_eq!(snap.entries[6].answer.as_deref(), Some("192.168.1.50"));
         assert_eq!(snap.entries[6].client, "192.168.1.77");
+    }
+
+    #[tokio::test]
+    async fn ipv6_guard_suppresses_aaaa_and_strips_https_ipv6hint_rrsig_and_ad_without_cache_poisoning()
+     {
+        use super::super::settings::DnsRewrite;
+        use hickory_proto::rr::rdata::{NULL, svcb::IpHint};
+        use routehub_policy::{Config as PolicyConfig, Device as PolicyDevice, Options};
+
+        // Compile a policy where Device A (192.168.1.10) routes example.org via VPN,
+        // while Device B (192.168.1.20) routes example.org direct.
+        let mut options = Options {
+            lan: Some("192.168.1.0/24".parse().unwrap()),
+            ..Default::default()
+        };
+        options.targets.insert("vpn-1".into(), "vless".into());
+        let policy = Arc::new(
+            routehub_policy::compile(
+                &PolicyConfig {
+                    default_target: "direct".into(),
+                    rules: vec![],
+                    devices: vec![
+                        PolicyDevice {
+                            mac: "aa:bb:cc:dd:ee:01".into(),
+                            addresses: vec!["192.168.1.10".into()],
+                            mode: "override".into(),
+                            default_target: "vpn-1".into(),
+                            ..Default::default()
+                        },
+                        PolicyDevice {
+                            mac: "aa:bb:cc:dd:ee:02".into(),
+                            addresses: vec!["192.168.1.20".into()],
+                            mode: "override".into(),
+                            default_target: "direct".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    named_sets: vec![],
+                },
+                &options,
+            )
+            .unwrap(),
+        );
+
+        let udp_up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = udp_up.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok((len, src)) = udp_up.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..len]).unwrap();
+                let q = &req.queries[0];
+                let mut reply = error_reply(&req, ResponseCode::NoError);
+                reply.metadata.authentic_data = true;
+                match q.query_type() {
+                    RecordType::AAAA => {
+                        reply.answers.push(Record::from_rdata(
+                            q.name().clone(),
+                            120,
+                            RData::AAAA(AAAA("2606:2800:220:1::1".parse().unwrap())),
+                        ));
+                    }
+                    RecordType::HTTPS => {
+                        let svcb = SVCB::new(
+                            1,
+                            Name::root(),
+                            vec![
+                                (
+                                    SvcParamKey::Ipv4Hint,
+                                    SvcParamValue::Ipv4Hint(IpHint(vec![A(Ipv4Addr::new(
+                                        93, 184, 216, 34,
+                                    ))])),
+                                ),
+                                (
+                                    SvcParamKey::Ipv6Hint,
+                                    SvcParamValue::Ipv6Hint(IpHint(vec![AAAA(
+                                        "2606:2800:220:1::1".parse().unwrap(),
+                                    )])),
+                                ),
+                            ],
+                        );
+                        reply.answers.push(Record::from_rdata(
+                            q.name().clone(),
+                            120,
+                            RData::HTTPS(HTTPS(svcb)),
+                        ));
+                        // Synthetic RRSIG covering RecordType::HTTPS (type code 65 = 0x0041)
+                        let mut sig_wire = vec![0x00, 0x41];
+                        sig_wire.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+                        reply.answers.push(Record::from_rdata(
+                            q.name().clone(),
+                            120,
+                            RData::Unknown {
+                                code: RecordType::RRSIG,
+                                rdata: NULL::with(sig_wire),
+                            },
+                        ));
+                    }
+                    _ => {}
+                }
+                udp_up.send_to(&reply.to_vec().unwrap(), src).await.unwrap();
+            }
+        });
+
+        let settings = Settings {
+            protocol: "plain".into(),
+            primary: upstream_addr.to_string(),
+            secondary: String::new(),
+            cache: true,
+            adblock: false,
+            rewrites: vec![DnsRewrite {
+                domain: "nas6.example.org".into(),
+                match_mode: RewriteMatch::Exact,
+                ip: "fd00::99".into(),
+            }],
+            ipv6_guard: Ipv6GuardMode::VpnOnly,
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+
+        let query_log = Arc::new(Mutex::new(DnsQueryLog::default()));
+        let live_policy = Arc::new(RwLock::new(Some(LivePolicy {
+            policy_gen: 1,
+            policy,
+        })));
+        let resolver = Resolver::new(
+            settings,
+            Arc::default(),
+            None,
+            Arc::clone(&query_log),
+            live_policy,
+        );
+        let exchange = Exchange::new().unwrap();
+
+        let make_query = |domain: &str, qtype: RecordType| {
+            let mut req = test_query().unwrap();
+            req.queries[0] = Query::query(Name::from_ascii(domain).unwrap(), qtype);
+            req
+        };
+        let dev_a: IpAddr = "192.168.1.10".parse().unwrap(); // VPN
+        let dev_b: IpAddr = "192.168.1.20".parse().unwrap(); // direct
+
+        // 1. Device B (direct) queries AAAA -> allowed and cached.
+        let r_b_aaaa = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("example.org.", RecordType::AAAA),
+                Some(dev_b),
+            )
+            .await;
+        assert_eq!(r_b_aaaa.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(r_b_aaaa.answers.len(), 1);
+
+        // 2. Device A (VPN) queries AAAA for SAME domain -> MUST NOT get Device B's cached AAAA!
+        let r_a_aaaa = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("example.org.", RecordType::AAAA),
+                Some(dev_a),
+            )
+            .await;
+        assert_eq!(r_a_aaaa.metadata.response_code, ResponseCode::NoError);
+        assert!(
+            r_a_aaaa.answers.is_empty(),
+            "VPN device must receive synthetic NODATA for AAAA"
+        );
+        let log_snap = query_log.lock().unwrap().snapshot(false, None, None, 10);
+        assert_eq!(log_snap.entries[0].outcome, "aaaa-suppressed");
+
+        // 3. IPv6 rewrite is preserved even for Device A (evaluated BEFORE IPv6 guard).
+        let r_a_rw = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("nas6.example.org.", RecordType::AAAA),
+                Some(dev_a),
+            )
+            .await;
+        assert_eq!(r_a_rw.answers.len(), 1);
+        assert_eq!(
+            r_a_rw.answers[0].data,
+            RData::AAAA(AAAA("fd00::99".parse().unwrap()))
+        );
+
+        // 4. Device A queries HTTPS (Type 65) -> ipv6hint stripped, RRSIG dropped, AD cleared!
+        let r_a_https = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("example.org.", RecordType::HTTPS),
+                Some(dev_a),
+            )
+            .await;
+        assert!(
+            !r_a_https.metadata.authentic_data,
+            "AD flag must be cleared"
+        );
+        assert!(
+            r_a_https
+                .answers
+                .iter()
+                .all(|r| r.record_type() != RecordType::RRSIG),
+            "RRSIG covering HTTPS must be dropped"
+        );
+        let RData::HTTPS(https_a) = &r_a_https.answers[0].data else {
+            panic!("expected HTTPS record");
+        };
+        assert!(
+            https_a
+                .0
+                .svc_params
+                .iter()
+                .any(|(k, _)| *k == SvcParamKey::Ipv4Hint),
+            "ipv4hint must be preserved"
+        );
+        assert!(
+            https_a
+                .0
+                .svc_params
+                .iter()
+                .all(|(k, _)| *k != SvcParamKey::Ipv6Hint),
+            "ipv6hint must be stripped for VPN client"
+        );
+
+        // 5. Device B (direct) queries HTTPS (hits cache!) -> MUST still see intact ipv6hint, RRSIG, and AD!
+        let r_b_https = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("example.org.", RecordType::HTTPS),
+                Some(dev_b),
+            )
+            .await;
+        assert!(
+            r_b_https.metadata.authentic_data,
+            "direct client must keep AD=true from unmodified cache"
+        );
+        assert!(
+            r_b_https
+                .answers
+                .iter()
+                .any(|r| r.record_type() == RecordType::RRSIG),
+            "direct client must keep RRSIG from unmodified cache"
+        );
+        let RData::HTTPS(https_b) = &r_b_https.answers[0].data else {
+            panic!("expected HTTPS record");
+        };
+        assert!(
+            https_b
+                .0
+                .svc_params
+                .iter()
+                .any(|(k, _)| *k == SvcParamKey::Ipv6Hint),
+            "direct client must keep ipv6hint"
+        );
+
+        upstream.abort();
     }
 }

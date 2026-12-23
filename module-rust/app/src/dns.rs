@@ -31,8 +31,8 @@ use tokio::{
 };
 use url::Url;
 
-pub use self::resolver::{DnsLogSnapshot, DnsQueryLog};
-pub use self::settings::{SETTINGS_LIMIT, Settings};
+pub use self::resolver::{DnsLogSnapshot, DnsQueryLog, LivePolicy};
+pub use self::settings::{Ipv6GuardMode, SETTINGS_LIMIT, Settings};
 use self::{
     resolver::{
         Exchange, Resolver, ResolverStatus, error_reply, has_answer, parse_plain_target, plain,
@@ -251,6 +251,10 @@ pub struct Overview {
     blocklist_refreshing: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'static str>,
+    #[serde(skip_serializing_if = "Ipv6GuardMode::is_off")]
+    ipv6_guard_mode: Ipv6GuardMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ipv6_dns_mode: Option<String>,
     #[serde(flatten)]
     status: ResolverStatus,
 }
@@ -329,7 +333,7 @@ impl LanDns {
         SocketAddr::new(self.listen.ip(), 53)
     }
 
-    async fn apply(&self, enabled: bool) -> Result<()> {
+    async fn apply(&self, enabled: bool, ipv6_guard: Ipv6GuardMode) -> Result<()> {
         let mut command = Command::new(&self.helper);
         command
             .kill_on_drop(true)
@@ -344,6 +348,9 @@ impl LanDns {
                 .arg(self.listen.ip().to_string())
                 .arg(self.listen.port().to_string())
                 .arg(std::process::id().to_string());
+            if !ipv6_guard.is_off() {
+                command.arg(ipv6_guard.as_str());
+            }
         } else {
             command.arg("stop");
         }
@@ -358,6 +365,25 @@ impl LanDns {
             bail!("DNS helper returned {}: {detail}", output.status);
         }
         Ok(())
+    }
+
+    async fn ipv6_probe(&self) -> String {
+        let mut command = Command::new(&self.helper);
+        command
+            .kill_on_drop(true)
+            .arg("ipv6-probe")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        match timeout(Duration::from_secs(2), command.output()).await {
+            Ok(Ok(output)) if output.status.success() => {
+                match String::from_utf8_lossy(&output.stdout).trim() {
+                    "nat6" => "nat6".into(),
+                    "reject6" => "reject6".into(),
+                    _ => "unavailable".into(),
+                }
+            }
+            _ => "unavailable".into(),
+        }
     }
 
     async fn active(&self) -> bool {
@@ -381,6 +407,7 @@ struct Core {
     resolver: RwLock<Arc<Resolver>>,
     exchange: Exchange,
     query_log: Arc<std::sync::Mutex<DnsQueryLog>>,
+    live_policy: Arc<RwLock<Option<LivePolicy>>>,
 }
 
 impl Core {
@@ -435,6 +462,7 @@ pub struct DnsControl {
     blocklist_refreshing: Arc<AtomicBool>,
     blocklist_runtime: Arc<RwLock<BlocklistRuntime>>,
     health: Option<Arc<Health>>,
+    ipv6_dns_mode: RwLock<Option<String>>,
     probes: Semaphore,
     listeners: Vec<JoinHandle<()>>,
 }
@@ -459,16 +487,20 @@ impl DnsControl {
         })
         .await?;
         let enable_lan = settings.lan;
+        let initial_ipv6_guard = settings.ipv6_guard;
         let query_log = Arc::new(std::sync::Mutex::new(DnsQueryLog::default()));
+        let live_policy = Arc::new(RwLock::new(None));
         let core = Arc::new(Core {
             resolver: RwLock::new(Arc::new(Resolver::new(
                 settings,
                 blocklist,
                 None,
                 Arc::clone(&query_log),
+                Arc::clone(&live_policy),
             ))),
             exchange: Exchange::new()?,
             query_log,
+            live_policy,
         });
         let mut control = Self {
             path,
@@ -484,6 +516,7 @@ impl DnsControl {
             blocklist_refreshing: Arc::new(AtomicBool::new(false)),
             blocklist_runtime: Arc::new(RwLock::new(bl_runtime)),
             health,
+            ipv6_dns_mode: RwLock::new(None),
             probes: Semaphore::new(2),
             listeners: Vec::new(),
         };
@@ -505,15 +538,17 @@ impl DnsControl {
                     Arc::clone(&previous.blocklist),
                     Some(lan.native()),
                     Arc::clone(&control.core.query_log),
+                    Arc::clone(&control.core.live_policy),
                 ));
                 control.lan = Some(Arc::new(lan));
+                control.refresh_ipv6_probe().await;
                 if enable_lan {
                     let fast_handoff = handoff_lan_active
                         && control.lan.as_ref().is_some_and(|l| l.helper.is_file());
                     if fast_handoff && control.lan.as_ref().unwrap().active().await {
                         // SIGUSR2 handoff: adopt live LAN DNS redirect immediately so
                         // `routehub-dns watch` sees the new PID without waiting on upstream probes.
-                        if control.apply_lan(true).await.is_err() {
+                        if control.apply_lan(true, initial_ipv6_guard).await.is_err() {
                             control.lan_start_failed.store(true, Ordering::Release);
                         }
                     } else {
@@ -521,15 +556,17 @@ impl DnsControl {
                             probe_upstream_health(&control.core.exchange, &previous.settings).await;
                         let upstream_ok = health.any_ok();
                         control.core.resolver().seed_health(health);
-                        if !upstream_ok || control.apply_lan(true).await.is_err() {
+                        if !upstream_ok
+                            || control.apply_lan(true, initial_ipv6_guard).await.is_err()
+                        {
                             control.lan_start_failed.store(true, Ordering::Release);
                         }
                     }
                 } else {
-                    let _ = control.apply_lan(false).await;
+                    let _ = control.apply_lan(false, Ipv6GuardMode::Off).await;
                 }
             } else {
-                let _ = lan.apply(false).await;
+                let _ = lan.apply(false, Ipv6GuardMode::Off).await;
             }
         }
         if missing_list {
@@ -602,6 +639,110 @@ impl DnsControl {
         Ok(actual)
     }
 
+    async fn refresh_ipv6_probe(&self) {
+        let mode = match &self.lan {
+            Some(lan) => Some(lan.ipv6_probe().await),
+            None => None,
+        };
+        *self
+            .ipv6_dns_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+    }
+
+    pub fn update_policy(&self, policy: Arc<routehub_policy::Plan>) {
+        let mut guard = self
+            .core
+            .live_policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let policy_gen = guard
+            .as_ref()
+            .map_or(1, |entry| entry.policy_gen.wrapping_add(1));
+        *guard = Some(LivePolicy { policy_gen, policy });
+    }
+
+    pub fn current_settings(&self) -> Settings {
+        self.core.resolver().settings.clone()
+    }
+
+    pub fn trigger_blocklist_refresh(&self) {
+        self.spawn_blocklist_refresh_if_idle(true);
+    }
+
+    /// Restore DNS settings from an encrypted backup without hard-failing when
+    /// a HaGeZi blocklist file is not yet downloaded locally (triggers background fetch).
+    pub async fn restore_settings(&self, settings: Settings) -> Result<(), DnsError> {
+        let mut next = settings
+            .validate()
+            .map_err(|error| DnsError::new(400, error.to_string()))?;
+        self.check_not_self_listener(&next)?;
+        let _guard = self.updates.lock().await;
+        let current = self.core.resolver();
+        let was_lan = self.lan_active.load(Ordering::Acquire);
+        if next.lan && self.lan.is_none() {
+            next.lan = false;
+        }
+        let mut missing_list = false;
+        let (blocklist, next_bl_runtime) = if !next.adblock {
+            (Arc::default(), BlocklistRuntime::default())
+        } else {
+            let list_id = next.lists[0].clone();
+            let txt_path = blocklist_txt_path(&self.path, &list_id);
+            match read_list(txt_path).await {
+                Ok(list) => (list, BlocklistRuntime::from_disk(&self.path, &next)),
+                Err(_) => {
+                    missing_list = true;
+                    (
+                        Arc::default(),
+                        BlocklistRuntime {
+                            list_id,
+                            ..BlocklistRuntime::default()
+                        },
+                    )
+                }
+            }
+        };
+
+        let mut pending = tempfile::Builder::new()
+            .prefix(".dns-plan-")
+            .tempfile_in(self.path.parent().unwrap_or(Path::new(".")))
+            .map_err(|_| DnsError::new(422, "не удалось записать настройки DNS"))?;
+        serde_json::to_writer(pending.as_file_mut(), &next)
+            .map_err(|_| DnsError::new(422, "не удалось записать настройки DNS"))?;
+        pending
+            .as_file()
+            .sync_all()
+            .map_err(|_| DnsError::new(422, "не удалось записать настройки DNS"))?;
+
+        if next.lan != was_lan || (next.lan && next.ipv6_guard != current.settings.ipv6_guard) {
+            self.apply_lan(next.lan, next.ipv6_guard).await?;
+        }
+        if pending.persist(&self.path).is_err() {
+            if next.lan != was_lan || next.ipv6_guard != current.settings.ipv6_guard {
+                let _ = self.apply_lan(was_lan, current.settings.ipv6_guard).await;
+            }
+            return Err(DnsError::new(422, "не удалось применить настройки DNS"));
+        }
+
+        *self.blocklist_runtime.write().expect("DNS blocklist state") = next_bl_runtime;
+        *self.boot_error.write().expect("DNS status") = missing_list.then_some(BOOT_LIST_ERROR);
+        let resolver = Resolver::new(
+            next,
+            blocklist,
+            current.native,
+            Arc::clone(&self.core.query_log),
+            Arc::clone(&self.core.live_policy),
+        );
+        resolver.copy_health_from(&current);
+        *self.core.resolver.write().expect("DNS resolver") = Arc::new(resolver);
+        drop(_guard);
+        if missing_list {
+            self.spawn_blocklist_refresh_if_idle(false);
+        }
+        Ok(())
+    }
+
     pub fn active_blocklist_id(&self) -> Option<String> {
         let resolver = self.core.resolver();
         resolver
@@ -669,6 +810,17 @@ impl DnsControl {
         } else {
             (None, None, None, None, false)
         };
+        let ipv6_guard_mode = resolver.settings.ipv6_guard;
+        let ipv6_dns_mode = if ipv6_guard_mode.is_off() {
+            None
+        } else {
+            let cached = self
+                .ipv6_dns_mode
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            Some(cached.unwrap_or_else(|| "unavailable".into()))
+        };
         Overview {
             settings: resolver.settings.clone(),
             enabled: self.listen.is_some() && !self.listener_error,
@@ -684,6 +836,8 @@ impl DnsControl {
             blocklist_error,
             blocklist_refreshing,
             error,
+            ipv6_guard_mode,
+            ipv6_dns_mode,
             status: resolver.status(),
         }
     }
@@ -714,9 +868,9 @@ impl DnsControl {
         Ok(self.snapshot().await)
     }
 
-    async fn apply_lan(&self, enabled: bool) -> Result<(), DnsError> {
+    async fn apply_lan(&self, enabled: bool, ipv6_guard: Ipv6GuardMode) -> Result<(), DnsError> {
         if let Some(lan) = &self.lan {
-            lan.apply(enabled).await.map_err(|error| {
+            lan.apply(enabled, ipv6_guard).await.map_err(|error| {
                 eprintln!("DNS LAN helper error: {error}");
                 DnsError::new(
                     422,
@@ -736,6 +890,7 @@ impl DnsControl {
         if enabled {
             self.lan_start_failed.store(false, Ordering::Release);
         }
+        self.refresh_ipv6_probe().await;
         Ok(())
     }
 
@@ -863,17 +1018,20 @@ impl DnsControl {
         {
             live_lan = lan.active().await;
         }
-        if next.lan != was_lan || (next.lan && !live_lan) {
-            self.apply_lan(next.lan).await?;
+        if next.lan != was_lan
+            || (next.lan && !live_lan)
+            || (next.lan && next.ipv6_guard != previous.ipv6_guard)
+        {
+            self.apply_lan(next.lan, next.ipv6_guard).await?;
         } else if !next.lan
             && let Some(lan) = &self.lan
             && lan.active().await
         {
-            self.apply_lan(false).await?;
+            self.apply_lan(false, Ipv6GuardMode::Off).await?;
         }
         if pending.persist(&self.path).is_err() {
-            if next.lan != was_lan {
-                let _ = self.apply_lan(was_lan).await;
+            if next.lan != was_lan || next.ipv6_guard != previous.ipv6_guard {
+                let _ = self.apply_lan(was_lan, previous.ipv6_guard).await;
             }
             return Err(DnsError::new(422, "не удалось применить настройки DNS"));
         }
@@ -900,6 +1058,7 @@ impl DnsControl {
             blocklist,
             current.native,
             Arc::clone(&self.core.query_log),
+            Arc::clone(&self.core.live_policy),
         );
         if let Some(health) = upstream_health {
             resolver.seed_health(health);
@@ -1075,7 +1234,7 @@ impl DnsControl {
     pub async fn shutdown(&self) {
         let _guard = self.updates.lock().await;
         if self.lan_active.load(Ordering::Acquire) {
-            let _ = self.apply_lan(false).await;
+            let _ = self.apply_lan(false, Ipv6GuardMode::Off).await;
         }
         for listener in &self.listeners {
             listener.abort();
@@ -1519,6 +1678,7 @@ async fn refresh_blocklist_task(
                 list,
                 current.native,
                 Arc::clone(&core.query_log),
+                Arc::clone(&core.live_policy),
             );
             next.copy_health_from(&current);
             *core.resolver.write().expect("DNS resolver") = Arc::new(next);
@@ -1597,7 +1757,7 @@ async fn reconcile_loop(
                         let latest = core.resolver();
                         if latest.settings.lan
                             && !lan.active().await
-                            && lan.apply(true).await.is_ok()
+                            && lan.apply(true, latest.settings.ipv6_guard).await.is_ok()
                         {
                             lan_active.store(true, Ordering::Release);
                             lan_start_failed.store(false, Ordering::Release);
@@ -1858,6 +2018,7 @@ mod tests {
             lists: vec!["pro".into()],
             exceptions: vec!["safe.example".into()],
             rewrites: vec![],
+            ipv6_guard: Ipv6GuardMode::Off,
         };
         let mut out = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
         serde_json::to_writer(&mut out, &saved).unwrap();
@@ -1924,6 +2085,7 @@ mod tests {
             lists: vec!["normal".into()],
             exceptions: vec![],
             rewrites: vec![],
+            ipv6_guard: Ipv6GuardMode::Off,
         };
         let mut out = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
         serde_json::to_writer(&mut out, &saved).unwrap();
@@ -2146,6 +2308,18 @@ mod tests {
         assert!(
             actual_defaults.get("rewrites").is_none(),
             "empty rewrites must be omitted from GET /api/dns"
+        );
+        assert!(
+            actual_defaults.get("ipv6Guard").is_none(),
+            "default ipv6Guard=off must be omitted from GET /api/dns"
+        );
+        assert!(
+            actual_defaults.get("ipv6GuardMode").is_none(),
+            "default ipv6GuardMode=off must be omitted from GET /api/dns"
+        );
+        assert!(
+            actual_defaults.get("ipv6DnsMode").is_none(),
+            "default ipv6DnsMode must be omitted when ipv6Guard=off"
         );
         for (k, v) in expected_defaults.as_object().unwrap() {
             assert_eq!(
