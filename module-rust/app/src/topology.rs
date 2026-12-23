@@ -264,6 +264,8 @@ struct TopologyDevice {
     #[serde(skip_serializing_if = "Option::is_none")]
     binding_note: Option<&'static str>,
     online: bool,
+    #[serde(rename = "onlineKnown", skip_serializing_if = "Option::is_none")]
+    online_known: Option<bool>,
     connection_known: bool,
     last_seen: DateTime<Utc>,
 }
@@ -363,12 +365,21 @@ fn network_segments(
     segments
 }
 
+fn merge_online(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
+    }
+}
+
 fn topology_devices(
     neighbors: &[Neighbor],
     segments: &[Segment],
     fetched_at: DateTime<Utc>,
 ) -> Vec<TopologyDevice> {
     let mut devices: Vec<TopologyDevice> = Vec::new();
+    let mut online_states: Vec<Option<bool>> = Vec::new();
     let mut positions = HashMap::new();
     for neighbor in neighbors {
         let Ok(address) = neighbor.address.parse::<IpAddr>() else {
@@ -394,12 +405,18 @@ fn topology_devices(
                 binding: "observed",
                 binding_note: None,
                 online: false,
+                online_known: None,
                 connection_known: false,
                 last_seen: fetched_at,
             });
+            online_states.push(None);
             index
         });
+        let merged_online = merge_online(online_states[index], neighbor.online);
+        online_states[index] = merged_online;
         let device = &mut devices[index];
+        device.online = merged_online.unwrap_or(false);
+        device.online_known = merged_online.map(|_| true);
         if segment != device.segment_id {
             device.segment_id.clear();
             device.binding = "ambiguous";
@@ -606,6 +623,7 @@ mod tests {
             mac: "02:00:00:00:00:01".into(),
             label: "PC".into(),
             fixed,
+            online: None,
         }
     }
 
@@ -712,5 +730,55 @@ mod tests {
             test_segment("guest", "192.168.10.0/24"),
         ];
         assert!(topology_devices(&neighbors, &ambiguous, now).is_empty());
+    }
+
+    #[test]
+    fn topology_merges_online_across_multi_ip_mac_and_sets_online_known() {
+        let segments = [test_segment("home", "192.168.10.0/24")];
+        let now = Utc::now();
+        let neighbors = [
+            Neighbor {
+                mac: "02:00:00:00:00:01".into(),
+                address: "192.168.10.10".into(),
+                label: "DualIP".into(),
+                fixed: false,
+                online: Some(false),
+            },
+            Neighbor {
+                mac: "02:00:00:00:00:01".into(),
+                address: "192.168.10.11".into(),
+                label: "DualIP".into(),
+                fixed: false,
+                online: Some(true),
+            },
+            Neighbor {
+                mac: "02:00:00:00:00:02".into(),
+                address: "192.168.10.12".into(),
+                label: "Offline".into(),
+                fixed: false,
+                online: Some(false),
+            },
+            Neighbor {
+                mac: "02:00:00:00:00:03".into(),
+                address: "192.168.10.13".into(),
+                label: "Unknown".into(),
+                fixed: false,
+                online: None,
+            },
+        ];
+        let devices = topology_devices(&neighbors, &segments, now);
+        assert_eq!(devices.len(), 3);
+        assert!(devices[0].online);
+        assert_eq!(devices[0].online_known, Some(true));
+        assert!(!devices[0].connection_known);
+
+        assert!(!devices[1].online);
+        assert_eq!(devices[1].online_known, Some(true));
+        assert!(!devices[1].connection_known);
+
+        assert!(!devices[2].online);
+        assert_eq!(devices[2].online_known, None);
+        let v = serde_json::to_value(&devices[2]).unwrap();
+        assert!(v.get("onlineKnown").is_none());
     }
 }

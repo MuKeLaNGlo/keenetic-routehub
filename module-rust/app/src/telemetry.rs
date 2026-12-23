@@ -54,6 +54,14 @@ impl Telemetry {
             .clone()
     }
 
+    pub fn xray_rss(&self) -> Option<u64> {
+        self.resources
+            .lock()
+            .expect("resource sampler lock")
+            .as_ref()
+            .and_then(|snapshot| snapshot.xray_rss)
+    }
+
     pub fn traffic(&self) -> TrafficSnapshot {
         self.traffic
             .lock()

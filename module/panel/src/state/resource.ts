@@ -16,6 +16,7 @@ import type {
   Revision,
   Runtime,
   SubscriptionStatus,
+  SystemStorageReport,
   SystemUpdateStatus,
   Task,
   Topology,
@@ -119,7 +120,7 @@ export const useRuntime = () => useResource<Runtime>('runtime', () => api.getRun
 export const useEvents = () => useResource<JournalEvent[]>('events', () => api.getEvents(), ['events'])
 export const useTasks = () => useResource<Task[]>('tasks', () => api.getTasks(), ['tasks'])
 export const useRevisions = () => useResource<Revision[]>('revisions', () => api.getRevisions(), ['config', 'tasks'])
-export const useGeo = () => useResource<GeoSource[]>('geo', () => api.getGeoSources(), [])
+export const useGeo = () => useResource<GeoSource[]>('geo', () => api.getGeoSources(), ['config', 'runtime'])
 export const useSubscriptionStatus = () => useResource<SubscriptionStatus[]>('subs', () => api.getSubscriptionStatus(), ['tasks', 'events'])
 export const useStrategies = () => useResource<ZapretStrategy[]>('strategies', () => api.getZapretStrategies(), [])
 export const useFlows = () => useResource<ClassifiedFlow[]>('flows', () => api.getClassifiedFlows(), [])
@@ -132,6 +133,18 @@ export function publishSystemUpdate(status: SystemUpdateStatus) {
   const e = entry('system-update', fetchSystemUpdate, ['runtime', 'tasks'])
   e.publication += 1
   set(e, { data: status, error: null, loading: false, updatedAt: Date.now() })
+}
+
+const fetchSystemStorage = () => api.getSystemStorage
+  ? api.getSystemStorage()
+  : Promise.reject(new Error('Сведения о хранилище недоступны.'))
+export const useSystemStorage = () => useResource<SystemStorageReport>('system-storage', fetchSystemStorage, ['runtime', 'tasks'])
+
+/** Publish the latest storage report returned by a cleanup call. */
+export function publishSystemStorage(report: SystemStorageReport) {
+  const e = entry('system-storage', fetchSystemStorage, ['runtime', 'tasks'])
+  e.publication += 1
+  set(e, { data: report, error: null, loading: false, updatedAt: Date.now() })
 }
 export const useTraffic = (p: TrafficPeriod) => useResource<TrafficSeries>(`traffic:${p}`, () => api.getTraffic(p), ['runtime'])
 

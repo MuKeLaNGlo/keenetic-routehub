@@ -18,6 +18,7 @@ mod telemetry;
 mod topology;
 mod transaction;
 mod updater;
+mod upstream_http;
 mod vpn_health;
 mod xray;
 mod zapret;

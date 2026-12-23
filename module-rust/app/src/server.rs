@@ -2,7 +2,7 @@ use crate::{
     auth::{Auth, error},
     config::Plan,
     core_store::{self, ManagedCore},
-    geo_cache::{GeoCache, GeoUpdate},
+    geo_cache::{GeoBatch, GeoBatchSummary, GeoCache},
     runtime::{Selected, Settings},
     storage::{Log, LogStorage},
     transaction, xray,
@@ -70,7 +70,7 @@ pub(crate) struct App {
     pub(crate) auth: Arc<Auth>,
     state: RwLock<Arc<Published>>,
     pub(crate) status: Value,
-    log: Option<Arc<Log>>,
+    pub(crate) log: Option<Arc<Log>>,
     pub(crate) data_dir: PathBuf,
     pub(crate) config_path: PathBuf,
     pub(crate) helper_dir: PathBuf,
@@ -128,7 +128,11 @@ enum WorkerMessage {
     Plan(Box<PlanChange>),
     Runtime(RuntimeChange, oneshot::Sender<Result<Value, ServerError>>),
     Core(ManagedCore, oneshot::Sender<Result<(), ServerError>>),
-    Geo(GeoUpdate, oneshot::Sender<Result<(), ServerError>>),
+    GeoBatch(
+        GeoBatch,
+        oneshot::Sender<Result<GeoBatchSummary, ServerError>>,
+    ),
+    PruneRevisions(usize, oneshot::Sender<Result<u64, ServerError>>),
 }
 
 #[derive(Deserialize)]
@@ -175,6 +179,9 @@ impl App {
     async fn runtime_view(&self) -> Value {
         let current = self.snapshot();
         let mut state = current.runtime.clone();
+        if let Some(rss) = self.telemetry.xray_rss() {
+            state["xrayRssBytes"] = json!(rss);
+        }
         if let Some(status) = self.health.as_ref().and_then(|health| health.status()) {
             state["vpn"]["health"] = status;
         }
@@ -203,20 +210,38 @@ impl App {
         &self.status
     }
 
-    async fn refresh_geo(&self, id: &str) -> Result<(), ServerError> {
+    pub(crate) fn socks_fallback(&self) -> Option<crate::vpn_health::SocksFallback> {
+        self.health
+            .as_ref()
+            .and_then(|health| health.socks_fallback())
+    }
+
+    pub(crate) async fn prune_revisions(&self, keep: usize) -> Result<u64, ServerError> {
+        let (result, recv) = oneshot::channel();
+        self.updates
+            .try_send(WorkerMessage::PruneRevisions(keep, result))
+            .map_err(|_| ServerError::unavailable())?;
+        recv.await.map_err(|_| ServerError::unavailable())?
+    }
+
+    async fn refresh_geo_ids(&self, ids: Vec<String>) -> Result<GeoBatchSummary, ServerError> {
+        if ids.is_empty() {
+            return Ok(GeoBatchSummary::default());
+        }
         let _permit = self.geo_slot.try_acquire().map_err(|_| ServerError {
             status: StatusCode::TOO_MANY_REQUESTS,
             message: "Дождитесь текущего обновления GeoIP".into(),
         })?;
-        let update = self
+        let fallback = self.socks_fallback();
+        let batch = self
             .snapshot()
             .geo
-            .prepare_update(id)
+            .prepare_batch(&ids, fallback.as_ref())
             .await
             .map_err(ServerError::apply)?;
         let (result, recv) = oneshot::channel();
         self.updates
-            .try_send(WorkerMessage::Geo(update, result))
+            .try_send(WorkerMessage::GeoBatch(batch, result))
             .map_err(|_| ServerError::unavailable())?;
         recv.await.map_err(|_| ServerError::unavailable())?
     }
@@ -626,6 +651,18 @@ fn restore_handoff_selection(
     (selected, zapret_before)
 }
 
+fn can_adopt_handoff_xray(
+    handoff: Option<&HandoffState>,
+    awg_ports_empty: bool,
+    live_check: impl Fn(u32) -> bool,
+) -> bool {
+    awg_ports_empty
+        && handoff.is_some_and(|state| {
+            state.xray_pid.is_some_and(live_check)
+                && state.xray_config_path.as_ref().is_some_and(|p| p.exists())
+        })
+}
+
 pub async fn serve(config: ServerConfig) -> Result<()> {
     let ServerConfig {
         plan,
@@ -668,8 +705,19 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     let (mut selected, zapret_before) =
         restore_handoff_selection(&plan, &mut settings, handoff.as_ref(), allow_lan, &zapret);
     let mut prepared = selected.apply(plan.clone());
+    // Prepare managed AWG pools BEFORE checking whether live Xray adoption is possible,
+    // because active managed AWG requires starting a fresh Xray wired to the new local SOCKS port.
+    let awg = crate::managed_awg::Pool::default()
+        .prepare(&prepared, &selected)
+        .await?;
+    let skip_initial_pin =
+        can_adopt_handoff_xray(handoff.as_ref(), awg.ports().is_empty(), is_live_child);
     let mut catalog_pin_pending = false;
-    if let Err(err) = crate::subscriptions_api::pin_catalog_profiles(&mut prepared).await {
+    // On SIGUSR2 handoff adopting a live Xray process, skip slow catalog DNS pinning
+    // so the panel and DNS daemon come back up immediately before routehub-dns watch trips.
+    if !skip_initial_pin
+        && let Err(err) = crate::subscriptions_api::pin_catalog_profiles(&mut prepared).await
+    {
         catalog_pin_pending = true;
         prepared = selected.apply(plan.clone());
         if let Some(log) = &log {
@@ -678,9 +726,6 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
             ));
         }
     }
-    let awg = crate::managed_awg::Pool::default()
-        .prepare(&prepared, &selected)
-        .await?;
     let settings = settings.unwrap_or_default();
     let engine = std::fs::canonicalize(engine)?;
     let runtime_dir = match &handoff {
@@ -689,7 +734,11 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     };
     let core_link = runtime_dir.path().join("xray-active");
     repoint_core(&core_link, &engine)?;
-    let mut version = xray::version(&engine).await;
+    let mut version = if let Some(state) = handoff.as_ref().filter(|s| !s.xray_version.is_empty()) {
+        state.xray_version.clone()
+    } else {
+        xray::version(&engine).await
+    };
     let initial_revision = new_revision()?;
     let rev_dir = data_dir.join("revisions");
     let revision_number = match transaction::init_index(&rev_dir, &config, &plan, &initial_revision)
@@ -806,6 +855,32 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                 adopted_capture,
             )
         } else {
+            if skip_initial_pin {
+                // Handoff adoption failed (e.g. ConfigFile::adopt error): pin catalog profiles
+                // now and recompile Xray config before cold-starting Xray.
+                let mut re_prepared = selected.apply(published.plan.clone());
+                if let Err(err) =
+                    crate::subscriptions_api::pin_catalog_profiles(&mut re_prepared).await
+                {
+                    catalog_pin_pending = true;
+                    re_prepared = selected.apply(published.plan.clone());
+                    if let Some(log) = &log {
+                        let _ = log.append(&format!(
+                            "Не удалось закрепить профили каталога при холодном старте: {err}"
+                        ));
+                    }
+                }
+                compiled = xray::compile_runtime(
+                    &re_prepared,
+                    allow_lan,
+                    &published.policy,
+                    &awg.ports(),
+                    &published.geo,
+                )?;
+                if let Some(health) = &health {
+                    health.append_config(&mut compiled.json, &re_prepared)?;
+                }
+            }
             if let Some(state) = &handoff {
                 if let Some(xray_pid) = state.xray_pid.filter(|&pid| is_live_child(pid)) {
                     xray::stop_adopted_child(xray_pid).await;
@@ -909,8 +984,16 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     } else {
         allowed
     };
-    let dns = match crate::dns::DnsControl::start(data_dir.clone(), dns_listen, dns_scope, lan_dns)
-        .await
+    let handoff_dns_lan = handoff.as_ref().is_some_and(|s| s.dns_lan_active);
+    let dns = match crate::dns::DnsControl::start(
+        data_dir.clone(),
+        dns_listen,
+        dns_scope,
+        lan_dns,
+        health.clone(),
+        handoff_dns_lan,
+    )
+    .await
     {
         Ok(dns) => dns,
         Err(error) => {
@@ -1011,6 +1094,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         .route("/api/runtime/vpn", axum::routing::put(set_vpn))
         .route("/api/dns", get(dns_status).put(dns_apply))
         .route("/api/dns/test", post(dns_test))
+        .route("/api/dns/blocklist/refresh", post(dns_blocklist_refresh))
         .route("/api/panel/capabilities", get(capabilities))
         .route(
             "/api/geoip",
@@ -1065,6 +1149,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         .merge(crate::diagnostics_api::router())
         .merge(crate::core_api::router())
         .merge(crate::updater::router())
+        .merge(crate::storage::router())
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(
             app.clone(),
@@ -1407,8 +1492,19 @@ async fn handle_worker_message(worker: &mut Worker, message: Option<WorkerMessag
             );
             true
         }
-        Some(WorkerMessage::Geo(update, result)) => {
-            let _ = result.send(worker.change_geo(update).await.map_err(ServerError::apply));
+        Some(WorkerMessage::GeoBatch(batch, result)) => {
+            let _ = result.send(
+                worker
+                    .change_geo_batch(batch)
+                    .await
+                    .map_err(ServerError::apply),
+            );
+            true
+        }
+        Some(WorkerMessage::PruneRevisions(keep, result)) => {
+            let history = worker.app.data_dir.join("revisions");
+            let res = transaction::prune_keep(&history, keep).map_err(ServerError::apply);
+            let _ = result.send(res);
             true
         }
         None => false,
@@ -1611,48 +1707,67 @@ impl Worker {
         Ok(())
     }
 
-    async fn change_geo(&mut self, update: GeoUpdate) -> Result<()> {
+    async fn change_geo_batch(&mut self, batch: GeoBatch) -> Result<GeoBatchSummary> {
         let active = self.app.snapshot();
         let plan = &active.plan;
-        let geo = Arc::new(update.candidate(&active.geo)?);
-        plan.policy(true, None, &geo)
-            .context("в обновлённой базе отсутствуют теги, используемые в активных правилах")?;
-        let reload = update.needs_reload(&active.geo, &plan.rules, &plan.devices);
-        let revision = if reload {
-            new_revision()?
-        } else {
-            active.revision.clone()
-        };
-        let next_number = if reload {
-            active.revision_number + 1
-        } else {
-            active.revision_number
-        };
+        let updated_names: Vec<String> = batch
+            .updates
+            .iter()
+            .map(|u| format!("{} ({})", u.id(), u.version()))
+            .collect();
+        let updated_count = batch.updates.len();
+        let up_to_date_count = batch.up_to_date.len();
+        let failures = batch.failures.clone();
+
+        let geo = Arc::new(batch.candidate(&active.geo)?);
+        let has_updates = !batch.updates.is_empty();
+        if has_updates {
+            plan.policy(true, None, &geo)
+                .context("в обновлённой базе отсутствуют теги, используемые в активных правилах")?;
+        }
+        let reload = has_updates && batch.needs_reload(&active.geo, &plan.rules, &plan.devices);
         let capture = self.capture.is_some();
-        let inventory = inventory_for(&self.app.topology, plan, capture).await;
-        let mut updated = publish(
-            plan.clone(),
-            &self.selected,
-            &self.version,
-            &self.settings.boot,
-            revision.clone(),
-            next_number,
-            inventory,
-            geo,
-        )?;
-        let cache = update.install(&active.geo)?;
-        let prepared = if reload {
-            let mut plan = self.selected.apply(plan.clone());
-            crate::subscriptions_api::pin_catalog_profiles(&mut plan).await?;
+        let inventory = if has_updates {
+            inventory_for(&self.app.topology, plan, capture).await
+        } else {
+            None
+        };
+        let updated = if has_updates {
+            publish(
+                plan.clone(),
+                &self.selected,
+                &self.version,
+                &self.settings.boot,
+                active.revision.clone(),
+                active.revision_number,
+                inventory,
+                geo.clone(),
+            )?
+        } else {
+            let mut unchanged = active.as_ref().clone();
+            unchanged.geo = geo.clone();
+            unchanged
+        };
+
+        let installed = if has_updates {
+            batch.install(&active.geo)?
+        } else {
+            Vec::new()
+        };
+
+        let mut reloaded = false;
+        if reload {
+            let mut prepared_plan = self.selected.apply(plan.clone());
+            crate::subscriptions_api::pin_catalog_profiles(&mut prepared_plan).await?;
             let mut config = xray::compile_runtime(
-                &plan,
+                &prepared_plan,
                 capture,
                 &updated.policy,
                 &self.awg.ports(),
                 &updated.geo,
             )?;
             if let Some(health) = &self.app.health {
-                health.append_config(&mut config.json, &plan)?;
+                health.append_config(&mut config.json, &prepared_plan)?;
             }
             let private = config.write(
                 self._runtime_dir.path(),
@@ -1660,52 +1775,107 @@ impl Worker {
                 self.engine.as_ref().map(xray::Engine::config_file),
             )?;
             let digest = private.fingerprint()?;
-            if digest != self.digest {
-                xray::check(self.app.xray_path(), &private).await?;
-            }
-            Some((private, digest))
-        } else {
-            None
-        };
-        if let Some((private, digest)) = prepared {
-            if let Err(error) = self
-                .replace_config(digest != self.digest, private, || Ok(()))
-                .await
-            {
-                cache
-                    .rollback()
-                    .context("не удалось вернуть предыдущий файл GeoIP")?;
+            let changed = digest != self.digest;
+            let hot_reload = changed
+                && self
+                    .engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.can_reload_rules(&private));
+
+            let apply_res: Result<()> = if hot_reload {
+                let path = self.app.xray_path().to_path_buf();
+                let engine = self.engine.as_mut().context("Ядро не запущено")?;
+                match engine.reload_rules(&path, &private).await {
+                    Ok(xray::RulesReload::Applied) => {
+                        engine.remember_config(private);
+                        self.last_config = xray::private_copy(engine.config_file()).ok();
+                        Ok(())
+                    }
+                    Ok(xray::RulesReload::MessageTooLarge) => {
+                        xray::check(&path, &private).await?;
+                        self.replace_config(true, private, || Ok(())).await
+                    }
+                    Err(err) => {
+                        if !matches!(
+                            engine.reload_rules(&path, engine.config_file()).await,
+                            Ok(xray::RulesReload::Applied)
+                        ) && let Ok(last_good) = xray::private_copy(engine.config_file())
+                        {
+                            let _ = self.replace_config(true, last_good, || Ok(())).await;
+                        }
+                        Err(err)
+                    }
+                }
+            } else {
+                if changed {
+                    xray::check(self.app.xray_path(), &private).await?;
+                }
+                self.replace_config(changed, private, || Ok(())).await
+            };
+
+            if let Err(error) = apply_res {
+                for item in installed.into_iter().rev() {
+                    let _ = item.rollback();
+                }
                 return Err(error);
             }
             self.digest = digest;
+            reloaded = changed;
         }
-        cache.commit();
-        if reload {
-            let history = self.app.data_dir.join("revisions");
-            if transaction::archive(&history, &active.revision, &active.plan).is_ok()
-                && let Ok(index) = transaction::record_commit(
-                    &history,
-                    &self.config,
-                    plan,
-                    &revision,
-                    "GeoIP".into(),
-                    "Обновление базы GeoIP".into(),
-                    1,
-                    "ok".into(),
-                )
-                && index.active.seq != updated.revision_number
-            {
-                updated.revision_number = index.active.seq;
-                updated.public =
-                    public_plan(&updated.plan, &updated.revision, updated.revision_number)?;
-            }
+
+        for item in installed {
+            item.commit();
         }
+        geo.persist_sync_state_if_changed_async(&active.geo).await;
+
         *self
             .app
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(updated);
-        Ok(())
+
+        let summary = GeoBatchSummary {
+            updated: updated_count,
+            unchanged: up_to_date_count,
+            failed: failures.len(),
+            reloaded,
+        };
+
+        if !updated_names.is_empty() {
+            let detail = if failures.is_empty() {
+                format!("Обновлено: {}", updated_names.join(", "))
+            } else {
+                format!(
+                    "Обновлено: {}; ошибки: {}",
+                    updated_names.join(", "),
+                    failures.len()
+                )
+            };
+            self.app.diagnostics.event(
+                "update",
+                if failures.is_empty() { "ok" } else { "warn" },
+                "GeoIP",
+                "Обновление баз GeoIP",
+                detail,
+            );
+        } else if !failures.is_empty() {
+            let detail = failures
+                .iter()
+                .map(|(id, _, err, _)| format!("{id}: {err}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.app.diagnostics.event(
+                "update",
+                "warn",
+                "GeoIP",
+                "Ошибка обновления баз GeoIP",
+                detail,
+            );
+            if up_to_date_count == 0 {
+                anyhow::bail!("{}", failures[0].2);
+            }
+        }
+        Ok(summary)
     }
 
     async fn change_core(&mut self, candidate: ManagedCore) -> Result<()> {
@@ -3612,6 +3782,33 @@ async fn dns_test(State(app): State<Arc<App>>, request: Request) -> Response {
     }
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct DnsRefreshRequest {}
+
+async fn dns_blocklist_refresh(State(app): State<Arc<App>>, request: Request) -> Response {
+    if !app.auth.can_edit()
+        || !Auth::same_origin(request.headers())
+        || !app.auth.authorized(request.headers())
+    {
+        return error(StatusCode::FORBIDDEN, "Доступ к управлению запрещён");
+    }
+    let bytes = match body::to_bytes(request.into_body(), 1024).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::BAD_REQUEST, "Некорректный запрос управления"),
+    };
+    if !bytes.is_empty() && serde_json::from_slice::<DnsRefreshRequest>(&bytes).is_err() {
+        return error(StatusCode::BAD_REQUEST, "Некорректный запрос управления");
+    }
+    match app.dns.refresh_blocklist().await {
+        Ok(overview) => Json(overview).into_response(),
+        Err(err) => error(
+            StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            &err.message,
+        ),
+    }
+}
+
 async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
     let availability = |enabled: bool, reason: &str| {
         if enabled {
@@ -3825,6 +4022,8 @@ async fn boot_check(State(app): State<Arc<App>>, request: Request) -> Response {
 struct GeoRequest {
     #[serde(default)]
     id: String,
+    #[serde(default)]
+    all: bool,
 }
 
 async fn geo_update(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -3832,29 +4031,35 @@ async fn geo_update(State(app): State<Arc<App>>, request: Request) -> Response {
         Ok(input) => input,
         Err(response) => return *response,
     };
-    if input.id.is_empty() {
+    let ids = if input.all || input.id == "*" {
+        app.snapshot().geo.source_ids()
+    } else if input.id.is_empty() {
         return error(StatusCode::BAD_REQUEST, "укажите источник GeoIP");
-    }
-    if let Err(err) = app.refresh_geo(&input.id).await {
-        return err.into_response();
-    }
+    } else {
+        vec![input.id]
+    };
+    let summary = match app.refresh_geo_ids(ids).await {
+        Ok(summary) => summary,
+        Err(err) => return err.into_response(),
+    };
     let active = app.snapshot();
-    Json(json!({"sources":active.geo.status(),"revision":active.revision})).into_response()
+    Json(json!({
+        "sources": active.geo.status(),
+        "revision": active.revision,
+        "updated": summary.updated,
+        "unchanged": summary.unchanged,
+        "failed": summary.failed,
+        "reloaded": summary.reloaded,
+    }))
+    .into_response()
 }
 
 async fn watch_geo(app: Arc<App>) {
-    use std::time::{Duration, Instant};
-    let mut attempts = std::collections::HashMap::new();
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
-        let now = Instant::now();
-        attempts.retain(|_, previous| now.duration_since(*previous) < Duration::from_secs(900));
-        for id in app.snapshot().geo.due_updates(Utc::now()) {
-            if attempts.contains_key(&id) {
-                continue;
-            }
-            attempts.insert(id.clone(), now);
-            let _ = app.refresh_geo(&id).await;
+        let due = app.snapshot().geo.due_updates(Utc::now());
+        if !due.is_empty() {
+            let _ = app.refresh_geo_ids(due).await;
         }
     }
 }
@@ -3963,6 +4168,41 @@ mod tests {
         assert_eq!(loaded.sessions.len(), 1);
         assert_eq!(loaded.sessions[0].remaining_secs, 600);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn can_adopt_handoff_xray_requires_empty_awg_live_pid_and_existing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("xray.json");
+        std::fs::write(&cfg, b"{}").unwrap();
+        let state = HandoffState {
+            version: 1,
+            pid: 100,
+            start_stamp: 1,
+            runtime_dir: dir.path().to_path_buf(),
+            xray_pid: Some(200),
+            xray_config_path: Some(cfg),
+            xray_assets: None,
+            routing_api_dir: None,
+            xray_version: "26.11.9".into(),
+            capture_active: false,
+            dns_lan_active: false,
+            zapret_active: false,
+            managed_core_path: None,
+            health_port: 0,
+            health_user: String::new(),
+            health_pass: String::new(),
+            selected: None,
+            last_profile: String::new(),
+            sessions: Vec::new(),
+        };
+        assert!(can_adopt_handoff_xray(Some(&state), true, |_| true));
+        // Active managed AWG disables adoption (must NOT skip pin_catalog_profiles).
+        assert!(!can_adopt_handoff_xray(Some(&state), false, |_| true));
+        // Dead Xray PID disables adoption.
+        assert!(!can_adopt_handoff_xray(Some(&state), true, |_| false));
+        // Missing handoff disables adoption.
+        assert!(!can_adopt_handoff_xray(None, true, |_| true));
     }
 
     #[test]

@@ -478,10 +478,7 @@ impl ConfigFile {
     }
 
     fn changes_only_rules(&self, next: &Self) -> bool {
-        self.non_rule_digest.is_some()
-            && self.non_rule_digest == next.non_rule_digest
-            && self.assets.as_ref().map(|asset| &asset.versions)
-                == next.assets.as_ref().map(|asset| &asset.versions)
+        self.non_rule_digest.is_some() && self.non_rule_digest == next.non_rule_digest
     }
 }
 
@@ -842,5 +839,62 @@ pub async fn stop_adopted_child(pid: u32) {
             }
             time::sleep(Duration::from_millis(25)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_only_rules_allows_geo_asset_version_change_when_non_rule_digest_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg1 = json!({
+            "inbounds": [{"tag": "local-socks", "port": 18388}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "routing": {"domainStrategy": "AsIs", "rules": [{"type": "field", "ip": ["ext:rkn.dat:RU"], "outboundTag": "direct"}]}
+        });
+        let cfg2 = json!({
+            "inbounds": [{"tag": "local-socks", "port": 18388}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "routing": {"domainStrategy": "AsIs", "rules": [{"type": "field", "ip": ["ext:rkn.dat:RU"], "outboundTag": "direct"}]}
+        });
+        let cfg3 = json!({
+            "inbounds": [{"tag": "local-socks", "port": 18389}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "routing": {"domainStrategy": "AsIs", "rules": [{"type": "field", "ip": ["ext:rkn.dat:RU"], "outboundTag": "direct"}]}
+        });
+        let d1 = Builder::new()
+            .prefix("xray-geo-")
+            .tempdir_in(dir.path())
+            .unwrap();
+        let d2 = Builder::new()
+            .prefix("xray-geo-")
+            .tempdir_in(dir.path())
+            .unwrap();
+        let f1 = ConfigFile {
+            file: OwnedFile::Temp(write_private(&cfg1, dir.path()).unwrap()),
+            assets: Some(Arc::new(AssetFiles {
+                dir: OwnedDir::Temp(d1),
+                versions: vec![("rkn".into(), "aaa".into())],
+            })),
+            non_rule_digest: non_rule_digest(&cfg1).unwrap(),
+        };
+        let f2 = ConfigFile {
+            file: OwnedFile::Temp(write_private(&cfg2, dir.path()).unwrap()),
+            assets: Some(Arc::new(AssetFiles {
+                dir: OwnedDir::Temp(d2),
+                versions: vec![("rkn".into(), "bbb".into())],
+            })),
+            non_rule_digest: non_rule_digest(&cfg2).unwrap(),
+        };
+        let f3 = ConfigFile {
+            file: OwnedFile::Temp(write_private(&cfg3, dir.path()).unwrap()),
+            assets: None,
+            non_rule_digest: non_rule_digest(&cfg3).unwrap(),
+        };
+        assert!(f1.changes_only_rules(&f2));
+        assert_ne!(f1.fingerprint().unwrap(), f2.fingerprint().unwrap());
+        assert!(!f1.changes_only_rules(&f3));
     }
 }

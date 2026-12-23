@@ -43,6 +43,7 @@ pub(crate) struct SubscriptionsState {
     fetch_slot: tokio::sync::Mutex<()>,
     probes: tokio::sync::Semaphore,
     last_scheduled_id: Mutex<String>,
+    failures: Mutex<HashMap<String, (u32, DateTime<Utc>)>>,
 }
 
 impl Default for SubscriptionsState {
@@ -52,6 +53,7 @@ impl Default for SubscriptionsState {
             fetch_slot: tokio::sync::Mutex::default(),
             probes: tokio::sync::Semaphore::new(PROBE_SLOTS),
             last_scheduled_id: Mutex::default(),
+            failures: Mutex::default(),
         }
     }
 }
@@ -94,6 +96,22 @@ impl SubscriptionsState {
 
     fn invalidate(&self, id: &str) {
         lock(&self.pending).remove(id);
+        lock(&self.failures).remove(id);
+    }
+
+    fn record_failure(&self, id: &str, at: DateTime<Utc>) -> u32 {
+        let mut map = lock(&self.failures);
+        let next = map.get(id).map_or(1, |(count, _)| count.saturating_add(1));
+        map.insert(id.to_owned(), (next, at));
+        next
+    }
+
+    fn clear_failure(&self, id: &str) {
+        lock(&self.failures).remove(id);
+    }
+
+    fn failure_state(&self, id: &str) -> Option<(u32, DateTime<Utc>)> {
+        lock(&self.failures).get(id).copied()
     }
 
     fn refresh_entry(&self, id: &str, token: &str) -> Result<PreviewEntry, ServerError> {
@@ -174,16 +192,21 @@ pub(crate) fn router() -> Router<Arc<App>> {
         .route("/api/panel/profiles/import/probe", post(probe_import))
 }
 
-fn view(active: &Published) -> Value {
+fn view(app: &App, active: &Published) -> Value {
     json!({
         "subscriptions": public_subscriptions(&active.plan.subscriptions),
-        "statuses": active.plan.subscriptions.iter().map(Subscription::status).collect::<Vec<_>>(),
+        "statuses": active
+            .plan
+            .subscriptions
+            .iter()
+            .map(|sub| sub.status_with_backoff(app.subscriptions.failure_state(&sub.id)))
+            .collect::<Vec<_>>(),
         "revision": active.revision,
     })
 }
 
 async fn list(State(app): State<Arc<App>>) -> Json<Value> {
-    Json(view(&app.snapshot()))
+    Json(view(&app, &app.snapshot()))
 }
 
 #[derive(Default, Deserialize)]
@@ -378,7 +401,7 @@ async fn save(State(app): State<Arc<App>>, req: Request) -> Result<Json<Value>, 
         app.subscriptions.invalidate(&id);
         subscription_event(&app, "ok", "Настройки подписки сохранены");
     }
-    Ok(Json(view(&app.snapshot())))
+    Ok(Json(view(&app, &app.snapshot())))
 }
 
 fn plan_target_lists(plan: &Plan) -> (Vec<String>, Vec<String>) {
@@ -433,7 +456,7 @@ async fn remove(State(app): State<Arc<App>>, req: Request) -> Result<Json<Value>
         .map_err(map_conflict)?;
     app.subscriptions.invalidate(&input.id);
     subscription_event(&app, "ok", "Подписка удалена, профили сохранены");
-    Ok(Json(view(&app.snapshot())))
+    Ok(Json(view(&app, &app.snapshot())))
 }
 
 fn map_conflict(err: ServerError) -> ServerError {
@@ -445,11 +468,13 @@ fn map_conflict(err: ServerError) -> ServerError {
 }
 
 async fn build_preview(
+    app: &App,
     active: &Published,
     source: &Subscription,
 ) -> (SubscriptionPreview, Option<PreviewEntry>) {
     let mut description = SubscriptionPreview::new(&source.id, Utc::now());
-    let result = load_preview(active, source, &mut description).await;
+    let socks = app.socks_fallback().map(|fb| fb.as_subscription_proxy());
+    let result = load_preview(active, source, socks.as_ref(), &mut description).await;
     match result {
         Ok(entry) => (description, Some(entry)),
         Err(message) => {
@@ -462,9 +487,10 @@ async fn build_preview(
 async fn load_preview(
     active: &Published,
     source: &Subscription,
+    socks: Option<&routehub_subscriptions::SocksProxy>,
     preview: &mut SubscriptionPreview,
 ) -> Result<PreviewEntry, String> {
-    let download = fetch_subscription(source).await?;
+    let download = fetch_subscription(source, socks).await?;
     let mut delta = ProfileDelta::default();
     let mut validators = None;
     let (global, devices) = plan_target_lists(&active.plan);
@@ -542,7 +568,7 @@ async fn preview(
             "уже загружается другая подписка",
         )
     })?;
-    let (description, entry) = build_preview(&active, &active.plan.subscriptions[idx]).await;
+    let (description, entry) = build_preview(&app, &active, &active.plan.subscriptions[idx]).await;
     if let Some(entry) = entry {
         if entry.token.is_empty() {
             let _ = apply_preview(&app, &input.id, entry).await;
@@ -640,11 +666,13 @@ async fn apply_preview(
     } else {
         app.commit(&entry.revision, next).await?
     };
+    app.subscriptions.clear_failure(id);
     subscription_event(app, "ok", "Подписка обновлена");
     Ok((revision, profiles))
 }
 
 async fn fail_attempt(app: &App, revision: &str, id: &str, at: DateTime<Utc>, reason: &str) {
+    app.subscriptions.record_failure(id, at);
     let active = app.snapshot();
     if active.revision != revision {
         return;
@@ -652,13 +680,19 @@ async fn fail_attempt(app: &App, revision: &str, id: &str, at: DateTime<Utc>, re
     let Some(index) = subscription_index(&active.plan, id) else {
         return;
     };
-    let mut next = active.plan.clone();
-    next.subscriptions[index].last_attempt = Some(SubscriptionAttempt {
-        at,
-        ok: false,
-        reason: reason.into(),
-    });
-    let _ = app.commit_status(revision, next).await;
+    let same_failure = active.plan.subscriptions[index]
+        .last_attempt
+        .as_ref()
+        .is_some_and(|prev| !prev.ok && prev.reason == reason);
+    if !same_failure {
+        let mut next = active.plan.clone();
+        next.subscriptions[index].last_attempt = Some(SubscriptionAttempt {
+            at,
+            ok: false,
+            reason: reason.into(),
+        });
+        let _ = app.commit_status(revision, next).await;
+    }
     subscription_event(app, "warn", "Не удалось обновить подписку");
 }
 
@@ -756,12 +790,17 @@ async fn refresh_due(app: &App, now: DateTime<Utc>) {
         .map_or(0, |index| index + 1);
     let Some(source) = (0..len)
         .map(|offset| &active.plan.subscriptions[(start + offset) % len])
-        .find(|source| source.status().next_run.is_some_and(|due| due <= now))
+        .find(|source| {
+            source
+                .status_with_backoff(app.subscriptions.failure_state(&source.id))
+                .next_run
+                .is_some_and(|due| due <= now)
+        })
     else {
         return;
     };
     lock(&app.subscriptions.last_scheduled_id).clone_from(&source.id);
-    let (preview, entry) = build_preview(&active, source).await;
+    let (preview, entry) = build_preview(app, &active, source).await;
     if let Some(entry) = entry {
         if apply_preview(app, &source.id, entry).await.is_err() {
             fail_attempt(

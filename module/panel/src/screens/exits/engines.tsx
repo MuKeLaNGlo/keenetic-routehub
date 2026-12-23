@@ -35,8 +35,8 @@ export default function EnginesTab({ compact = false }: { compact?: boolean }) {
                       <div className="space-y-2 border-t border-border px-3.5 py-2.5">
                         <KV items={[
                           ['Источник', engine.source],
-                          ['Память', `${engine.ramMb} МБ`],
-                          ['Диск', `${engine.diskMb} МБ`],
+                          ['Память', engine.ramMb != null ? `${engine.ramMb} МБ` : '—'],
+                          ['Диск', engine.diskMb != null ? `${engine.diskMb} МБ` : '—'],
                           ['Используют', count(engine.usedBy, ['профиль', 'профиля', 'профилей'])],
                           ['Возможности', engine.capabilities.join(', ') || 'Не заявлены'],
                         ]} />
@@ -93,10 +93,10 @@ export default function EnginesTab({ compact = false }: { compact?: boolean }) {
                       <Boxes className="size-3.5" /> Источник: <span className="text-foreground">{e.source}</span>
                     </div>
                     <div className="flex items-center gap-1.5 text-muted-foreground">
-                      <MemoryStick className="size-3.5" /> Память: <span className="text-foreground tabular">{e.ramMb} МБ</span>
+                      <MemoryStick className="size-3.5" /> Память: <span className="text-foreground tabular">{e.ramMb != null ? `${e.ramMb} МБ` : '—'}</span>
                     </div>
                     <div className="flex items-center gap-1.5 text-muted-foreground">
-                      <HardDrive className="size-3.5" /> Диск: <span className="text-foreground tabular">{e.diskMb} МБ</span>
+                      <HardDrive className="size-3.5" /> Диск: <span className="text-foreground tabular">{e.diskMb != null ? `${e.diskMb} МБ` : '—'}</span>
                     </div>
                     <div className="flex items-center gap-1.5 text-muted-foreground">
                       Используют: <span className="text-foreground">{count(e.usedBy, ['профиль', 'профиля', 'профилей'])}</span>

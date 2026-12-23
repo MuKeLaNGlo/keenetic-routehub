@@ -14,6 +14,7 @@ import type {
   Rule,
   Runtime,
   SubscriptionStatus,
+  SystemStorageReport,
   SystemUpdateStatus,
   Topology,
   UpdateInfo,
@@ -143,7 +144,7 @@ function dev(
     { addr: v4, family: 'v4', source: binding === 'observed' ? 'arp' : 'dhcp', confirmed: binding === 'confirmed' },
   ]
   if (v6) addresses.push({ addr: v6, family: 'v6', source: 'ndp', confirmed: false })
-  return { id, hostname, vendor, kind, mac, segmentId, ssidId, addresses, binding, bindingNote, online, lastSeen: ago(seenMinAgo) }
+  return { id, hostname, vendor, kind, mac, segmentId, ssidId, addresses, binding, bindingNote, online, onlineKnown: true, connectionKnown: true, lastSeen: ago(seenMinAgo) }
 }
 
 /* ───────────────────────────── config ───────────────────────────────── */
@@ -368,7 +369,7 @@ export function seedEngines(): EngineInfo[] {
   return [
     { id: 'xray', name: 'Xray', installed: '25.9.11', available: '25.11.2', source: 'GitHub XTLS/Xray-core · подпись SHA-256', ramMb: 38, diskMb: 31, status: 'running', usedBy: 5, capabilities: ['VLESS', 'REALITY', 'XHTTP', 'Trojan', 'gRPC', 'TPROXY'] },
     { id: 'sing-box', name: 'sing-box', installed: '1.13.2', available: '1.13.4', source: 'GitHub SagerNet/sing-box · подпись SHA-256', ramMb: 29, diskMb: 24, status: 'running', usedBy: 1, capabilities: ['Hysteria2', 'VLESS', 'Trojan', 'TUIC'] },
-    { id: 'awg-keenetic', name: 'AmneziaWG KeeneticOS', installed: 'встроено (5.0.4)', available: null, source: 'KeeneticOS', ramMb: 0, diskMb: 0, status: 'stopped', usedBy: 0, capabilities: ['AWG 1.0', 'AWG 1.5', 'ASC'] },
+    { id: 'awg-keenetic', name: 'AmneziaWG KeeneticOS', installed: 'встроено (5.0.4)', available: null, source: 'KeeneticOS', ramMb: null, diskMb: null, status: 'stopped', usedBy: 0, capabilities: ['AWG 1.0', 'AWG 1.5', 'ASC'] },
     { id: 'awg-routehub', name: 'Встроенный адаптер AmneziaWG', installed: '0.9.3', available: '0.9.3', source: 'RouteHub', ramMb: 6, diskMb: 3, status: 'running', usedBy: 1, capabilities: ['AWG 2.0', 'AWG 3.1'] },
   ]
 }
@@ -416,6 +417,14 @@ export function seedRuntime(): Runtime {
         primary: { state: 'ok', method: 'https', medianMs: 31, samples: 3, measuredAt: ago(1) },
         fallback: { state: 'ok', method: 'https', medianMs: 18, samples: 3, measuredAt: ago(1) },
         active: 'primary',
+        blocklist: {
+          entries: 177_587,
+          sampleBlocked: true,
+          updatedAt: ago(180),
+          nextRefreshAt: inMin(60 * 21),
+          sizeBytes: 3_420_160,
+          refreshing: false,
+        },
       },
       'dns-office': { primary: { state: 'untested', method: 'https' }, fallback: null, active: 'none' },
     },
@@ -452,8 +461,49 @@ export function seedStrategies(): ZapretStrategy[] {
 
 export function seedGeo(): GeoSource[] {
   return [
-    { id: 'geosite', kind: 'geosite', name: 'v2fly domain-list-community', version: '2026-11-18', sizeKb: 2240, tags: 1412, lastCheck: ago(60 * 5), status: 'ok', usedTags: ['ru-blocked', 'category-ads-all', 'netflix', 'disney', 'discord', 'tiktok'] },
-    { id: 'geoip', kind: 'geoip', name: 'Loyalsoldier geoip', version: '2026-11-14', sizeKb: 5120, tags: 251, lastCheck: ago(60 * 5), status: 'stale', error: 'Новая версия не прошла проверку подписи — используется 2026-11-14', usedTags: [] },
+    {
+      id: 'geosite',
+      kind: 'geosite',
+      name: 'v2fly domain-list-community',
+      repository: 'https://github.com/v2fly/domain-list-community',
+      asset: 'dlc.dat',
+      version: '2026-11-18',
+      sizeKb: 2240,
+      sizeBytes: 2_293_760,
+      tags: 1412,
+      lastCheck: ago(60 * 5),
+      updatedAt: ago(60 * 5),
+      lastCheckedAt: ago(60 * 5),
+      nextUpdateAt: inMin(60 * 19),
+      status: 'ready',
+      auto: true,
+      frequency: 24,
+      usedTags: ['ru-blocked', 'category-ads-all', 'netflix', 'disney', 'discord', 'tiktok'],
+      usedByCount: 5,
+    },
+    {
+      id: 'geoip',
+      kind: 'geoip',
+      name: 'Loyalsoldier geoip',
+      repository: 'https://github.com/Loyalsoldier/v2ray-rules-dat',
+      asset: 'geoip.dat',
+      version: '2026-11-14',
+      sizeKb: 5120,
+      sizeBytes: 5_242_880,
+      tags: 251,
+      lastCheck: ago(60 * 5),
+      updatedAt: ago(60 * 24 * 4),
+      lastCheckedAt: ago(60 * 5),
+      lastAttemptAt: ago(60 * 5),
+      nextUpdateAt: inMin(60 * 19),
+      status: 'stale',
+      error: 'Новая версия не прошла проверку подписи — используется 2026-11-14',
+      lastError: 'Новая версия не прошла проверку подписи — используется 2026-11-14',
+      auto: true,
+      frequency: 24,
+      usedTags: [],
+      usedByCount: 0,
+    },
   ]
 }
 
@@ -552,6 +602,46 @@ export function seedSystemUpdate(): SystemUpdateStatus {
         detail: 'SIGUSR2 handoff verified',
       },
     ],
+  }
+}
+
+export function seedSystemStorage(): SystemStorageReport {
+  const breakdown = {
+    binaryBytes: 24_310_528,
+    rollbackBytes: 24_117_248,
+    geoipBytes: 7_536_640,
+    dnsBlocklistBytes: 3_420_160,
+    revisionsBytes: 1_245_184,
+    xrayCoreBytes: 18_874_368,
+    logsBytes: 2_202_009,
+    tempBytes: 430_080,
+  }
+  const safeReclaimableBytes = Math.round(breakdown.revisionsBytes * 0.85) + breakdown.logsBytes + breakdown.tempBytes
+  const reclaimableBytes = breakdown.rollbackBytes + safeReclaimableBytes
+  return {
+    mounts: [
+      {
+        id: 'install',
+        label: 'Хранилище Entware',
+        path: '/opt',
+        totalBytes: 268_435_456,
+        usedBytes: 98_566_144,
+        availableBytes: 169_869_312,
+      },
+      {
+        id: 'tmp',
+        label: 'Оперативная память (tmpfs)',
+        path: '/tmp',
+        totalBytes: 134_217_728,
+        usedBytes: 14_680_064,
+        availableBytes: 119_537_664,
+      },
+    ],
+    breakdown,
+    rollbackAvailable: true,
+    reclaimableBytes,
+    safeReclaimableBytes,
+    updateBusy: false,
   }
 }
 

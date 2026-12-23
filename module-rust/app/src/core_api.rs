@@ -252,9 +252,15 @@ async fn install(
 
 async fn check_background(app: Arc<App>, mut task: CoreTask) {
     let current = app.runtime_xray_version();
+    let fallback = app.socks_fallback();
     let result = tokio::time::timeout(
         CHECK_TIMEOUT,
-        core_store::prepare_update(&app.core_runtime_dir, &app.data_dir, &current),
+        core_store::prepare_update(
+            &app.core_runtime_dir,
+            &app.data_dir,
+            &current,
+            fallback.as_ref(),
+        ),
     )
     .await;
     let result = result.unwrap_or_else(|_| {

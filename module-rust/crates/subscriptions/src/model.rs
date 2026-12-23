@@ -249,6 +249,18 @@ pub struct SubscriptionStatus {
 }
 
 impl Subscription {
+    pub fn retry_backoff(&self, consecutive_failures: u32) -> chrono::Duration {
+        let base_mins: i64 = match consecutive_failures {
+            0 | 1 => 15,
+            2 => 30,
+            3 => 60,
+            4 => 120,
+            _ => 240,
+        };
+        let cap_mins = (i64::from(self.interval_hours.max(1)) * 60).min(240);
+        chrono::Duration::minutes(base_mins.min(cap_mins))
+    }
+
     pub fn status(&self) -> SubscriptionStatus {
         SubscriptionStatus {
             id: self.id.clone(),
@@ -263,6 +275,27 @@ impl Subscription {
                     + chrono::Duration::hours(self.interval_hours.into())
             }),
         }
+    }
+
+    pub fn status_with_backoff(
+        &self,
+        failure_state: Option<(u32, DateTime<Utc>)>,
+    ) -> SubscriptionStatus {
+        let mut status = self.status();
+        if !self.enabled {
+            return status;
+        }
+        if let Some((failures, last_failed_at)) = failure_state
+            && failures > 0
+            && self.last_attempt.as_ref().is_some_and(|a| !a.ok)
+        {
+            status.next_run = Some(last_failed_at + self.retry_backoff(failures));
+        } else if let Some(attempt) = self.last_attempt.as_ref()
+            && !attempt.ok
+        {
+            status.next_run = Some(attempt.at + self.retry_backoff(1));
+        }
+        status
     }
 }
 
@@ -294,3 +327,42 @@ impl std::fmt::Display for SubscriptionParseError {
 }
 
 impl std::error::Error for SubscriptionParseError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscription_exponential_retry_backoff_caps_at_min_interval_and_4h() {
+        let now = Utc::now();
+        let sub = Subscription {
+            id: "sub-1".into(),
+            interval_hours: 24,
+            enabled: true,
+            last_attempt: Some(SubscriptionAttempt {
+                at: now,
+                ok: false,
+                reason: "timeout".into(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(sub.retry_backoff(1), chrono::Duration::minutes(15));
+        assert_eq!(sub.retry_backoff(2), chrono::Duration::minutes(30));
+        assert_eq!(sub.retry_backoff(3), chrono::Duration::minutes(60));
+        assert_eq!(sub.retry_backoff(4), chrono::Duration::minutes(120));
+        assert_eq!(sub.retry_backoff(5), chrono::Duration::minutes(240));
+        assert_eq!(sub.retry_backoff(10), chrono::Duration::minutes(240));
+
+        let status = sub.status_with_backoff(Some((3, now)));
+        assert_eq!(status.next_run, Some(now + chrono::Duration::minutes(60)));
+
+        // When interval_hours < 4, backoff caps at interval_hours.
+        let fast_sub = Subscription {
+            interval_hours: 1,
+            ..sub
+        };
+        assert_eq!(fast_sub.retry_backoff(1), chrono::Duration::minutes(15));
+        assert_eq!(fast_sub.retry_backoff(3), chrono::Duration::minutes(60));
+        assert_eq!(fast_sub.retry_backoff(5), chrono::Duration::minutes(60));
+    }
+}

@@ -84,6 +84,7 @@ export interface LegacyPlanUpdate {
 export interface LegacyRuntime {
   vpn: NonNullable<Runtime['vpn']>
   xrayVersion?: string
+  xrayRssBytes?: number
   zapret: {
     available: boolean
     engineStatus?: 'inactive' | 'running' | 'degraded' | 'unknown'
@@ -119,10 +120,17 @@ export interface LegacyDNS {
   active?: 'primary' | 'fallback' | 'none' | 'unknown'
   primaryStatus?: unknown
   secondaryStatus?: unknown
+  blocklistEntries?: number
+  sampleBlocked?: boolean
+  blocklistUpdatedAt?: string
+  blocklistNextRefreshAt?: string
+  blocklistSizeBytes?: number
+  blocklistError?: string
+  blocklistRefreshing?: boolean
 }
 
 export interface LegacyInventory {
-  neighbors: { mac: string; address: string; label: string; fixed: boolean }[]
+  neighbors: { mac: string; address: string; label: string; fixed: boolean; online?: boolean }[]
   configured: { mac: string; active: boolean; mode?: string; reason?: string }[]
 }
 
@@ -359,7 +367,7 @@ export function makeTopology(plan: LegacyPlan, inventory: LegacyInventory, at: s
     if (existing) return existing
     const device: Device = {
       id, mac: id, hostname: label || id, vendor: '', kind: 'unknown', segmentId: segment!.id,
-      addresses: [], binding: 'observed', online: false, lastSeen: dateUnknown, connectionKnown: false,
+      addresses: [], binding: 'observed', online: false, onlineKnown: false, lastSeen: dateUnknown, connectionKnown: false,
     }
     devices.set(id, device)
     return device
@@ -370,6 +378,10 @@ export function makeTopology(plan: LegacyPlan, inventory: LegacyInventory, at: s
     const confirmed = row.fixed && unambiguous
     if (!device.addresses.some(({ addr }) => addr === row.address)) {
       device.addresses.push({ addr: row.address, family: 'v4', confirmed, source: row.fixed ? 'static' : 'arp' })
+    }
+    if (typeof row.online === 'boolean') {
+      device.onlineKnown = true
+      if (row.online) device.online = true
     }
     if (!unambiguous) device.binding = 'ambiguous'
     else if (confirmed && device.binding !== 'ambiguous') device.binding = 'confirmed'

@@ -17,7 +17,7 @@ const MAX_LINE: u64 = 65_536;
 const DEFAULT_LISTEN_PORT: u16 = 18955;
 
 // Partial JSON requests start with Go-compatible zero values.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub protocol: String,

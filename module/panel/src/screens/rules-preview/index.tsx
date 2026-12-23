@@ -9,8 +9,6 @@ import { AllRules } from '@/screens/rules/all-rules'
 import { RulesTab } from '@/screens/rules/rules-tab'
 import { ScopeSelector } from '@/screens/rules/scope'
 import { GeoTab, SetsTab } from '@/screens/rules/sets-tab'
-import { isDemo } from '@/api/mode'
-import { GeoSources } from '@/screens/rules/geo-sources'
 import { useDraft } from '@/state/draft'
 import { useServerConfig } from '@/state/resource'
 import { href, setQuery, useRoute } from '@/state/router'
@@ -108,7 +106,6 @@ export default function RulesPreview() {
                 {fallback && <RulesTab policyId={fallback.id} compact={{ rulesPath: RULES_PATH, selector: null, editorOnly: true }} />}
               </TabsContent>
               <TabsContent value="geo" className="min-w-0">
-                {!isDemo && <GeoSources />}
                 <GeoTab config={current} rulesPath={RULES_PATH} compact />
               </TabsContent>
               <SetInspector

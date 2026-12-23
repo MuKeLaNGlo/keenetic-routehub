@@ -55,12 +55,25 @@ function devicePolicy(device: Device, config: Config | undefined): string {
   return settings.mode === 'fixed-exit' && settings.fixedExit ? actionLabel({ config }, settings.fixedExit) : MODE_META[settings.mode].label
 }
 
+function hasDistinctLastSeen(lastSeen: string | undefined, fetchedAt: string | undefined): boolean {
+  if (!lastSeen || lastSeen === '1970-01-01T00:00:00Z' || lastSeen === fetchedAt) return false
+  const seenMs = Date.parse(lastSeen)
+  if (!Number.isFinite(seenMs) || seenMs <= 0) return false
+  if (fetchedAt) {
+    const fetchedMs = Date.parse(fetchedAt)
+    if (Number.isFinite(fetchedMs) && seenMs === fetchedMs) return false
+  }
+  return true
+}
+
 function DeviceRow({ device, topo, config, to }: { device: Device; topo: Topology; config?: Config; to: string }) {
   const change = useDeviceChange(device.id)
   const name = deviceName(device, config)
   const ssid = topo.ssids.find(({ id }) => id === device.ssidId)
   const binding = BINDING[device.binding]
-  const connectionKnown = device.connectionKnown !== false
+  const hasOnline = (device.onlineKnown ?? device.connectionKnown) !== false
+  const mediumLabel = ssid?.name ?? (device.connectionKnown !== false && topo.ssids.length > 0 ? 'Кабель' : 'Тип подключения неизвестен')
+  const showLastSeen = hasOnline && !device.online && hasDistinctLastSeen(device.lastSeen, topo.fetchedAt)
   const ip = deviceIp(device) ?? deviceIp(device, 'v6')
   return (
     <li>
@@ -79,13 +92,13 @@ function DeviceRow({ device, topo, config, to }: { device: Device; topo: Topolog
         </span>
         <span className="devices-preview__network min-w-0 text-[12.5px] leading-snug">
           <span className="block [overflow-wrap:anywhere]">{segmentName(topo, device.segmentId)}</span>
-          <span className="block truncate text-[11.5px] text-muted-foreground" title={ssid?.name}>{ssid?.name ?? (connectionKnown ? 'Кабель' : 'Тип подключения неизвестен')}</span>
+          <span className="block truncate text-[11.5px] text-muted-foreground" title={ssid?.name}>{mediumLabel}</span>
         </span>
         <span className="devices-preview__status min-w-0 text-[12px] leading-snug">
           <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-            <StatusDot tone={connectionKnown && device.online ? 'ok' : 'muted'} />
-            <span>{connectionKnown ? device.online ? 'В сети' : 'Не в сети' : 'Нет данных о подключении'}</span>
-            {connectionKnown && !device.online && <TimeAgo at={device.lastSeen} className="text-[11.5px] text-muted-foreground" />}
+            <StatusDot tone={hasOnline && device.online ? 'ok' : 'muted'} />
+            <span>{hasOnline ? device.online ? 'В сети' : 'Не в сети' : 'Нет данных о подключении'}</span>
+            {showLastSeen && <TimeAgo at={device.lastSeen} className="text-[11.5px] text-muted-foreground" />}
           </span>
           <span className={cn('block text-[11.5px] [overflow-wrap:anywhere]', binding.tone)}>{binding.label}</span>
         </span>
@@ -120,10 +133,14 @@ export default function DevicesPreview() {
     (!needle || [deviceName(device, config), device.hostname, device.vendor, device.mac, ...device.addresses.map(({ addr }) => addr)]
       .some((value) => value.toLocaleLowerCase('ru').includes(needle)))
   ))
-  const online = matching.filter(({ online, connectionKnown }) => connectionKnown !== false && online)
+  const online = matching.filter(({ online: isOnline, onlineKnown, connectionKnown }) => (onlineKnown ?? connectionKnown) !== false && isOnline)
   const attention = matching.filter(needsAttention)
   const visible = [...(filter === 'online' ? online : filter === 'attention' ? attention : matching)]
-    .sort((left, right) => Number(right.online) - Number(left.online) || order.compare(deviceName(left, config), deviceName(right, config)))
+    .sort((left, right) => {
+      const rightOn = Number((right.onlineKnown ?? right.connectionKnown) !== false && right.online)
+      const leftOn = Number((left.onlineKnown ?? left.connectionKnown) !== false && left.online)
+      return rightOn - leftOn || order.compare(deviceName(left, config), deviceName(right, config))
+    })
   const filtered = segment !== 'all' || filter !== 'all' || address !== 'all' || policy !== 'all' || !!needle
   const queryParams = Object.fromEntries(route.query)
 

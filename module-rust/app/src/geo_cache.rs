@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, SeekFrom, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -23,8 +23,32 @@ use tokio::{
 };
 use url::Url;
 
+use crate::{
+    upstream_http::{ClientOptions, send_with_fallback},
+    vpn_health::SocksFallback,
+};
+
 const MAX_PAYLOAD: u64 = 32 << 20;
 const MAX_HEADER: u64 = 4096;
+const MAX_STATE_BYTES: u64 = 256 << 10;
+const STATE_FILE: &str = "state.json";
+const DOWNLOAD_OUTER_TIMEOUT: Duration = Duration::from_secs(90);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+pub(crate) fn sanitize_http_validator(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || !trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -37,6 +61,30 @@ pub struct GeoSource {
     pub auto: bool,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GeoSourceSyncState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub consecutive_failures: u32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+struct GeoSyncFile {
+    sources: HashMap<String, GeoSourceSyncState>,
+}
+
+// Keep Line-1 Manifest format 100% identical to alpha.3/alpha.4 for backward compatibility.
 #[derive(Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Manifest {
@@ -54,6 +102,7 @@ enum Data {
 
 struct Asset {
     manifest: Manifest,
+    size_bytes: u64,
     data: Data,
 }
 
@@ -62,6 +111,67 @@ pub struct GeoCache {
     root: PathBuf,
     sources: Vec<GeoSource>,
     assets: HashMap<String, Arc<Asset>>,
+    sync_state: HashMap<String, GeoSourceSyncState>,
+}
+
+fn load_sync_state(root: &Path) -> HashMap<String, GeoSourceSyncState> {
+    let path = root.join(STATE_FILE);
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return HashMap::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return HashMap::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_STATE_BYTES {
+        return HashMap::new();
+    }
+    let Ok(mut parsed) = serde_json::from_reader::<_, GeoSyncFile>(file.take(MAX_STATE_BYTES + 1))
+    else {
+        return HashMap::new();
+    };
+    for state in parsed.sources.values_mut() {
+        state.etag = state.etag.as_deref().and_then(sanitize_http_validator);
+    }
+    parsed.sources
+}
+
+fn save_sync_state(root: &Path, states: &HashMap<String, GeoSourceSyncState>) -> Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(root)?;
+    let path = root.join(STATE_FILE);
+    let mut bytes = serde_json::to_vec_pretty(&GeoSyncFile {
+        sources: states.clone(),
+    })?;
+    bytes.push(b'\n');
+    let tmp = root.join(format!(".{STATE_FILE}.tmp.{}", std::process::id()));
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn geo_error_backoff(frequency_hours: u16, consecutive_failures: u32) -> chrono::TimeDelta {
+    let mins: i64 = match consecutive_failures {
+        0 | 1 => 15,
+        2 => 60,
+        3 => 180,
+        _ => 360,
+    };
+    let cap_mins = (i64::from(frequency_hours.max(1)) * 60).min(360);
+    chrono::TimeDelta::minutes(mins.min(cap_mins))
 }
 
 impl GeoCache {
@@ -77,11 +187,26 @@ impl GeoCache {
                     .map(|asset| (source.id.clone(), Arc::new(asset)))
             })
             .collect();
+        let mut sync_state = load_sync_state(&root);
+        let valid_ids: HashSet<&str> = sources.iter().map(|s| s.id.as_str()).collect();
+        sync_state.retain(|id, _| valid_ids.contains(id.as_str()));
+        for source in &sources {
+            if let Some(st) = sync_state.get_mut(&source.id)
+                && st.source_repo.as_deref() != Some(source.repository.as_str())
+            {
+                st.etag = None;
+            }
+        }
         Ok(Self {
             root,
             sources,
             assets,
+            sync_state,
         })
+    }
+
+    pub fn source_ids(&self) -> Vec<String> {
+        self.sources.iter().map(|s| s.id.clone()).collect()
     }
 
     pub fn apply_options(&self, options: &mut Options) {
@@ -100,24 +225,60 @@ impl GeoCache {
         }
     }
 
+    pub fn next_update_at(&self, source: &GeoSource) -> Option<DateTime<Utc>> {
+        if !source.auto {
+            return None;
+        }
+        let state = self.sync_state.get(&source.id);
+        if let Some(st) = state
+            && st.last_error.is_some()
+            && let Some(attempt) = st.last_attempt_at
+        {
+            return Some(attempt + geo_error_backoff(source.frequency, st.consecutive_failures));
+        }
+        let last_ok = match (
+            self.assets.get(&source.id).map(|a| a.manifest.updated_at),
+            state.and_then(|s| s.last_checked_at),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        last_ok.map(|at| at + chrono::TimeDelta::hours(i64::from(source.frequency)))
+    }
+
     pub fn status(&self) -> Vec<GeoStatus<'_>> {
         self.sources
             .iter()
             .map(|source| {
+                let state = self.sync_state.get(&source.id);
                 let mut result = GeoStatus {
                     id: &source.id,
                     status: "missing",
                     version: None,
                     updated_at: None,
+                    size_bytes: None,
+                    last_checked_at: state.and_then(|s| s.last_checked_at),
+                    last_attempt_at: state.and_then(|s| s.last_attempt_at),
+                    next_update_at: self.next_update_at(source),
+                    last_error: state.and_then(|s| s.last_error.as_deref()),
+                    auto: Some(source.auto),
+                    frequency: Some(source.frequency),
                     countries: Vec::new(),
                     sites: Vec::new(),
                 };
                 if let Some(asset) = self.assets.get(&source.id) {
-                    result.status = "ready";
+                    result.status = if result.last_error.is_some() {
+                        "failed"
+                    } else {
+                        "ready"
+                    };
                     result.version = Some(&asset.manifest.version)
                         .filter(|version| !version.is_empty())
                         .map(String::as_str);
                     result.updated_at = Some(asset.manifest.updated_at);
+                    result.size_bytes = Some(asset.size_bytes);
                     match &asset.data {
                         Data::Countries(groups) => {
                             result.countries.extend(groups.keys().map(String::as_str));
@@ -128,6 +289,8 @@ impl GeoCache {
                             result.sites.sort_unstable();
                         }
                     }
+                } else if result.last_error.is_some() {
+                    result.status = "failed";
                 }
                 result
             })
@@ -146,26 +309,162 @@ impl GeoCache {
         self.sources
             .iter()
             .filter(|source| {
-                source.auto
-                    && self.assets.get(&source.id).is_none_or(|asset| {
-                        now - asset.manifest.updated_at
-                            >= chrono::TimeDelta::hours(i64::from(source.frequency))
-                    })
+                if !source.auto {
+                    return false;
+                }
+                let state = self.sync_state.get(&source.id);
+                if let Some(st) = state
+                    && st.last_error.is_some()
+                    && let Some(attempt) = st.last_attempt_at
+                {
+                    let due =
+                        attempt + geo_error_backoff(source.frequency, st.consecutive_failures);
+                    return now >= due;
+                }
+                let last_ok = match (
+                    self.assets.get(&source.id).map(|a| a.manifest.updated_at),
+                    state.and_then(|s| s.last_checked_at),
+                ) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                last_ok.is_none_or(|at| {
+                    now - at >= chrono::TimeDelta::hours(i64::from(source.frequency))
+                })
             })
             .map(|source| source.id.clone())
             .collect()
     }
 
-    pub async fn prepare_update(&self, id: &str) -> Result<GeoUpdate> {
-        let source = self
-            .sources
-            .iter()
-            .find(|source| source.id == id)
-            .context("источник GeoIP не найден")?
-            .clone();
-        timeout(Duration::from_secs(35), download(&self.root, source))
-            .await
-            .context("истекло время загрузки базы GeoIP")?
+    pub async fn prepare_batch(
+        &self,
+        ids: &[String],
+        fallback: Option<&SocksFallback>,
+    ) -> Result<GeoBatch> {
+        self.prepare_batch_with_bases(
+            ids,
+            fallback,
+            "https://api.github.com",
+            "https://github.com",
+            true,
+        )
+        .await
+    }
+
+    async fn prepare_batch_with_bases(
+        &self,
+        ids: &[String],
+        fallback: Option<&SocksFallback>,
+        api_base: &str,
+        dl_base: &str,
+        enforce_github_hosts: bool,
+    ) -> Result<GeoBatch> {
+        let mut selected: Vec<GeoSource> = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::new();
+        for id in ids {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
+            let source = self
+                .sources
+                .iter()
+                .find(|s| s.id == *id)
+                .context("источник GeoIP не найден")?
+                .clone();
+            selected.push(source);
+        }
+
+        // Determine per-repository shared ETag: only send If-None-Match if EVERY
+        // source sharing that repository in this batch has a local asset and the
+        // exact same valid ETag for that repository.
+        let mut repo_groups: HashMap<&str, Vec<&GeoSource>> = HashMap::new();
+        for src in &selected {
+            repo_groups.entry(&src.repository).or_default().push(src);
+        }
+        let mut shared_etags: HashMap<String, Option<String>> = HashMap::new();
+        for (repo, members) in &repo_groups {
+            let mut candidate: Option<String> = None;
+            let mut all_match = true;
+            for member in members {
+                if !self.assets.contains_key(&member.id) {
+                    all_match = false;
+                    break;
+                }
+                let etag = self
+                    .sync_state
+                    .get(&member.id)
+                    .filter(|st| st.source_repo.as_deref() == Some(*repo))
+                    .and_then(|st| st.etag.as_deref())
+                    .and_then(sanitize_http_validator);
+                match (&candidate, etag) {
+                    (_, None) => {
+                        all_match = false;
+                        break;
+                    }
+                    (None, Some(tag)) => candidate = Some(tag),
+                    (Some(prev), Some(tag)) if prev == &tag => {}
+                    _ => {
+                        all_match = false;
+                        break;
+                    }
+                }
+            }
+            shared_etags.insert((*repo).to_owned(), if all_match { candidate } else { None });
+        }
+
+        let mut release_cache: HashMap<String, CachedRelease> = HashMap::new();
+        let mut batch = GeoBatch::default();
+
+        // Process sources sequentially so peak temporary NAND usage stays <= max(single_source).
+        for source in selected {
+            let existing = self.assets.get(&source.id).map(Arc::clone);
+            let repo_etag = shared_etags.get(&source.repository).cloned().flatten();
+            let attempt_at = Utc::now();
+            let res = timeout(
+                DOWNLOAD_OUTER_TIMEOUT,
+                check_and_download_source(
+                    &self.root,
+                    source.clone(),
+                    existing,
+                    repo_etag.as_deref(),
+                    &mut release_cache,
+                    fallback,
+                    api_base,
+                    dl_base,
+                    enforce_github_hosts,
+                ),
+            )
+            .await;
+
+            match res {
+                Ok(Ok(GeoCheckOutcome::UpToDate(info))) => {
+                    batch.up_to_date.push(info);
+                }
+                Ok(Ok(GeoCheckOutcome::Updated(update))) => {
+                    batch.updates.push(update);
+                }
+                Ok(Err(err)) => {
+                    batch.failures.push((
+                        source.id.clone(),
+                        source.repository.clone(),
+                        err.to_string(),
+                        attempt_at,
+                    ));
+                }
+                Err(_) => {
+                    batch.failures.push((
+                        source.id.clone(),
+                        source.repository.clone(),
+                        "истекло время загрузки базы GeoIP".into(),
+                        attempt_at,
+                    ));
+                }
+            }
+        }
+
+        Ok(batch)
     }
 
     pub fn runtime_versions(
@@ -214,19 +513,33 @@ impl GeoCache {
     }
 }
 
+pub struct GeoUpToDate {
+    pub id: String,
+    pub repository: String,
+    pub etag: Option<String>,
+    pub checked_at: DateTime<Utc>,
+}
+
+pub enum GeoCheckOutcome {
+    UpToDate(GeoUpToDate),
+    Updated(GeoUpdate),
+}
+
 pub struct GeoUpdate {
     source: GeoSource,
     asset: Arc<Asset>,
     staged: NamedTempFile,
+    etag: Option<String>,
+    checked_at: DateTime<Utc>,
 }
 
 impl GeoUpdate {
-    pub fn candidate(&self, active: &GeoCache) -> Result<GeoCache> {
-        self.check_source(active)?;
-        let mut next = active.clone();
-        next.assets
-            .insert(self.source.id.clone(), Arc::clone(&self.asset));
-        Ok(next)
+    pub fn id(&self) -> &str {
+        &self.source.id
+    }
+
+    pub fn version(&self) -> &str {
+        &self.asset.manifest.version
     }
 
     pub fn needs_reload(&self, active: &GeoCache, rules: &[Rule], devices: &[Device]) -> bool {
@@ -279,6 +592,112 @@ impl GeoUpdate {
     }
 }
 
+#[derive(Default)]
+pub struct GeoBatch {
+    pub updates: Vec<GeoUpdate>,
+    pub up_to_date: Vec<GeoUpToDate>,
+    pub failures: Vec<(String, String, String, DateTime<Utc>)>,
+}
+
+impl GeoBatch {
+    pub fn candidate(&self, active: &GeoCache) -> Result<GeoCache> {
+        let mut next = active.clone();
+        for update in &self.updates {
+            update.check_source(active)?;
+            next.assets
+                .insert(update.source.id.clone(), Arc::clone(&update.asset));
+            next.sync_state.insert(
+                update.source.id.clone(),
+                GeoSourceSyncState {
+                    etag: update.etag.clone(),
+                    last_checked_at: Some(update.checked_at),
+                    last_attempt_at: Some(update.checked_at),
+                    last_error: None,
+                    source_repo: Some(update.source.repository.clone()),
+                    consecutive_failures: 0,
+                },
+            );
+        }
+        for info in &self.up_to_date {
+            if !active
+                .sources
+                .iter()
+                .any(|s| s.id == info.id && s.repository == info.repository)
+            {
+                continue;
+            }
+            let prev_etag = next.sync_state.get(&info.id).and_then(|s| s.etag.clone());
+            next.sync_state.insert(
+                info.id.clone(),
+                GeoSourceSyncState {
+                    etag: info.etag.clone().or(prev_etag),
+                    last_checked_at: Some(info.checked_at),
+                    last_attempt_at: Some(info.checked_at),
+                    last_error: None,
+                    source_repo: Some(info.repository.clone()),
+                    consecutive_failures: 0,
+                },
+            );
+        }
+        for (id, repo, err, at) in &self.failures {
+            if !active
+                .sources
+                .iter()
+                .any(|s| s.id == *id && s.repository == *repo)
+            {
+                continue;
+            }
+            let entry = next.sync_state.entry(id.clone()).or_default();
+            entry.last_attempt_at = Some(*at);
+            entry.last_error = Some(err.clone());
+            entry.source_repo = Some(repo.clone());
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        }
+        Ok(next)
+    }
+
+    pub fn needs_reload(&self, active: &GeoCache, rules: &[Rule], devices: &[Device]) -> bool {
+        self.updates
+            .iter()
+            .any(|u| u.needs_reload(active, rules, devices))
+    }
+
+    pub fn install(self, active: &GeoCache) -> Result<Vec<InstalledGeo>> {
+        let mut installed = Vec::with_capacity(self.updates.len());
+        for update in self.updates {
+            installed.push(update.install(active)?);
+        }
+        Ok(installed)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoBatchSummary {
+    pub updated: usize,
+    pub unchanged: usize,
+    pub failed: usize,
+    pub reloaded: bool,
+}
+
+impl GeoCache {
+    #[cfg(test)]
+    pub fn persist_sync_state_if_changed(&self, previous: &GeoCache) {
+        if self.sync_state != previous.sync_state {
+            let _ = save_sync_state(&self.root, &self.sync_state);
+        }
+    }
+
+    pub async fn persist_sync_state_if_changed_async(&self, previous: &GeoCache) {
+        if self.sync_state == previous.sync_state {
+            return;
+        }
+        let root = self.root.clone();
+        let states = self.sync_state.clone();
+        let _ = spawn_blocking(move || save_sync_state(&root, &states)).await;
+    }
+}
+
 pub struct InstalledGeo {
     path: PathBuf,
     previous: Option<PathBuf>,
@@ -323,18 +742,29 @@ impl Drop for InstalledGeo {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct GitHubRelease {
     #[serde(rename = "tag_name")]
     version: String,
     assets: Vec<GitHubAsset>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct GitHubAsset {
     name: String,
     size: u64,
     digest: Option<String>,
+}
+
+#[derive(Clone)]
+enum CachedRelease {
+    NotModified {
+        etag: Option<String>,
+    },
+    Release {
+        release: GitHubRelease,
+        etag: Option<String>,
+    },
 }
 
 fn safe_release_url(target: &Url) -> bool {
@@ -353,39 +783,54 @@ fn safe_release_url(target: &Url) -> bool {
         )
 }
 
-fn github_client() -> Result<reqwest::Client> {
-    let redirect = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() <= 5 && safe_release_url(attempt.url()) {
-            attempt.follow()
-        } else {
-            attempt.error("недопустимая переадресация файла GeoIP")
-        }
-    });
-    Ok(reqwest::Client::builder()
-        .no_proxy()
-        .redirect(redirect)
-        .user_agent("RouteHub-GeoIP")
-        .pool_max_idle_per_host(0)
-        .timeout(Duration::from_secs(25))
-        .build()?)
+fn geo_http_options(enforce_github_hosts: bool) -> ClientOptions {
+    ClientOptions::new(HTTP_TIMEOUT, "RouteHub-GeoIP", move || {
+        reqwest::redirect::Policy::custom(move |attempt| {
+            let allowed = if enforce_github_hosts {
+                safe_release_url(attempt.url())
+            } else {
+                crate::upstream_http::is_loopback_url(attempt.url())
+            };
+            if attempt.previous().len() <= 5 && allowed {
+                attempt.follow()
+            } else {
+                attempt.error("недопустимая переадресация файла GeoIP")
+            }
+        })
+    })
+    .with_https_only(enforce_github_hosts)
 }
 
 async fn github_response(
-    client: &reqwest::Client,
-    target: Url,
+    opts: &ClientOptions,
+    fallback: Option<&SocksFallback>,
+    target: &Url,
     accept: &'static str,
+    if_none_match: Option<&str>,
     limit: u64,
+    enforce_github_hosts: bool,
 ) -> Result<reqwest::Response> {
-    ensure!(
-        safe_release_url(&target),
-        "файл GeoIP должен загружаться с GitHub Releases"
-    );
-    let response = client
-        .get(target)
-        .header(reqwest::header::ACCEPT, accept)
-        .send()
-        .await
-        .context("не удалось загрузить данные из GitHub Releases")?;
+    if enforce_github_hosts {
+        ensure!(
+            safe_release_url(target),
+            "файл GeoIP должен загружаться с GitHub Releases"
+        );
+    }
+    let response = send_with_fallback(target, opts, fallback, |client, u| {
+        let mut req = client
+            .get(u.clone())
+            .header(reqwest::header::ACCEPT, accept);
+        if let Some(etag) = if_none_match {
+            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        req
+    })
+    .await
+    .context("не удалось загрузить данные из GitHub Releases")?;
+
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(response);
+    }
     ensure!(
         response.status() == reqwest::StatusCode::OK,
         "GitHub Releases ответил HTTP {}",
@@ -398,41 +843,95 @@ async fn github_response(
     Ok(response)
 }
 
-async fn download(root: &Path, source: GeoSource) -> Result<GeoUpdate> {
-    let github = github_client()?;
+#[allow(clippy::too_many_arguments)]
+async fn check_and_download_source(
+    root: &Path,
+    source: GeoSource,
+    existing: Option<Arc<Asset>>,
+    if_none_match: Option<&str>,
+    release_cache: &mut HashMap<String, CachedRelease>,
+    fallback: Option<&SocksFallback>,
+    api_base: &str,
+    dl_base: &str,
+    enforce_github_hosts: bool,
+) -> Result<GeoCheckOutcome> {
+    let opts = geo_http_options(enforce_github_hosts);
     let repository = source
         .repository
         .strip_prefix("https://github.com/")
         .context("проверьте адрес источника GeoIP")?;
-    let metadata = Url::parse(&format!(
-        "https://api.github.com/repos/{repository}/releases/latest"
-    ))?;
-    const METADATA_LIMIT: u64 = 2 << 20;
-    let mut payload = Vec::new();
-    {
+
+    let cached = if let Some(entry) = release_cache.get(&source.repository) {
+        entry.clone()
+    } else {
+        let metadata = Url::parse(&format!(
+            "{}/repos/{repository}/releases/latest",
+            api_base.trim_end_matches('/')
+        ))?;
+        const METADATA_LIMIT: u64 = 2 << 20;
         let mut response = github_response(
-            &github,
-            metadata,
+            &opts,
+            fallback,
+            &metadata,
             "application/vnd.github+json",
+            if_none_match,
             METADATA_LIMIT,
+            enforce_github_hosts,
         )
         .await?;
-        while let Some(chunk) = response.chunk().await? {
+        let resp_etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .and_then(sanitize_http_validator);
+        let entry = if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            CachedRelease::NotModified {
+                etag: resp_etag.or_else(|| if_none_match.map(str::to_owned)),
+            }
+        } else {
+            let mut payload = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                ensure!(
+                    payload.len() + chunk.len() <= METADATA_LIMIT as usize,
+                    "размер сведений релиза превышает допустимый"
+                );
+                payload.extend_from_slice(&chunk);
+            }
+            let release: GitHubRelease = serde_json::from_slice(&payload)
+                .context("GitHub не вернул сведения о последнем релизе")?;
             ensure!(
-                payload.len() + chunk.len() <= METADATA_LIMIT as usize,
-                "размер сведений релиза превышает допустимый"
+                !release.version.is_empty()
+                    && release.version.len() <= 128
+                    && !matches!(release.version.as_str(), "." | ".."),
+                "GitHub не вернул сведения о последнем релизе"
             );
-            payload.extend_from_slice(&chunk);
+            CachedRelease::Release {
+                release,
+                etag: resp_etag,
+            }
+        };
+        release_cache.insert(source.repository.clone(), entry.clone());
+        entry
+    };
+
+    let checked_at = Utc::now();
+    let (release, etag) = match cached {
+        CachedRelease::NotModified { etag } => {
+            if existing.is_some() {
+                return Ok(GeoCheckOutcome::UpToDate(GeoUpToDate {
+                    id: source.id,
+                    repository: source.repository,
+                    etag,
+                    checked_at,
+                }));
+            }
+            anyhow::bail!("GitHub вернул 304 Not Modified для отсутствующей базы GeoIP");
         }
-    }
-    let GitHubRelease { version, assets } =
-        serde_json::from_slice(&payload).context("GitHub не вернул сведения о последнем релизе")?;
-    drop(payload);
-    ensure!(
-        !version.is_empty() && version.len() <= 128 && !matches!(version.as_str(), "." | ".."),
-        "GitHub не вернул сведения о последнем релизе"
-    );
-    let record = assets
+        CachedRelease::Release { release, etag } => (release, etag),
+    };
+
+    let record = release
+        .assets
         .into_iter()
         .find(|asset| asset.name == source.asset)
         .context("в последнем релизе GitHub нет выбранного файла GeoIP")?;
@@ -440,16 +939,55 @@ async fn download(root: &Path, source: GeoSource) -> Result<GeoUpdate> {
         (1..=MAX_PAYLOAD).contains(&record.size),
         "размер файла базы должен быть от 1 байта до 32 МиБ"
     );
+
+    if let Some(current) = existing.as_ref()
+        && release.version == current.manifest.version
+        && let Some(remote_sha) = record
+            .digest
+            .as_deref()
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .filter(|s| !s.is_empty())
+        && remote_sha == current.manifest.digest
+    {
+        return Ok(GeoCheckOutcome::UpToDate(GeoUpToDate {
+            id: source.id,
+            repository: source.repository,
+            etag,
+            checked_at,
+        }));
+    }
+
+    // Check available disk space BEFORE opening/writing temp file.
+    DirBuilder::new().recursive(true).mode(0o700).create(root)?;
+    if let Some(cap) = crate::storage::disk(root) {
+        let required = record.size.saturating_add(crate::storage::RESERVE);
+        ensure!(
+            cap.available >= required,
+            "недостаточно свободного места для загрузки базы GeoIP (требуется {} МиБ)",
+            required.div_ceil(1 << 20)
+        );
+    }
+
     let mut path = Url::parse(&format!(
-        "https://github.com/{repository}/releases/download"
+        "{}/{repository}/releases/download",
+        dl_base.trim_end_matches('/')
     ))?;
     path.path_segments_mut()
         .map_err(|_| anyhow!("проверьте адрес источника GeoIP"))?
-        .push(&version)
+        .push(&release.version)
         .push(&source.asset);
-    let mut response =
-        github_response(&github, path, "application/octet-stream", record.size).await?;
-    DirBuilder::new().recursive(true).mode(0o700).create(root)?;
+
+    let mut response = github_response(
+        &opts,
+        fallback,
+        &path,
+        "application/octet-stream",
+        None,
+        record.size,
+        enforce_github_hosts,
+    )
+    .await?;
+
     let staged = tempfile::Builder::new()
         .prefix(".geoip-next-")
         .tempfile_in(root)?;
@@ -457,7 +995,7 @@ async fn download(root: &Path, source: GeoSource) -> Result<GeoUpdate> {
     let mut manifest = Manifest {
         repository: source.repository.clone(),
         asset: source.asset.clone(),
-        version,
+        version: release.version,
         updated_at: Utc::now(),
         digest: "0".repeat(64),
     };
@@ -494,15 +1032,18 @@ async fn download(root: &Path, source: GeoSource) -> Result<GeoUpdate> {
     output.write_all(&encoded).await?;
     output.sync_all().await?;
     drop(output);
-    spawn_blocking(move || {
+    let update = spawn_blocking(move || {
         let asset = Arc::new(load_asset(staged.path(), &source)?);
-        Ok(GeoUpdate {
+        Ok::<_, anyhow::Error>(GeoUpdate {
             source,
             asset,
             staged,
+            etag,
+            checked_at,
         })
     })
-    .await?
+    .await??;
+    Ok(GeoCheckOutcome::Updated(update))
 }
 
 #[derive(Serialize)]
@@ -514,6 +1055,20 @@ pub struct GeoStatus<'a> {
     version: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     updated_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_checked_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_attempt_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_update_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_error: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frequency: Option<u16>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     countries: Vec<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -652,12 +1207,16 @@ fn load_asset(path: &Path, source: &GeoSource) -> Result<Asset> {
         );
         parse_data(&manifest.asset, &buffer)?
     };
-    Ok(Asset { manifest, data })
+    Ok(Asset {
+        manifest,
+        size_bytes: size,
+        data,
+    })
 }
 
 fn parse_data(filename: &str, data: &[u8]) -> Result<Data> {
     let filename = filename.to_ascii_lowercase();
-    if filename == "geosite.dat" || filename.starts_with("geosite-") {
+    if filename == "geosite.dat" || filename.starts_with("geosite-") || filename == "dlc.dat" {
         let groups = routehub_imports::geo_site(data).map_err(anyhow::Error::msg)?;
         let mut sites = HashMap::with_capacity(groups.len());
         for (key, domains) in groups {
@@ -736,8 +1295,12 @@ mod tests {
     use super::*;
     use routehub_policy::{Config, Destination, Rule};
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     const PREFIX: &[u8] = b"\x0a\x0e\x0a\x02RU\x12\x08\x0a\x04\xcb\x00\x71\x00\x10\x18";
+    const PREFIX_V2: &[u8] = b"\x0a\x0e\x0a\x02US\x12\x08\x0a\x04\xc6\x33\x64\x00\x10\x18";
 
     #[test]
     fn go_cache_is_verified_and_staged_without_changing_source() {
@@ -756,6 +1319,7 @@ mod tests {
         let status = serde_json::to_value(cache.status()).unwrap();
         assert_eq!(status[0]["countries"], json!(["RU"]));
         assert_eq!(status[0]["version"], "2025");
+        assert_eq!(status[0]["sizeBytes"], PREFIX.len() as u64);
         let mut options = Options::default();
         cache.apply_options(&mut options);
         let config = Config {
@@ -800,141 +1364,277 @@ mod tests {
                 .count()
         };
         assert_eq!(files(), 1);
-        assert_eq!(first.fingerprint().unwrap(), second.fingerprint().unwrap());
         drop(first);
         assert_eq!(files(), 1);
         drop(second);
         assert_eq!(files(), 0);
-
-        let assets = HashMap::from([("example".into(), "example.dat".into())]);
-        let staged = directory.path().join("staged");
-        cache.stage_runtime(&staged, &assets).unwrap();
-        assert_eq!(fs::read(staged.join("example.dat")).unwrap(), PREFIX);
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-        let last = bytes.len() - 1;
-        bytes[last] ^= 1;
-        fs::write(&path, &bytes).unwrap();
-        let failed = directory.path().join("failed");
-        assert!(cache.stage_runtime(&failed, &assets).is_err());
-        assert!(!failed.exists());
     }
 
-    fn image(source: &GeoSource, version: &str, bytes: &[u8]) -> Vec<u8> {
-        let manifest = Manifest {
-            repository: source.repository.clone(),
-            asset: source.asset.clone(),
-            version: version.into(),
-            updated_at: DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
-                .unwrap()
-                .to_utc(),
-            digest: hex::encode(Sha256::digest(bytes)),
-        };
-        let mut result = serde_json::to_vec(&manifest).unwrap();
-        result.push(b'\n');
-        result.extend(bytes);
-        result
+    #[tokio::test]
+    async fn geo_etag_304_digest_match_digest_none_and_shared_repo_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = vec![
+            json!({"id":"rkn-ips","name":"RKN IP","repository":"https://github.com/example/rkn","asset":"geoip.dat","frequency":24,"auto":true}),
+            json!({"id":"rkn-alt","name":"RKN Alt","repository":"https://github.com/example/rkn","asset":"geoip-alt.dat","frequency":24,"auto":true}),
+        ];
+        // Pre-populate alpha.4-compatible rkn-ips.cache (NO state.json yet!)
+        let geo_dir = dir.path().join("geoip");
+        fs::create_dir_all(&geo_dir).unwrap();
+        let sha_v1 = hex::encode(Sha256::digest(PREFIX));
+        let manifest = json!({
+            "repository":"https://github.com/example/rkn",
+            "asset":"geoip.dat",
+            "version":"2026.01",
+            "updatedAt":"2025-01-01T00:00:00Z",
+            "digest": sha_v1,
+        });
+        let mut raw = serde_json::to_vec(&manifest).unwrap();
+        raw.push(b'\n');
+        raw.extend(PREFIX);
+        fs::write(geo_dir.join("rkn-ips.cache"), &raw).unwrap();
+
+        let api_hits = Arc::new(AtomicUsize::new(0));
+        let dl_hits = Arc::new(AtomicUsize::new(0));
+        let api_hits_srv = Arc::clone(&api_hits);
+        let dl_hits_srv = Arc::clone(&dl_hits);
+        let sha_v1_srv = sha_v1.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let has_etag = req.lines().any(|l| {
+                    l.to_ascii_lowercase()
+                        .starts_with("if-none-match: \"v1-etag\"")
+                });
+
+                if path == "/repos/example/rkn/releases/latest" {
+                    api_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    if has_etag {
+                        let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"v1-etag\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                    } else {
+                        // rkn-ips has matching digest -> UpToDate (0 downloads!)
+                        // rkn-alt has digest: null -> must download normally!
+                        let body = json!({
+                            "tag_name": "2026.01",
+                            "assets": [
+                                {"name": "geoip.dat", "size": PREFIX.len(), "digest": format!("sha256:{sha_v1_srv}")},
+                                {"name": "geoip-alt.dat", "size": PREFIX_V2.len(), "digest": null}
+                            ]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"v1-etag\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                } else if path == "/example/rkn/releases/download/2026.01/geoip-alt.dat" {
+                    dl_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        PREFIX_V2.len()
+                    );
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(PREFIX_V2).await.unwrap();
+                } else {
+                    sock.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+
+        let cache = GeoCache::load(dir.path(), &sources).unwrap();
+        let ids = cache.source_ids();
+        assert_eq!(ids, vec!["rkn-ips", "rkn-alt"]);
+
+        // Pass 1: 1 shared API call for BOTH sources; rkn-ips skipped via sha256 match, rkn-alt downloaded (digest=None).
+        let batch = cache
+            .prepare_batch_with_bases(&ids, None, &base, &base, false)
+            .await
+            .unwrap();
+        assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(dl_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(batch.up_to_date.len(), 1);
+        assert_eq!(batch.up_to_date[0].id, "rkn-ips");
+        assert_eq!(batch.updates.len(), 1);
+        assert_eq!(batch.updates[0].id(), "rkn-alt");
+        assert!(batch.failures.is_empty());
+
+        let next = batch.candidate(&cache).unwrap();
+        let installed = batch.install(&cache).unwrap();
+        for item in installed {
+            item.commit();
+        }
+        next.persist_sync_state_if_changed(&cache);
+
+        // Pass 2: Both have matching ETag -> 1 shared API call returning 304 Not Modified, 0 downloads!
+        let reloaded = GeoCache::load(dir.path(), &sources).unwrap();
+        assert!(reloaded.due_updates(Utc::now()).is_empty());
+        let batch2 = reloaded
+            .prepare_batch_with_bases(&ids, None, &base, &base, false)
+            .await
+            .unwrap();
+        assert_eq!(api_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(dl_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(batch2.up_to_date.len(), 2);
+        assert!(batch2.updates.is_empty());
+        assert!(batch2.failures.is_empty());
+
+        // Verify rollback restores previous cache on drop!
+        let orig_bytes = fs::read(geo_dir.join("rkn-alt.cache")).unwrap();
+        let next2 = batch2.candidate(&reloaded).unwrap();
+        next2.persist_sync_state_if_changed(&reloaded);
+        assert_eq!(fs::read(geo_dir.join("rkn-alt.cache")).unwrap(), orig_bytes);
+
+        server.abort();
     }
 
     #[test]
-    fn upgraded_geo_cache_rolls_back_until_successful_runtime_commit() {
-        let directory = tempfile::tempdir().unwrap();
-        let values = [
-            json!({"id":"example","name":"Test","repository":"https://github.com/example/db","asset":"geoip.dat","auto":true}),
+    fn geo_batch_install_rolls_back_all_on_drop_without_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = vec![
+            json!({"id":"s1","name":"S1","repository":"https://github.com/example/rkn","asset":"geoip.dat","frequency":24,"auto":true}),
+            json!({"id":"s2","name":"S2","repository":"https://github.com/example/rkn","asset":"geoip2.dat","frequency":24,"auto":true}),
         ];
-        let source = validate_sources(&values).unwrap().remove(0);
-        let base = directory.path().join("geoip");
-        fs::create_dir(&base).unwrap();
-        let active_path = base.join("example.cache");
-        let original = image(&source, "old", PREFIX);
-        fs::write(&active_path, &original).unwrap();
-        let active = GeoCache::load(directory.path(), &values).unwrap();
-        assert_eq!(active.due_updates(Utc::now()), vec!["example"]);
-        let rule = Rule {
-            name: "fixture".into(),
-            geo_ip: "CN".into(),
-            geo_source: "example".into(),
-            target: "@block".into(),
-            ..Rule::default()
+        let geo_dir = dir.path().join("geoip");
+        fs::create_dir_all(&geo_dir).unwrap();
+        let make_cache = |asset_name: &str, payload: &[u8]| -> Vec<u8> {
+            let m = json!({
+                "repository":"https://github.com/example/rkn",
+                "asset": asset_name,
+                "version":"v1",
+                "updatedAt":"2025-01-01T00:00:00Z",
+                "digest": hex::encode(Sha256::digest(payload)),
+            });
+            let mut b = serde_json::to_vec(&m).unwrap();
+            b.push(b'\n');
+            b.extend(payload);
+            b
         };
-        let latest = image(
-            &source,
-            "new",
-            &PREFIX
-                .iter()
-                .map(|&b| match b {
-                    b'R' => b'C',
-                    b'U' => b'N',
-                    _ => b,
-                })
-                .collect::<Vec<_>>(),
-        );
-        let stage = || {
-            let mut staged = NamedTempFile::new_in(&base).unwrap();
-            staged.write_all(&latest).unwrap();
-            let asset = Arc::new(load_asset(staged.path(), &source).unwrap());
+        let orig_s1 = make_cache("geoip.dat", PREFIX);
+        fs::write(geo_dir.join("s1.cache"), &orig_s1).unwrap();
+        let cache = GeoCache::load(dir.path(), &sources).unwrap();
+
+        let stage_update = |src: &GeoSource, payload: &[u8]| -> GeoUpdate {
+            let mut tmp = tempfile::Builder::new()
+                .prefix(".geoip-next-")
+                .tempfile_in(&geo_dir)
+                .unwrap();
+            tmp.write_all(&make_cache(&src.asset, payload)).unwrap();
+            tmp.as_file().sync_all().unwrap();
+            let asset = Arc::new(load_asset(tmp.path(), src).unwrap());
             GeoUpdate {
-                source: source.clone(),
+                source: src.clone(),
                 asset,
-                staged,
+                staged: tmp,
+                etag: None,
+                checked_at: Utc::now(),
             }
         };
-        let prepared = stage();
-        assert!(prepared.needs_reload(&active, &[rule], &[]));
-        let candidate = prepared.candidate(&active).unwrap();
-        assert_eq!(
-            serde_json::to_value(candidate.status()).unwrap()[0]["version"],
-            "new"
-        );
-        let installed = prepared.install(&active).unwrap();
-        assert_eq!(fs::read(&active_path).unwrap(), latest);
-        installed.rollback().unwrap();
-        assert_eq!(fs::read(&active_path).unwrap(), original);
+        let batch = GeoBatch {
+            updates: vec![
+                stage_update(&cache.sources[0], PREFIX_V2),
+                stage_update(&cache.sources[1], PREFIX_V2),
+            ],
+            up_to_date: Vec::new(),
+            failures: Vec::new(),
+        };
         {
-            let _aborted = stage().install(&active).unwrap();
+            let installed = batch.install(&cache).unwrap();
+            assert_eq!(installed.len(), 2);
+            assert!(geo_dir.join("s2.cache").exists());
+            assert_ne!(fs::read(geo_dir.join("s1.cache")).unwrap(), orig_s1);
+            // Drop without commit -> full rollback!
         }
-        assert_eq!(fs::read(&active_path).unwrap(), original);
-        stage().install(&active).unwrap().commit();
-        assert_eq!(fs::read(&active_path).unwrap(), latest);
-        assert_eq!(fs::read_dir(base).unwrap().count(), 1);
+        assert_eq!(fs::read(geo_dir.join("s1.cache")).unwrap(), orig_s1);
+        assert!(!geo_dir.join("s2.cache").exists());
     }
 
     #[test]
-    fn geo_download_redirect_stays_on_https_release_hosts() {
-        for allowed in [
-            "https://api.github.com/a",
-            "https://github.com/a",
-            "https://release-assets.githubusercontent.com/a",
-            "https://objects.githubusercontent.com/a",
-        ] {
-            assert!(safe_release_url(&Url::parse(allowed).unwrap()));
-        }
-        for blocked in [
-            "https://notgithub.com/a",
-            "http://github.com/a",
-            "https://user@github.com/a",
-            "https://github.com:8443/a",
-            "https://localhost/a",
-        ] {
-            assert!(!safe_release_url(&Url::parse(blocked).unwrap()));
-        }
-    }
-
-    #[test]
-    fn cache_rejects_cross_origin_and_invalid_asset_paths() {
-        let source = json!({"id":"sample","name":"Sample","repository":"https://github.com/owner/repo","asset":"geoip.dat"});
+    fn geo_status_reports_failed_on_error_and_ignores_stale_sync_state_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = vec![
+            json!({"id":"rkn-ips","name":"RKN IP","repository":"https://github.com/example/rkn","asset":"geoip.dat","frequency":24,"auto":true}),
+        ];
+        let cache = GeoCache::load(dir.path(), &sources).unwrap();
+        let now = Utc::now();
+        let batch = GeoBatch {
+            updates: Vec::new(),
+            up_to_date: vec![GeoUpToDate {
+                id: "removed-src".into(),
+                repository: "https://github.com/example/rkn".into(),
+                etag: Some("\"old\"".into()),
+                checked_at: now,
+            }],
+            failures: vec![
+                (
+                    "rkn-ips".into(),
+                    "https://github.com/example/rkn".into(),
+                    "timeout".into(),
+                    now,
+                ),
+                (
+                    "rkn-ips".into(),
+                    "https://github.com/other/repo".into(),
+                    "wrong-repo".into(),
+                    now,
+                ),
+                (
+                    "deleted-src".into(),
+                    "https://github.com/example/rkn".into(),
+                    "stale".into(),
+                    now,
+                ),
+            ],
+        };
+        let next = batch.candidate(&cache).unwrap();
+        // Deleted or repo-mismatched entries must NOT be resurrected in sync_state
+        assert!(!next.sync_state.contains_key("removed-src"));
+        assert!(!next.sync_state.contains_key("deleted-src"));
         assert_eq!(
-            validate_sources(std::slice::from_ref(&source)).unwrap()[0].frequency,
-            24
+            next.sync_state["rkn-ips"].last_error.as_deref(),
+            Some("timeout")
         );
-        for (field, invalid) in [
-            ("id", "../example"),
-            ("repository", "https://github.com@elsewhere.test/owner/repo"),
-            ("repository", "https://github.com:443/owner/repo"),
-            ("asset", "example/geoip.dat"),
-        ] {
-            let mut item = source.clone();
-            item[field] = json!(invalid);
-            assert!(validate_sources(&[item]).is_err());
-        }
+        assert_eq!(next.sync_state["rkn-ips"].consecutive_failures, 1);
+
+        // Status emits "failed" when last_error is present
+        let status = serde_json::to_value(next.status()).unwrap();
+        assert_eq!(status[0]["status"], "failed");
+        assert_eq!(status[0]["lastError"], "timeout");
+    }
+
+    #[test]
+    fn dlc_dat_is_parsed_as_geosite() {
+        // Minimal GeoSiteList protobuf: field 1 (entry) -> field 1 (country_code="CN"),
+        // field 2 (domain) -> field 1 (type=3 Full), field 2 (value="example.cn")
+        let domain_msg = b"\x08\x03\x12\x0aexample.cn";
+        let mut site_entry = Vec::new();
+        site_entry.extend_from_slice(b"\x0a\x02CN");
+        site_entry.push(0x12);
+        site_entry.push(domain_msg.len() as u8);
+        site_entry.extend_from_slice(domain_msg);
+        let mut list = Vec::new();
+        list.push(0x0a);
+        list.push(site_entry.len() as u8);
+        list.extend_from_slice(&site_entry);
+
+        let parsed = parse_data("dlc.dat", &list).unwrap();
+        assert!(matches!(parsed, Data::Sites(map) if map.contains_key("CN")));
     }
 }

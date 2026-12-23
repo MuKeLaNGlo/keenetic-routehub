@@ -1,15 +1,18 @@
 import { useState } from 'react'
-import { X } from 'lucide-react'
+import { RefreshCw, X } from 'lucide-react'
+import { toast } from 'sonner'
+import { api } from '@/api'
 import type { DnsPolicy } from '@/api/contract'
 import { isDemo } from '@/api/mode'
 import { Input } from '@/components/ui/input'
 import { SavingSwitch } from '@/components/ui/switch'
 import { Button } from '@/components/ui/button'
-import { Mono, SimpleSelect } from '@/components/rh/controls'
-import { Rows } from '@/components/rh/layout'
+import { Mono, SimpleSelect, TimeAgo, WriteButton } from '@/components/rh/controls'
+import { Notice, Rows } from '@/components/rh/layout'
 import { isValidDomain } from '@/lib/dnsAddress'
+import { bytes, plural } from '@/lib/format'
 import { useDraft } from '@/state/draft'
-import { useCanWrite, useCaps } from '@/state/resource'
+import { useCanWrite, useCaps, useRuntime } from '@/state/resource'
 import { cn } from '@/lib/utils'
 
 /** A boolean policy field with the line that explains what it changes. */
@@ -158,15 +161,46 @@ export function ListEditor({
   )
 }
 
+function isKnownIso(iso?: string): iso is string {
+  if (!iso || iso === '1970-01-01T00:00:00Z') return false
+  const ms = Date.parse(iso)
+  return Number.isFinite(ms) && ms > 0
+}
+
 export function PolicySettings({ policy, compact = false, disabled = false }: { policy: DnsPolicy; compact?: boolean; disabled?: boolean }) {
   const { edit } = useDraft()
   const canWrite = useCanWrite()
   const { data: caps } = useCaps()
+  const runtime = useRuntime()
   const [savingList, setSavingList] = useState(false)
+  const [refreshingBlocklist, setRefreshingBlocklist] = useState(false)
   const editable = canWrite && policy.managed && !disabled
   const dnsLAN = caps?.features?.dnsLAN
   const lanChecked = policy.lan ?? false
   const filteringEnabled = policy.filteringEnabled ?? policy.blocklists.length > 0
+  const blocklist = runtime.data?.dns[policy.id]?.blocklist
+  const blocklistBusy = refreshingBlocklist || Boolean(blocklist?.refreshing)
+
+  const handleRefreshBlocklist = async () => {
+    if (!api.refreshDnsBlocklist || !editable || blocklistBusy) return
+    setRefreshingBlocklist(true)
+    try {
+      const updated = await api.refreshDnsBlocklist()
+      if (updated.blocklistError) {
+        toast.error('Не удалось обновить список блокировки', { description: updated.blocklistError })
+      } else if (typeof updated.blocklistEntries === 'number' && updated.blocklistEntries > 0) {
+        toast.success(`Список обновлён: ${updated.blocklistEntries.toLocaleString('ru-RU')} ${plural(updated.blocklistEntries, ['запись', 'записи', 'записей'])}`)
+      } else {
+        toast.success('Список блокировки обновлён')
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Нет ответа от роутера.'
+      toast.error('Не удалось обновить список блокировки', { description: message })
+    } finally {
+      setRefreshingBlocklist(false)
+      void runtime.refetch()
+    }
+  }
 
   const mutate = (label: string, update: (target: DnsPolicy) => void) =>
     edit(`DNS «${policy.name}»: ${label}`, (draft) => {
@@ -250,6 +284,48 @@ export function PolicySettings({ policy, compact = false, disabled = false }: { 
           <p className="text-[12px] text-muted-foreground">Включите блокировку рекламы выше, чтобы выбрать список.</p>
         )}
       </div>}
+      {filteringEnabled && (blocklist || api.refreshDnsBlocklist) && (
+        <div className={cn('space-y-2 bg-card', compact ? 'px-3.5 py-2.5' : 'px-4 py-3')}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12.5px]">
+                <span className="font-medium">
+                  {typeof blocklist?.entries === 'number'
+                    ? `${blocklist.entries.toLocaleString('ru-RU')} ${plural(blocklist.entries, ['запись', 'записи', 'записей'])}`
+                    : 'Список блокировки'}
+                </span>
+                {typeof blocklist?.sizeBytes === 'number' && blocklist.sizeBytes > 0 && (
+                  <span className="tabular text-muted-foreground">· {bytes(blocklist.sizeBytes)}</span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-muted-foreground">
+                <span>
+                  Обновлён: {isKnownIso(blocklist?.updatedAt) ? <TimeAgo at={blocklist.updatedAt} /> : '—'}
+                </span>
+                {isKnownIso(blocklist?.nextRefreshAt) && (
+                  <span>· Автообновление: <TimeAgo at={blocklist.nextRefreshAt} /></span>
+                )}
+              </div>
+            </div>
+            {api.refreshDnsBlocklist && (
+              <WriteButton
+                variant="outline"
+                size="sm"
+                disabled={!editable || blocklistBusy}
+                onClick={() => void handleRefreshBlocklist()}
+              >
+                <RefreshCw className={cn(blocklistBusy && 'animate-spin')} aria-hidden="true" />
+                {blocklistBusy ? 'Обновляем…' : 'Обновить список'}
+              </WriteButton>
+            )}
+          </div>
+          {blocklist?.error && (
+            <Notice tone="warn" title="Ошибка обновления списка">
+              {blocklist.error}
+            </Notice>
+          )}
+        </div>
+      )}
       <ListEditor
         compact={compact}
         label="Исключения"

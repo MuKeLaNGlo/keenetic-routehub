@@ -409,6 +409,13 @@ function DeviceDetail({ device: d, topo }: { device: Device; topo: Topology }) {
     </>
   )
 
+  const hasOnline = (d.onlineKnown ?? d.connectionKnown) !== false
+  const hasDistinctLastSeen = Boolean(
+    d.lastSeen && d.lastSeen !== '1970-01-01T00:00:00Z' && d.lastSeen !== topo.fetchedAt
+    && Number.isFinite(Date.parse(d.lastSeen)) && Date.parse(d.lastSeen) > 0
+    && (!topo.fetchedAt || Date.parse(d.lastSeen) !== Date.parse(topo.fetchedAt)),
+  )
+
   const addresses = (
     <Section title="Адреса">
       <KV
@@ -431,7 +438,7 @@ function DeviceDetail({ device: d, topo }: { device: Device; topo: Topology }) {
               ] as [ReactNode, ReactNode],
           ),
           ['MAC', <Mono>{d.mac}</Mono>],
-          ['В сети', d.connectionKnown === false ? 'Нет сведений' : d.online ? 'Сейчас' : <TimeAgo at={d.lastSeen} />],
+          ['В сети', !hasOnline ? 'Нет сведений' : d.online ? 'Сейчас' : hasDistinctLastSeen ? <TimeAgo at={d.lastSeen} /> : 'Не в сети'],
           ...(dp?.ipv4Bindings?.length ? [['Закреплённые IP в политике', dp.ipv4Bindings.join(', ')] as [ReactNode, ReactNode]] : []),
         ]}
       />
@@ -551,7 +558,7 @@ function DeviceDetail({ device: d, topo }: { device: Device; topo: Topology }) {
           <KV items={[
             ['Сегмент', seg?.name ?? d.segmentId],
             ['Интерфейс', <Mono className="[overflow-wrap:anywhere]">{seg?.iface ?? '—'}</Mono>],
-            ['Подключение', ssid ? `${ssid.name} · ${ssid.band}` : d.connectionKnown === false ? 'Нет сведений' : 'Кабель'],
+            ['Подключение', ssid ? `${ssid.name} · ${ssid.band}` : d.connectionKnown !== false && topo.ssids.length > 0 ? 'Кабель' : 'Тип подключения неизвестен'],
           ]} />
           {addresses}
           <DeviceLadder device={d} />

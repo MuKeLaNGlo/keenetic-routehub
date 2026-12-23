@@ -392,6 +392,7 @@ async fn resolve_public_ipv4(host: String) -> Result<Ipv4Addr, &'static str> {
         .ok_or("Публичный IPv4 среди DNS-ответов отсутствует.")
 }
 
+#[cfg(test)]
 async fn public_address(endpoint: &str) -> Result<Ipv4Addr, &'static str> {
     public_address_with(endpoint, resolve_public_ipv4).await
 }

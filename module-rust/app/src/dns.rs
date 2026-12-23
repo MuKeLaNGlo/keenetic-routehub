@@ -3,8 +3,10 @@ mod settings;
 
 use std::{
     borrow::Cow,
+    fs::{self, OpenOptions},
+    io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -15,6 +17,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Utc};
 use hickory_proto::op::{Message, ResponseCode};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -26,6 +29,7 @@ use tokio::{
     task::{JoinHandle, JoinSet, spawn_blocking},
     time::timeout,
 };
+use url::Url;
 
 pub use self::settings::{SETTINGS_LIMIT, Settings};
 use self::{
@@ -35,12 +39,20 @@ use self::{
     },
     settings::{BLOCKLIST_LIMIT, Blocklist, asset},
 };
+use crate::{
+    geo_cache::sanitize_http_validator,
+    upstream_http::{ClientOptions, send_with_fallback},
+    vpn_health::{Health, SocksFallback},
+};
 
 pub const PROBE_LIMIT: usize = 3072;
 const UPSTREAM_LISTS: [&str; 2] = [
     "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/",
     "https://hagezi-mirror.dnsbunker.org/wildcard/",
 ];
+const BLOCKLIST_REFRESH_SECS: i64 = 86_400;
+const BLOCKLIST_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(25);
+const MAX_META_BYTES: u64 = 16 << 10;
 const QUERY_LIMIT: usize = 32;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(20);
@@ -56,6 +68,162 @@ const LAN_START_ERROR: &str =
     "Перенаправление DNS не запустилось. Keenetic использует штатный DNS.";
 const LISTENER_ERROR: &str = "Сокет DNS занят или недоступен. Проверьте адрес резолвера.";
 
+fn is_false(flag: &bool) -> bool {
+    !flag
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct BlocklistMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_modified: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_checked_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct BlocklistRuntime {
+    list_id: String,
+    updated_at: Option<DateTime<Utc>>,
+    last_checked_at: Option<DateTime<Utc>>,
+    size_bytes: Option<u64>,
+    last_error: Option<String>,
+    consecutive_failures: u32,
+    last_attempt_at: Option<DateTime<Utc>>,
+}
+
+impl BlocklistRuntime {
+    fn from_disk(dns_path: &Path, settings: &Settings) -> Self {
+        if !settings.adblock {
+            return Self::default();
+        }
+        let list_id = settings.lists[0].clone();
+        let txt_path = blocklist_txt_path(dns_path, &list_id);
+        let meta = read_blocklist_meta(dns_path, &list_id);
+        let file_meta = fs::symlink_metadata(&txt_path).ok().filter(|m| m.is_file());
+        let size_bytes = file_meta.as_ref().map(|m| m.len());
+        let file_mtime = file_meta
+            .and_then(|m| m.modified().ok())
+            .map(DateTime::<Utc>::from);
+        let updated_at = meta.updated_at.or(file_mtime);
+        let last_checked_at = meta.last_checked_at.or(updated_at);
+        Self {
+            list_id,
+            updated_at,
+            last_checked_at,
+            size_bytes,
+            last_error: meta.last_error,
+            consecutive_failures: 0,
+            last_attempt_at: None,
+        }
+    }
+
+    fn backoff_delta(&self) -> chrono::TimeDelta {
+        match self.consecutive_failures {
+            0 | 1 => chrono::TimeDelta::minutes(30),
+            2 => chrono::TimeDelta::hours(2),
+            _ => chrono::TimeDelta::hours(6),
+        }
+    }
+
+    fn next_refresh_at(&self) -> Option<DateTime<Utc>> {
+        if self.list_id.is_empty() {
+            return None;
+        }
+        if self.consecutive_failures > 0
+            && let Some(attempt) = self.last_attempt_at
+        {
+            return Some(attempt + self.backoff_delta());
+        }
+        let base = match (self.updated_at, self.last_checked_at) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        base.map(|at| at + chrono::TimeDelta::seconds(BLOCKLIST_REFRESH_SECS))
+    }
+
+    fn is_due(&self, now: DateTime<Utc>, list_empty: bool) -> bool {
+        if self.consecutive_failures > 0
+            && let Some(attempt) = self.last_attempt_at
+        {
+            return now >= attempt + self.backoff_delta();
+        }
+        if list_empty {
+            return true;
+        }
+        self.next_refresh_at().is_none_or(|due| now >= due)
+    }
+}
+
+fn blocklist_txt_path(dns_path: &Path, id: &str) -> PathBuf {
+    dns_path.with_file_name(format!("dns-hagezi-{id}.txt"))
+}
+
+fn blocklist_meta_path(dns_path: &Path, id: &str) -> PathBuf {
+    dns_path.with_file_name(format!("dns-hagezi-{id}.meta.json"))
+}
+
+fn read_blocklist_meta(dns_path: &Path, id: &str) -> BlocklistMeta {
+    let path = blocklist_meta_path(dns_path, id);
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return BlocklistMeta::default();
+    };
+    let Ok(meta) = file.metadata() else {
+        return BlocklistMeta::default();
+    };
+    if !meta.is_file() || meta.len() > MAX_META_BYTES {
+        return BlocklistMeta::default();
+    }
+    let Ok(mut parsed) = serde_json::from_reader::<_, BlocklistMeta>(file.take(MAX_META_BYTES + 1))
+    else {
+        return BlocklistMeta::default();
+    };
+    parsed.etag = parsed.etag.as_deref().and_then(sanitize_http_validator);
+    parsed.last_modified = parsed
+        .last_modified
+        .as_deref()
+        .and_then(sanitize_http_validator);
+    parsed
+}
+
+fn write_blocklist_meta(dns_path: &Path, id: &str, meta: &BlocklistMeta) -> Result<()> {
+    let path = blocklist_meta_path(dns_path, id);
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut bytes = serde_json::to_vec_pretty(meta)?;
+    bytes.push(b'\n');
+    let mut pending = tempfile::Builder::new()
+        .prefix(".dns-hagezi-meta-")
+        .tempfile_in(dir)?;
+    pending.as_file_mut().write_all(&bytes)?;
+    pending.as_file().sync_all()?;
+    pending
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    pending
+        .persist(&path)
+        .map_err(|err| err.error)
+        .context("не удалось сохранить метаданные списка HaGeZi")?;
+    Ok(())
+}
+
+async fn write_blocklist_meta_async(dns_path: PathBuf, id: String, meta: BlocklistMeta) {
+    let _ = spawn_blocking(move || write_blocklist_meta(&dns_path, &id, &meta)).await;
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Overview {
@@ -70,6 +238,16 @@ pub struct Overview {
     lan_active: bool,
     blocklist_entries: usize,
     sample_blocked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocklist_updated_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocklist_next_refresh_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocklist_size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocklist_error: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    blocklist_refreshing: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'static str>,
     #[serde(flatten)]
@@ -216,6 +394,21 @@ impl Core {
     }
 }
 
+struct RefreshGuard(Arc<AtomicBool>);
+
+impl RefreshGuard {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct DnsControl {
     path: PathBuf,
     core: Arc<Core>,
@@ -226,6 +419,10 @@ pub struct DnsControl {
     lan_start_failed: Arc<AtomicBool>,
     boot_error: Arc<RwLock<Option<&'static str>>>,
     updates: Arc<Mutex<()>>,
+    blocklist_refresh_lock: Arc<Mutex<()>>,
+    blocklist_refreshing: Arc<AtomicBool>,
+    blocklist_runtime: Arc<RwLock<BlocklistRuntime>>,
+    health: Option<Arc<Health>>,
     probes: Semaphore,
     listeners: Vec<JoinHandle<()>>,
 }
@@ -236,11 +433,17 @@ impl DnsControl {
         listen: Option<SocketAddr>,
         allowed: IpNet,
         lan: Option<LanDns>,
+        health: Option<Arc<Health>>,
+        handoff_lan_active: bool,
     ) -> Result<Self> {
         let path = data_dir.join("dns.json");
-        let (settings, blocklist, boot_error, missing_list) = spawn_blocking({
+        let (settings, blocklist, boot_error, missing_list, bl_runtime) = spawn_blocking({
             let path = path.clone();
-            move || bootstrap(&path)
+            move || {
+                let (settings, blocklist, boot_error, missing_list) = bootstrap(&path);
+                let bl_runtime = BlocklistRuntime::from_disk(&path, &settings);
+                (settings, blocklist, boot_error, missing_list, bl_runtime)
+            }
         })
         .await?;
         let enable_lan = settings.lan;
@@ -258,6 +461,10 @@ impl DnsControl {
             lan_start_failed: Arc::new(AtomicBool::new(false)),
             boot_error: Arc::new(RwLock::new(boot_error)),
             updates: Arc::new(Mutex::new(())),
+            blocklist_refresh_lock: Arc::new(Mutex::new(())),
+            blocklist_refreshing: Arc::new(AtomicBool::new(false)),
+            blocklist_runtime: Arc::new(RwLock::new(bl_runtime)),
+            health,
             probes: Semaphore::new(2),
             listeners: Vec::new(),
         };
@@ -281,12 +488,22 @@ impl DnsControl {
                 ));
                 control.lan = Some(Arc::new(lan));
                 if enable_lan {
-                    let health =
-                        probe_upstream_health(&control.core.exchange, &previous.settings).await;
-                    let upstream_ok = health.any_ok();
-                    control.core.resolver().seed_health(health);
-                    if !upstream_ok || control.apply_lan(true).await.is_err() {
-                        control.lan_start_failed.store(true, Ordering::Release);
+                    let fast_handoff = handoff_lan_active
+                        && control.lan.as_ref().is_some_and(|l| l.helper.is_file());
+                    if fast_handoff && control.lan.as_ref().unwrap().active().await {
+                        // SIGUSR2 handoff: adopt live LAN DNS redirect immediately so
+                        // `routehub-dns watch` sees the new PID without waiting on upstream probes.
+                        if control.apply_lan(true).await.is_err() {
+                            control.lan_start_failed.store(true, Ordering::Release);
+                        }
+                    } else {
+                        let health =
+                            probe_upstream_health(&control.core.exchange, &previous.settings).await;
+                        let upstream_ok = health.any_ok();
+                        control.core.resolver().seed_health(health);
+                        if !upstream_ok || control.apply_lan(true).await.is_err() {
+                            control.lan_start_failed.store(true, Ordering::Release);
+                        }
                     }
                 } else {
                     let _ = control.apply_lan(false).await;
@@ -296,12 +513,7 @@ impl DnsControl {
             }
         }
         if missing_list {
-            control.listeners.push(tokio::spawn(reconcile_blocklist(
-                control.path.clone(),
-                Arc::clone(&control.core),
-                Arc::clone(&control.boot_error),
-                Arc::clone(&control.updates),
-            )));
+            control.spawn_blocklist_refresh_if_idle(false);
         }
         control.listeners.push(tokio::spawn(reconcile_loop(
             control.path.clone(),
@@ -311,8 +523,39 @@ impl DnsControl {
             Arc::clone(&control.lan_start_failed),
             Arc::clone(&control.boot_error),
             Arc::clone(&control.updates),
+            Arc::clone(&control.blocklist_refresh_lock),
+            Arc::clone(&control.blocklist_refreshing),
+            Arc::clone(&control.blocklist_runtime),
+            control.health.clone(),
         )));
         Ok(control)
+    }
+
+    fn spawn_blocklist_refresh_if_idle(&self, force: bool) {
+        let Ok(guard) = self.blocklist_refresh_lock.clone().try_lock_owned() else {
+            return;
+        };
+        let path = self.path.clone();
+        let core = Arc::clone(&self.core);
+        let boot_error = Arc::clone(&self.boot_error);
+        let updates = Arc::clone(&self.updates);
+        let refreshing = Arc::clone(&self.blocklist_refreshing);
+        let runtime = Arc::clone(&self.blocklist_runtime);
+        let health = self.health.clone();
+        tokio::spawn(async move {
+            let _lock = guard;
+            let _ = refresh_blocklist_task(
+                path,
+                core,
+                boot_error,
+                updates,
+                refreshing,
+                runtime,
+                health.as_ref().and_then(|h| h.socks_fallback()),
+                force,
+            )
+            .await;
+        });
     }
 
     async fn bind(&mut self, listen: SocketAddr, allowed: IpNet) -> Result<SocketAddr> {
@@ -357,6 +600,24 @@ impl DnsControl {
         } else {
             *self.boot_error.read().expect("DNS status")
         };
+        let (
+            blocklist_updated_at,
+            blocklist_next_refresh_at,
+            blocklist_size_bytes,
+            blocklist_error,
+            blocklist_refreshing,
+        ) = if resolver.settings.adblock {
+            let bl = self.blocklist_runtime.read().expect("DNS blocklist state");
+            (
+                bl.updated_at,
+                bl.next_refresh_at(),
+                bl.size_bytes,
+                bl.last_error.clone(),
+                self.blocklist_refreshing.load(Ordering::Acquire),
+            )
+        } else {
+            (None, None, None, None, false)
+        };
         Overview {
             settings: resolver.settings.clone(),
             enabled: self.listen.is_some() && !self.listener_error,
@@ -366,9 +627,40 @@ impl DnsControl {
             lan_active,
             blocklist_entries: resolver.blocklist.len(),
             sample_blocked: resolver.sample_blocked(),
+            blocklist_updated_at,
+            blocklist_next_refresh_at,
+            blocklist_size_bytes,
+            blocklist_error,
+            blocklist_refreshing,
             error,
             status: resolver.status(),
         }
+    }
+
+    pub async fn refresh_blocklist(&self) -> Result<Overview, DnsError> {
+        let current = self.core.resolver();
+        if !current.settings.adblock {
+            return Err(DnsError::new(422, "Фильтрация рекламы HaGeZi выключена"));
+        }
+        let _refresh_guard = self
+            .blocklist_refresh_lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| DnsError::new(429, "Обновление списка HaGeZi уже выполняется"))?;
+        let fallback = self.health.as_ref().and_then(|h| h.socks_fallback());
+        refresh_blocklist_task(
+            self.path.clone(),
+            Arc::clone(&self.core),
+            Arc::clone(&self.boot_error),
+            Arc::clone(&self.updates),
+            Arc::clone(&self.blocklist_refreshing),
+            Arc::clone(&self.blocklist_runtime),
+            fallback,
+            true,
+        )
+        .await
+        .map_err(|err| DnsError::new(422, err.to_string()))?;
+        Ok(self.snapshot().await)
     }
 
     async fn apply_lan(&self, enabled: bool) -> Result<(), DnsError> {
@@ -458,37 +750,41 @@ impl DnsControl {
             None
         };
 
+        let fallback = self.health.as_ref().and_then(|h| h.socks_fallback());
         let fetched_blocklist = if !next.adblock {
-            Some(Arc::default())
+            Some((Arc::default(), None))
         } else if current_before.settings.adblock
             && next.lists == current_before.settings.lists
             && !current_before.blocklist.is_empty()
         {
             None
         } else {
-            let list = load_blocklist(&self.core.exchange, &self.path, &next.lists[0])
-                .await
-                .map_err(|_| DnsError::new(422, LIST_ERROR))?;
-            Some(list)
+            let (list, bl_meta) =
+                load_blocklist_initial(&self.path, &next.lists[0], fallback.as_ref())
+                    .await
+                    .map_err(|_| DnsError::new(422, LIST_ERROR))?;
+            Some((list, Some(bl_meta)))
         };
 
         let _guard = self.updates.lock().await;
         let current = self.core.resolver();
         let previous = &current.settings;
         let was_lan = self.lan_active.load(Ordering::Acquire);
-        if !Arc::ptr_eq(&current, &current_before) || was_lan != was_lan_before {
+        // Compare settings equality (not Arc::ptr_eq) so background HaGeZi
+        // refreshes swapping Arc<Resolver> never trigger spurious 409 Conflicts.
+        if current.settings != current_before.settings || was_lan != was_lan_before {
             return Err(DnsError::new(
                 409,
                 "Настройки DNS изменились во время сохранения, повторите операцию",
             ));
         }
-        let blocklist = match fetched_blocklist {
-            Some(list) => list,
+        let (blocklist, next_bl_runtime) = match fetched_blocklist {
+            Some((list, runtime_opt)) => (list, runtime_opt),
             None if previous.adblock
                 && next.lists == previous.lists
                 && !current.blocklist.is_empty() =>
             {
-                Arc::clone(&current.blocklist)
+                (Arc::clone(&current.blocklist), None)
             }
             None => {
                 return Err(DnsError::new(
@@ -536,6 +832,15 @@ impl DnsControl {
         let _ =
             spawn_blocking(move || cleanup_unused_blocklists(&dir_path, active_list.as_deref()))
                 .await;
+
+        {
+            let mut bl = self.blocklist_runtime.write().expect("DNS blocklist state");
+            if !next.adblock {
+                *bl = BlocklistRuntime::default();
+            } else if let Some(rt) = next_bl_runtime {
+                *bl = rt;
+            }
+        }
 
         self.lan_start_failed.store(false, Ordering::Release);
         *self.boot_error.write().expect("DNS status") = None;
@@ -730,8 +1035,33 @@ impl Drop for DnsControl {
     }
 }
 
-async fn load_blocklist(exchange: &Exchange, dns_path: &Path, id: &str) -> Result<Arc<Blocklist>> {
-    let path = dns_path.with_file_name(format!("dns-hagezi-{id}.txt"));
+enum BlocklistFetchOutcome {
+    NotModified {
+        checked_at: DateTime<Utc>,
+        meta: BlocklistMeta,
+    },
+    Updated {
+        list: Arc<Blocklist>,
+        size_bytes: u64,
+        meta: BlocklistMeta,
+    },
+}
+
+fn blocklist_http_options(https_only: bool) -> ClientOptions {
+    ClientOptions::new(
+        BLOCKLIST_DOWNLOAD_TIMEOUT,
+        "RouteHub-DNS",
+        reqwest::redirect::Policy::none,
+    )
+    .with_https_only(https_only)
+}
+
+async fn load_blocklist_initial(
+    dns_path: &Path,
+    id: &str,
+    fallback: Option<&SocksFallback>,
+) -> Result<(Arc<Blocklist>, BlocklistRuntime)> {
+    let path = blocklist_txt_path(dns_path, id);
     let fresh = path
         .metadata()
         .and_then(|meta| meta.modified())
@@ -739,30 +1069,229 @@ async fn load_blocklist(exchange: &Exchange, dns_path: &Path, id: &str) -> Resul
             SystemTime::now()
                 .duration_since(created)
                 .unwrap_or_default()
-                < Duration::from_secs(86_400)
+                < Duration::from_secs(BLOCKLIST_REFRESH_SECS as u64)
         });
     if fresh && let Ok(list) = read_list(path.clone()).await {
-        return Ok(list);
+        let size_bytes = fs::symlink_metadata(&path).ok().map(|m| m.len());
+        let file_mtime = fs::symlink_metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(DateTime::<Utc>::from);
+        let meta = read_blocklist_meta(dns_path, id);
+        let updated_at = meta.updated_at.or(file_mtime);
+        return Ok((
+            list,
+            BlocklistRuntime {
+                list_id: id.to_owned(),
+                updated_at,
+                last_checked_at: meta.last_checked_at.or(updated_at),
+                size_bytes,
+                last_error: None,
+                consecutive_failures: 0,
+                last_attempt_at: None,
+            },
+        ));
     }
     let name = asset(id).context("неизвестный список DNS")?;
-    for source in UPSTREAM_LISTS {
-        let download = timeout(
-            Duration::from_secs(8),
-            download_list(exchange, path.clone(), &format!("{source}{name}")),
-        )
-        .await;
-        if let Ok(Ok(list)) = download {
-            return Ok(list);
+    let urls: Vec<String> = UPSTREAM_LISTS
+        .iter()
+        .map(|base| format!("{base}{name}"))
+        .collect();
+    match fetch_blocklist_from_urls(dns_path, id, &urls, fallback, true, false).await {
+        Ok(BlocklistFetchOutcome::Updated {
+            list,
+            size_bytes,
+            meta,
+        }) => Ok((
+            list,
+            BlocklistRuntime {
+                list_id: id.to_owned(),
+                updated_at: meta.updated_at,
+                last_checked_at: meta.last_checked_at,
+                size_bytes: Some(size_bytes),
+                last_error: None,
+                consecutive_failures: 0,
+                last_attempt_at: None,
+            },
+        )),
+        Ok(BlocklistFetchOutcome::NotModified { checked_at, meta }) => {
+            let list = read_list(path.clone()).await?;
+            let size_bytes = fs::symlink_metadata(&path).ok().map(|m| m.len());
+            Ok((
+                list,
+                BlocklistRuntime {
+                    list_id: id.to_owned(),
+                    updated_at: meta.updated_at,
+                    last_checked_at: Some(checked_at),
+                    size_bytes,
+                    last_error: None,
+                    consecutive_failures: 0,
+                    last_attempt_at: None,
+                },
+            ))
+        }
+        Err(err) => {
+            // Initial enable/switch may fall back to an existing stale file on disk.
+            if let Ok(list) = read_list(path.clone()).await {
+                let size_bytes = fs::symlink_metadata(&path).ok().map(|m| m.len());
+                let file_mtime = fs::symlink_metadata(&path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .map(DateTime::<Utc>::from);
+                let meta = read_blocklist_meta(dns_path, id);
+                let updated_at = meta.updated_at.or(file_mtime);
+                return Ok((
+                    list,
+                    BlocklistRuntime {
+                        list_id: id.to_owned(),
+                        updated_at,
+                        last_checked_at: meta.last_checked_at,
+                        size_bytes,
+                        last_error: Some(err.to_string()),
+                        consecutive_failures: 1,
+                        last_attempt_at: Some(Utc::now()),
+                    },
+                ));
+            }
+            Err(err)
         }
     }
-    read_list(path).await
 }
 
-async fn download_list(exchange: &Exchange, path: PathBuf, url: &str) -> Result<Arc<Blocklist>> {
-    let mut response = exchange.http.get(url).send().await?;
+async fn fetch_blocklist_from_urls(
+    dns_path: &Path,
+    id: &str,
+    urls: &[String],
+    fallback: Option<&SocksFallback>,
+    https_only: bool,
+    allow_not_modified: bool,
+) -> Result<BlocklistFetchOutcome> {
+    let txt_path = blocklist_txt_path(dns_path, id);
+    let has_local_file = fs::symlink_metadata(&txt_path).is_ok_and(|m| m.is_file());
+    let stored_meta = read_blocklist_meta(dns_path, id);
+    let opts = blocklist_http_options(https_only);
+    let mut last_err = anyhow::anyhow!(LIST_ERROR);
+
+    for candidate_url in urls {
+        let parsed = match Url::parse(candidate_url) {
+            Ok(url) => url,
+            Err(err) => {
+                last_err = err.into();
+                continue;
+            }
+        };
+        // Only send ETag / Last-Modified when stored source_url matches this candidate URL,
+        // isolating Primary GitHub validators from Mirror validators!
+        let can_conditional = allow_not_modified
+            && has_local_file
+            && stored_meta.source_url.as_deref() == Some(candidate_url.as_str());
+        let if_none_match = if can_conditional {
+            stored_meta.etag.as_deref()
+        } else {
+            None
+        };
+        let if_modified_since = if can_conditional {
+            stored_meta.last_modified.as_deref()
+        } else {
+            None
+        };
+
+        let result = timeout(
+            BLOCKLIST_DOWNLOAD_TIMEOUT + Duration::from_secs(5),
+            download_list_conditional(
+                &opts,
+                fallback,
+                &parsed,
+                txt_path.clone(),
+                if_none_match,
+                if_modified_since,
+                &stored_meta,
+            ),
+        )
+        .await;
+
+        match result {
+            Ok(Ok(outcome)) => {
+                match &outcome {
+                    BlocklistFetchOutcome::NotModified { meta, .. }
+                    | BlocklistFetchOutcome::Updated { meta, .. } => {
+                        write_blocklist_meta_async(
+                            dns_path.to_path_buf(),
+                            id.to_owned(),
+                            meta.clone(),
+                        )
+                        .await;
+                    }
+                }
+                return Ok(outcome);
+            }
+            Ok(Err(err)) => {
+                last_err = err;
+            }
+            Err(_) => {
+                last_err = anyhow::anyhow!("превышено время загрузки списка HaGeZi");
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn download_list_conditional(
+    opts: &ClientOptions,
+    fallback: Option<&SocksFallback>,
+    url: &Url,
+    path: PathBuf,
+    if_none_match: Option<&str>,
+    if_modified_since: Option<&str>,
+    previous_meta: &BlocklistMeta,
+) -> Result<BlocklistFetchOutcome> {
+    let mut response = send_with_fallback(url, opts, fallback, |client, u| {
+        let mut req = client.get(u.clone());
+        if let Some(etag) = if_none_match {
+            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        if let Some(lms) = if_modified_since {
+            req = req.header(reqwest::header::IF_MODIFIED_SINCE, lms);
+        }
+        req
+    })
+    .await?;
+
+    let now = Utc::now();
+    let resp_etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .and_then(sanitize_http_validator);
+    let resp_lms = response
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .and_then(sanitize_http_validator);
+
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        let file_mtime = fs::symlink_metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(DateTime::<Utc>::from);
+        let meta = BlocklistMeta {
+            source_url: Some(url.to_string()),
+            etag: resp_etag.or_else(|| previous_meta.etag.clone()),
+            last_modified: resp_lms.or_else(|| previous_meta.last_modified.clone()),
+            updated_at: previous_meta.updated_at.or(file_mtime),
+            last_checked_at: Some(now),
+            last_error: None,
+        };
+        return Ok(BlocklistFetchOutcome::NotModified {
+            checked_at: now,
+            meta,
+        });
+    }
+
     ensure!(
         response.status() == reqwest::StatusCode::OK,
-        "не удалось загрузить выбранный список HaGeZi"
+        "не удалось загрузить выбранный список HaGeZi (HTTP {})",
+        response.status().as_u16()
     );
     ensure!(
         response
@@ -770,11 +1299,24 @@ async fn download_list(exchange: &Exchange, path: PathBuf, url: &str) -> Result<
             .is_none_or(|size| size <= BLOCKLIST_LIMIT),
         "некорректный файл HaGeZi"
     );
+
+    let dir = path.parent().unwrap_or(Path::new("."));
+    if let Some(cap) = crate::storage::disk(dir) {
+        let needed = response
+            .content_length()
+            .unwrap_or(1 << 20)
+            .saturating_add(crate::storage::RESERVE);
+        ensure!(
+            cap.available >= needed,
+            "недостаточно свободного места для обновления списка HaGeZi"
+        );
+    }
+
     let pending = tempfile::Builder::new()
         .prefix(".dns-list-")
-        .tempfile_in(path.parent().unwrap_or(Path::new(".")))?;
+        .tempfile_in(dir)?;
     let mut file = tokio::fs::File::from_std(pending.reopen()?);
-    let mut size = 0;
+    let mut size = 0_u64;
     while let Some(chunk) = response.chunk().await? {
         size += chunk.len() as u64;
         ensure!(size <= BLOCKLIST_LIMIT, "некорректный файл HaGeZi");
@@ -782,19 +1324,35 @@ async fn download_list(exchange: &Exchange, path: PathBuf, url: &str) -> Result<
     }
     file.sync_all().await?;
     drop(file);
-    spawn_blocking(move || {
+
+    let list = spawn_blocking(move || {
         let list = Blocklist::read(pending.path())?;
         pending.persist(path)?;
-        Ok(Arc::new(list))
+        Ok::<_, anyhow::Error>(Arc::new(list))
     })
-    .await?
+    .await??;
+
+    let meta = BlocklistMeta {
+        source_url: Some(url.to_string()),
+        etag: resp_etag,
+        last_modified: resp_lms,
+        updated_at: Some(now),
+        last_checked_at: Some(now),
+        last_error: None,
+    };
+    Ok(BlocklistFetchOutcome::Updated {
+        list,
+        size_bytes: size,
+        meta,
+    })
 }
 
 fn cleanup_unused_blocklists(dns_path: &Path, active_id: Option<&str>) {
     let Some(dir) = dns_path.parent() else {
         return;
     };
-    let active_name = active_id.map(|id| format!("dns-hagezi-{id}.txt"));
+    let active_txt = active_id.map(|id| format!("dns-hagezi-{id}.txt"));
+    let active_meta = active_id.map(|id| format!("dns-hagezi-{id}.meta.json"));
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -806,48 +1364,146 @@ fn cleanup_unused_blocklists(dns_path: &Path, active_id: Option<&str>) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with("dns-hagezi-")
+        let is_unused_txt = name.starts_with("dns-hagezi-")
             && name.ends_with(".txt")
-            && active_name.as_deref() != Some(name)
-        {
+            && active_txt.as_deref() != Some(name);
+        let is_unused_meta = name.starts_with("dns-hagezi-")
+            && name.ends_with(".meta.json")
+            && active_meta.as_deref() != Some(name);
+        if is_unused_txt || is_unused_meta {
             let _ = std::fs::remove_file(path);
         }
     }
 }
 
-async fn reconcile_blocklist(
+#[allow(clippy::too_many_arguments)]
+async fn refresh_blocklist_task(
     dns_path: PathBuf,
     core: Arc<Core>,
     boot_error: Arc<RwLock<Option<&'static str>>>,
     updates: Arc<Mutex<()>>,
-) {
-    let list_id = {
+    refreshing: Arc<AtomicBool>,
+    runtime: Arc<RwLock<BlocklistRuntime>>,
+    fallback: Option<SocksFallback>,
+    force: bool,
+) -> Result<()> {
+    let _active_guard = RefreshGuard::new(refreshing);
+    let (list_id, list_empty) = {
         let current = core.resolver();
-        if !current.settings.adblock || !current.blocklist.is_empty() {
-            return;
+        if !current.settings.adblock {
+            return Ok(());
         }
-        current.settings.lists[0].clone()
+        (
+            current.settings.lists[0].clone(),
+            current.blocklist.is_empty(),
+        )
     };
-    let Ok(list) = load_blocklist(&core.exchange, &dns_path, &list_id).await else {
-        return;
-    };
-    let _guard = updates.lock().await;
-    let current = core.resolver();
-    if !current.settings.adblock
-        || current.settings.lists[0] != list_id
-        || !current.blocklist.is_empty()
-    {
-        return;
+    if !force {
+        let due = {
+            let bl = runtime.read().expect("DNS blocklist state");
+            bl.is_due(Utc::now(), list_empty)
+        };
+        if !due {
+            return Ok(());
+        }
     }
-    let next = Resolver::new(current.settings.clone(), list, current.native);
-    next.copy_health_from(&current);
-    *core.resolver.write().expect("DNS resolver") = Arc::new(next);
-    let mut err = boot_error.write().expect("DNS status");
-    if *err == Some(BOOT_LIST_ERROR) {
-        *err = None;
+    let name = asset(&list_id).context("неизвестный список DNS")?;
+    let urls: Vec<String> = UPSTREAM_LISTS
+        .iter()
+        .map(|base| format!("{base}{name}"))
+        .collect();
+    // Periodic/manual refresh never re-parses the existing flash file on failure.
+    let outcome = fetch_blocklist_from_urls(
+        &dns_path,
+        &list_id,
+        &urls,
+        fallback.as_ref(),
+        true,
+        !list_empty,
+    )
+    .await;
+
+    match outcome {
+        Ok(BlocklistFetchOutcome::NotModified { checked_at, meta }) => {
+            let mut bl = runtime.write().expect("DNS blocklist state");
+            if bl.list_id == list_id || bl.list_id.is_empty() {
+                bl.list_id = list_id;
+                bl.updated_at = meta.updated_at.or(bl.updated_at);
+                bl.last_checked_at = Some(checked_at);
+                bl.last_error = None;
+                bl.consecutive_failures = 0;
+                bl.last_attempt_at = Some(checked_at);
+            }
+            Ok(())
+        }
+        Ok(BlocklistFetchOutcome::Updated {
+            list,
+            size_bytes,
+            meta,
+        }) => {
+            let _guard = updates.lock().await;
+            let current = core.resolver();
+            if !current.settings.adblock
+                || current.settings.lists.first().map(String::as_str) != Some(list_id.as_str())
+            {
+                let active_id = current
+                    .settings
+                    .adblock
+                    .then(|| current.settings.lists.first().cloned())
+                    .flatten();
+                let cleanup_path = dns_path.clone();
+                let _ = spawn_blocking(move || {
+                    cleanup_unused_blocklists(&cleanup_path, active_id.as_deref())
+                })
+                .await;
+                return Ok(());
+            }
+            let next = Resolver::new(current.settings.clone(), list, current.native);
+            next.copy_health_from(&current);
+            *core.resolver.write().expect("DNS resolver") = Arc::new(next);
+            let mut err = boot_error.write().expect("DNS status");
+            if *err == Some(BOOT_LIST_ERROR) {
+                *err = None;
+            }
+            let mut bl = runtime.write().expect("DNS blocklist state");
+            *bl = BlocklistRuntime {
+                list_id,
+                updated_at: meta.updated_at,
+                last_checked_at: meta.last_checked_at,
+                size_bytes: Some(size_bytes),
+                last_error: None,
+                consecutive_failures: 0,
+                last_attempt_at: meta.last_checked_at,
+            };
+            Ok(())
+        }
+        Err(err) => {
+            let reason = err.to_string();
+            let now = Utc::now();
+            let dns_path_bg = dns_path.clone();
+            let list_id_bg = list_id.clone();
+            let reason_bg = reason.clone();
+            let _ = spawn_blocking(move || {
+                let mut meta = read_blocklist_meta(&dns_path_bg, &list_id_bg);
+                if meta.last_error.as_deref() != Some(reason_bg.as_str()) {
+                    meta.last_error = Some(reason_bg);
+                    let _ = write_blocklist_meta(&dns_path_bg, &list_id_bg, &meta);
+                }
+            })
+            .await;
+            let mut bl = runtime.write().expect("DNS blocklist state");
+            if bl.list_id == list_id || bl.list_id.is_empty() {
+                bl.list_id = list_id;
+                bl.last_error = Some(reason);
+                bl.consecutive_failures = bl.consecutive_failures.saturating_add(1);
+                bl.last_attempt_at = Some(now);
+            }
+            Err(err)
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_loop(
     dns_path: PathBuf,
     core: Arc<Core>,
@@ -856,6 +1512,10 @@ async fn reconcile_loop(
     lan_start_failed: Arc<AtomicBool>,
     boot_error: Arc<RwLock<Option<&'static str>>>,
     updates: Arc<Mutex<()>>,
+    blocklist_refresh_lock: Arc<Mutex<()>>,
+    blocklist_refreshing: Arc<AtomicBool>,
+    blocklist_runtime: Arc<RwLock<BlocklistRuntime>>,
+    health: Option<Arc<Health>>,
 ) {
     let mut ticker = tokio::time::interval(RECONCILE_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -885,13 +1545,32 @@ async fn reconcile_loop(
                 }
             }
         }
-        reconcile_blocklist(
-            dns_path.clone(),
-            Arc::clone(&core),
-            Arc::clone(&boot_error),
-            Arc::clone(&updates),
-        )
-        .await;
+        // Spawn periodic HaGeZi refresh asynchronously so 20s LAN firewall
+        // self-healing is NEVER blocked by slow upstream downloads.
+        let need_refresh = {
+            let current = core.resolver();
+            current.settings.adblock
+                && blocklist_runtime
+                    .read()
+                    .expect("DNS blocklist state")
+                    .is_due(Utc::now(), current.blocklist.is_empty())
+        };
+        if need_refresh && let Ok(guard) = blocklist_refresh_lock.clone().try_lock_owned() {
+            let dns_path = dns_path.clone();
+            let core = Arc::clone(&core);
+            let boot_error = Arc::clone(&boot_error);
+            let updates = Arc::clone(&updates);
+            let refreshing = Arc::clone(&blocklist_refreshing);
+            let runtime = Arc::clone(&blocklist_runtime);
+            let fallback = health.as_ref().and_then(|h| h.socks_fallback());
+            tokio::spawn(async move {
+                let _lock = guard;
+                let _ = refresh_blocklist_task(
+                    dns_path, core, boot_error, updates, refreshing, runtime, fallback, false,
+                )
+                .await;
+            });
+        }
     }
 }
 
@@ -1005,6 +1684,7 @@ mod tests {
     use hickory_proto::op::Query;
     use hickory_proto::rr::{Name, RecordType};
     use std::fs;
+    use tokio::io::AsyncReadExt;
 
     #[tokio::test]
     async fn serves_loopback_udp_and_tcp_from_saved_blocklist() {
@@ -1025,6 +1705,8 @@ mod tests {
             Some("127.0.0.1:0".parse().unwrap()),
             "127.0.0.0/8".parse().unwrap(),
             None,
+            None,
+            false,
         )
         .await
         .unwrap();
@@ -1074,9 +1756,19 @@ mod tests {
             None,
             "127.0.0.0/8".parse().unwrap(),
             None,
+            None,
+            false,
         )
         .await
         .unwrap();
+        // Verify default overview omits all optional blocklist metadata fields (matches dns-defaults.body).
+        let default_json = serde_json::to_value(control.snapshot().await).unwrap();
+        assert!(default_json.get("blocklistUpdatedAt").is_none());
+        assert!(default_json.get("blocklistNextRefreshAt").is_none());
+        assert!(default_json.get("blocklistSizeBytes").is_none());
+        assert!(default_json.get("blocklistError").is_none());
+        assert!(default_json.get("blocklistRefreshing").is_none());
+
         let next = Settings {
             lan: true,
             ..Settings::fallback()
@@ -1133,6 +1825,11 @@ mod tests {
             .map(|i| format!("pro{i}.example\n"))
             .collect::<String>();
         fs::write(directory.path().join("dns-hagezi-normal.txt"), normal_list).unwrap();
+        fs::write(
+            directory.path().join("dns-hagezi-normal.meta.json"),
+            b"{}\n",
+        )
+        .unwrap();
         fs::write(directory.path().join("dns-hagezi-pro.txt"), pro_list).unwrap();
 
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1170,12 +1867,17 @@ mod tests {
             Some("127.0.0.1:0".parse().unwrap()),
             "127.0.0.0/8".parse().unwrap(),
             None,
+            None,
+            false,
         )
         .await
         .unwrap();
 
         let snap = control.snapshot().await;
         assert!(snap.sample_blocked);
+        assert!(snap.blocklist_size_bytes.is_some());
+        assert!(snap.blocklist_updated_at.is_some());
+        assert!(snap.blocklist_next_refresh_at.is_some());
 
         // Saving with lan=true while lan_available=false and previous.lan=true normalizes lan=false.
         let switch_to_pro = Settings {
@@ -1186,6 +1888,12 @@ mod tests {
         assert!(!after_pro.settings.lan);
         assert!(after_pro.sample_blocked);
         assert!(!directory.path().join("dns-hagezi-normal.txt").exists());
+        assert!(
+            !directory
+                .path()
+                .join("dns-hagezi-normal.meta.json")
+                .exists()
+        );
         assert!(directory.path().join("dns-hagezi-pro.txt").exists());
 
         // Test endpoint returns upstream + listener + lan + adblock probes.
@@ -1219,5 +1927,133 @@ mod tests {
 
         control.shutdown().await;
         upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn blocklist_etag_isolated_between_primary_and_mirror_and_backoff_cadence() {
+        let dir = tempfile::tempdir().unwrap();
+        let dns_path = dir.path().join("dns.json");
+        let list_body = (0..1000)
+            .map(|i| format!("track{i}.example\n"))
+            .collect::<String>();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_srv = list_body.clone();
+        let server = tokio::spawn(async move {
+            // Request 1: /primary -> 200 OK with ETag "primary-tag"
+            // Request 2: /primary -> expects If-None-Match: "primary-tag" -> 304 Not Modified
+            // Request 3: /primary -> 503 (triggers mirror fallback)
+            // Request 4: /mirror  -> MUST NOT receive primary's If-None-Match -> 200 OK with ETag "mirror-tag"
+            for step in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let inm = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("if-none-match:"));
+                match step {
+                    0 => {
+                        assert_eq!(path, "/primary");
+                        assert!(inm.is_none());
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"primary-tag\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body_srv.len(),
+                            body_srv
+                        );
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                    1 => {
+                        assert_eq!(path, "/primary");
+                        assert!(inm.is_some_and(|h| h.contains("\"primary-tag\"")));
+                        sock.write_all(
+                            b"HTTP/1.1 304 Not Modified\r\nETag: \"primary-tag\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    2 => {
+                        assert_eq!(path, "/primary");
+                        sock.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    3 => {
+                        assert_eq!(path, "/mirror");
+                        assert!(
+                            inm.is_none(),
+                            "mirror must NOT receive primary's ETag: {inm:?}"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"mirror-tag\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body_srv.len(),
+                            body_srv
+                        );
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+
+        let urls = vec![
+            format!("http://{addr}/primary"),
+            format!("http://{addr}/mirror"),
+        ];
+        // Step 1: initial download from primary
+        let out1 = fetch_blocklist_from_urls(&dns_path, "normal", &urls, None, false, true)
+            .await
+            .unwrap();
+        assert!(matches!(out1, BlocklistFetchOutcome::Updated { .. }));
+
+        // Step 2: conditional hit on primary -> 304 Not Modified
+        let out2 = fetch_blocklist_from_urls(&dns_path, "normal", &urls, None, false, true)
+            .await
+            .unwrap();
+        assert!(matches!(out2, BlocklistFetchOutcome::NotModified { .. }));
+
+        // Step 3 & 4: primary fails 503 -> fallback to mirror WITHOUT sending primary ETag!
+        let out3 = fetch_blocklist_from_urls(&dns_path, "normal", &urls, None, false, true)
+            .await
+            .unwrap();
+        assert!(matches!(out3, BlocklistFetchOutcome::Updated { .. }));
+        let meta = read_blocklist_meta(&dns_path, "normal");
+        assert_eq!(meta.source_url.as_deref(), Some(urls[1].as_str()));
+        assert_eq!(meta.etag.as_deref(), Some("\"mirror-tag\""));
+
+        server.await.unwrap();
+
+        // Verify 24h cadence and 30m -> 2h -> 6h backoff schedule.
+        let now = Utc::now();
+        let mut rt = BlocklistRuntime {
+            list_id: "normal".into(),
+            updated_at: Some(now - chrono::TimeDelta::hours(25)),
+            last_checked_at: Some(now - chrono::TimeDelta::hours(25)),
+            size_bytes: Some(1024),
+            last_error: None,
+            consecutive_failures: 0,
+            last_attempt_at: None,
+        };
+        assert!(
+            rt.is_due(now, false),
+            "list >= 24h old must be due even when non-empty"
+        );
+        rt.consecutive_failures = 1;
+        rt.last_attempt_at = Some(now);
+        assert_eq!(rt.backoff_delta(), chrono::TimeDelta::minutes(30));
+        assert!(!rt.is_due(now + chrono::TimeDelta::minutes(29), false));
+        assert!(rt.is_due(now + chrono::TimeDelta::minutes(30), false));
+        rt.consecutive_failures = 2;
+        assert_eq!(rt.backoff_delta(), chrono::TimeDelta::hours(2));
+        rt.consecutive_failures = 3;
+        assert_eq!(rt.backoff_delta(), chrono::TimeDelta::hours(6));
     }
 }

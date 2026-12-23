@@ -59,6 +59,17 @@ function describeRoute(config: Config, topo: Topology, device: Device, caps?: Ca
   return { label, detail: 'Выход зависит от назначения.', policyIds, cycle: view.cycle }
 }
 
+function hasDistinctLastSeen(lastSeen: string | undefined, fetchedAt: string | undefined): boolean {
+  if (!lastSeen || lastSeen === '1970-01-01T00:00:00Z' || lastSeen === fetchedAt) return false
+  const seenMs = Date.parse(lastSeen)
+  if (!Number.isFinite(seenMs) || seenMs <= 0) return false
+  if (fetchedAt) {
+    const fetchedMs = Date.parse(fetchedAt)
+    if (Number.isFinite(fetchedMs) && seenMs === fetchedMs) return false
+  }
+  return true
+}
+
 export function CompactDeviceSummary({ device, topo, tracePath }: { device: Device; topo: Topology; tracePath: string }) {
   const { config, server, changes } = useDraft()
   const { error: configError } = useServerConfig()
@@ -70,7 +81,8 @@ export function CompactDeviceSummary({ device, topo, tracePath }: { device: Devi
   const confirmed = !!server && !!runtime && !configError && !runtimeError && !topologyError && runtime.loadedRevision === server.revision
   const binding = bindings[device.binding]
   const ssid = topo.ssids.find(({ id }) => id === device.ssidId)
-  const connectionKnown = device.connectionKnown !== false
+  const hasOnline = (device.onlineKnown ?? device.connectionKnown) !== false
+  const showLastSeen = hasOnline && !device.online && hasDistinctLastSeen(device.lastSeen, topo.fetchedAt)
   const network = topo.segments.find(({ id }) => id === device.segmentId)
   const relevantPolicies = new Set([...(saved?.policyIds ?? []), ...(drafted?.policyIds ?? [])])
   const relevantGroups = new Set([...(server?.deviceGroups ?? []), ...(config?.deviceGroups ?? [])]
@@ -89,9 +101,9 @@ export function CompactDeviceSummary({ device, topo, tracePath }: { device: Devi
         <div className="min-w-0">
           <p className="text-[13px] font-medium [overflow-wrap:anywhere]">{segmentName(topo, device.segmentId)}{ssid && ` · ${ssid.name}`}</p>
           <p className="flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
-            <StatusDot tone={connectionKnown && device.online && !topologyError ? 'ok' : 'muted'} />
-            {connectionKnown ? <>{topologyError && 'Последнее состояние: '}{device.online ? 'В сети' : 'Не в сети'}</> : 'Нет данных о подключении'}
-            {connectionKnown && !device.online && <TimeAgo at={device.lastSeen} />}
+            <StatusDot tone={hasOnline && device.online && !topologyError ? 'ok' : 'muted'} />
+            {hasOnline ? <>{topologyError && 'Последнее состояние: '}{device.online ? 'В сети' : 'Не в сети'}</> : 'Нет данных о подключении'}
+            {showLastSeen && <TimeAgo at={device.lastSeen} />}
           </p>
         </div>
         <StatusBadge tone={binding.tone}>{binding.label}</StatusBadge>

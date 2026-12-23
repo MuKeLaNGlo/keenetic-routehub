@@ -12,7 +12,11 @@ import type {
   CheckComparison,
   Config,
   DnsCheckResult,
+  DnsState,
   EntityChange,
+  GeoSource,
+  GeoSourceInput,
+  GeoUpdateResult,
   JournalEvent,
   ProfileImportCandidate,
   Revision,
@@ -21,8 +25,11 @@ import type {
   RuleImportRow,
   Runtime,
   ServiceCheckItem,
+  StorageCleanupRequest,
+  StorageCleanupResult,
   SubscriptionPreview,
   SubscriptionStatus,
+  SystemStorageReport,
   SystemUpdateActionResponse,
   SystemUpdateAvailable,
   SystemUpdateChannel,
@@ -54,6 +61,7 @@ import {
   seedRuntime,
   seedStrategies,
   seedSubscriptionStatus,
+  seedSystemStorage,
   seedSystemUpdate,
   seedTopology,
   seedUpdates,
@@ -71,7 +79,9 @@ interface ServerState {
   tasks: Task[]
   subs: SubscriptionStatus[]
   updates: UpdateInfo[]
+  geoSources: GeoSource[]
   systemUpdate: SystemUpdateStatus
+  systemStorage: SystemStorageReport
   systemUpdateStartedAt: string
   flags: ScenarioFlags
   /** Config to restore if a trial expires. */
@@ -101,7 +111,9 @@ function fresh(): ServerState {
     tasks: [],
     subs: seedSubscriptionStatus(),
     updates: seedUpdates(),
+    geoSources: seedGeo(),
     systemUpdate: seedSystemUpdate(),
+    systemStorage: seedSystemStorage(),
     systemUpdateStartedAt: new Date(Date.now() - 3 * 86_400_000).toISOString(),
     flags: { ...DEFAULT_FLAGS },
     trialPrev: null,
@@ -320,7 +332,91 @@ export class MockRouteHub implements RouteHubApi {
   }
   async getGeoSources() {
     await this.latency()
-    return seedGeo()
+    return clone(this.s.geoSources)
+  }
+  async updateGeoSource(id: string): Promise<GeoUpdateResult> {
+    await this.latency(250, 500)
+    this.requireWrite()
+    const nowIso = new Date().toISOString()
+    const today = nowIso.slice(0, 10)
+    const targets = id === '*' ? this.s.geoSources : this.s.geoSources.filter((item) => item.id === id)
+    if (!targets.length) throw new Error('Источник геоданных не найден.')
+    let updated = 0
+    let unchanged = 0
+    for (const item of targets) {
+      const alreadyCurrent = item.status === 'ready' && item.version === today && !item.lastError
+      if (alreadyCurrent) {
+        unchanged += 1
+      } else {
+        updated += 1
+        item.status = 'ready'
+        item.version = today
+        item.updatedAt = nowIso
+        if (!item.sizeBytes || item.sizeBytes <= 0) {
+          item.sizeBytes = item.kind === 'geosite' ? 2_293_760 : 5_242_880
+          item.sizeKb = Math.round(item.sizeBytes / 1024)
+        }
+      }
+      item.lastCheck = nowIso
+      item.lastCheckedAt = nowIso
+      item.lastAttemptAt = nowIso
+      item.nextUpdateAt = inMin((item.frequency ?? 24) * 60)
+      item.error = undefined
+      item.lastError = undefined
+    }
+    this.event({
+      type: 'update',
+      severity: 'ok',
+      object: { kind: 'component', name: 'GeoIP / GeoSite' },
+      title: id === '*' ? 'Обновлены все источники геоданных' : `Обновлён источник «${targets[0].name}»`,
+    })
+    this.emit('runtime')
+    this.emit('config', false)
+    return { updated, unchanged, failed: 0, reloaded: updated > 0 }
+  }
+  async saveGeoSource(source: GeoSourceInput) {
+    await this.latency(150, 300)
+    this.requireWrite()
+    const existing = this.s.geoSources.find((item) => item.id === source.id)
+    const kind: GeoSource['kind'] = source.asset.toLowerCase().includes('geosite')
+      || source.asset.toLowerCase() === 'dlc.dat'
+      || source.name.toLowerCase().includes('geosite')
+      ? 'geosite'
+      : 'geoip'
+    if (existing) {
+      existing.name = source.name
+      existing.repository = source.repository
+      existing.asset = source.asset
+      existing.auto = source.auto
+      existing.frequency = source.frequency
+      existing.kind = kind
+    } else {
+      this.s.geoSources.push({
+        id: source.id,
+        kind,
+        name: source.name,
+        repository: source.repository,
+        asset: source.asset,
+        version: '—',
+        sizeKb: 0,
+        tags: 0,
+        lastCheck: '1970-01-01T00:00:00Z',
+        status: 'missing',
+        auto: source.auto,
+        frequency: source.frequency,
+        usedTags: [],
+        usedByCount: 0,
+      })
+    }
+    this.emit('config')
+    this.emit('runtime', false)
+  }
+  async deleteGeoSource(id: string) {
+    await this.latency(150, 300)
+    this.requireWrite()
+    this.s.geoSources = this.s.geoSources.filter((item) => item.id !== id)
+    this.emit('config')
+    this.emit('runtime', false)
   }
   async getSubscriptionStatus() {
     await this.latency()
@@ -344,6 +440,121 @@ export class MockRouteHub implements RouteHubApi {
   async getSystemUpdate() {
     await this.latency(80, 200)
     return clone(this.s.systemUpdate)
+  }
+  async getSystemStorage(): Promise<SystemStorageReport> {
+    await this.latency(80, 200)
+    const st = clone(this.s.systemStorage)
+    st.updateBusy = SYSTEM_UPDATE_ACTIVE_STATES.includes(this.s.systemUpdate.state)
+    st.rollbackAvailable = this.s.systemUpdate.rollback.available
+    if (!st.rollbackAvailable) st.breakdown.rollbackBytes = 0
+    const safeReclaimable = st.safeReclaimableBytes ?? (st.breakdown.revisionsBytes + st.breakdown.logsBytes + st.breakdown.tempBytes)
+    st.safeReclaimableBytes = safeReclaimable
+    st.reclaimableBytes = st.breakdown.rollbackBytes + safeReclaimable
+    return st
+  }
+  async cleanupSystemStorage(req: StorageCleanupRequest): Promise<StorageCleanupResult> {
+    await this.latency(180, 360)
+    this.requireWrite()
+    if (SYSTEM_UPDATE_ACTIVE_STATES.includes(this.s.systemUpdate.state)) {
+      throw new Error('Очистка недоступна во время обновления RouteHub.')
+    }
+    const st = this.s.systemStorage
+    let freedInstall = 0
+    let freedTmp = 0
+    const currentReclaimableRevisions = Math.max(
+      0,
+      (st.safeReclaimableBytes ?? (Math.round(st.breakdown.revisionsBytes * 0.85) + st.breakdown.logsBytes + st.breakdown.tempBytes))
+        - st.breakdown.logsBytes
+        - st.breakdown.tempBytes,
+    )
+    let remainingReclaimableRevisions = currentReclaimableRevisions
+    if (req.discardRollback && this.s.systemUpdate.rollback.available) {
+      freedInstall += st.breakdown.rollbackBytes
+      st.breakdown.rollbackBytes = 0
+      st.rollbackAvailable = false
+      this.s.systemUpdate.rollback = { available: false, version: null, backedUpAt: null }
+    }
+    if (req.pruneRevisions && remainingReclaimableRevisions > 0) {
+      freedInstall += remainingReclaimableRevisions
+      st.breakdown.revisionsBytes = Math.max(0, st.breakdown.revisionsBytes - remainingReclaimableRevisions)
+      remainingReclaimableRevisions = 0
+    }
+    if (req.cleanLogs && st.breakdown.logsBytes > 0) {
+      freedInstall += st.breakdown.logsBytes
+      st.breakdown.logsBytes = 0
+    }
+    if (req.cleanTemp && st.breakdown.tempBytes > 0) {
+      freedTmp += st.breakdown.tempBytes
+      st.breakdown.tempBytes = 0
+    }
+    const installMount = st.mounts.find((m) => m.id === 'install')
+    if (installMount && freedInstall > 0) {
+      installMount.usedBytes = Math.max(0, installMount.usedBytes - freedInstall)
+      installMount.availableBytes = Math.min(installMount.totalBytes, installMount.availableBytes + freedInstall)
+    }
+    const tmpMount = st.mounts.find((m) => m.id === 'tmp')
+    if (tmpMount && freedTmp > 0) {
+      tmpMount.usedBytes = Math.max(0, tmpMount.usedBytes - freedTmp)
+      tmpMount.availableBytes = Math.min(tmpMount.totalBytes, tmpMount.availableBytes + freedTmp)
+    }
+    const freedBytes = freedInstall + freedTmp
+    st.updateBusy = false
+    st.rollbackAvailable = this.s.systemUpdate.rollback.available
+    st.safeReclaimableBytes = remainingReclaimableRevisions + st.breakdown.logsBytes + st.breakdown.tempBytes
+    st.reclaimableBytes = st.breakdown.rollbackBytes + st.safeReclaimableBytes
+    this.event({
+      type: 'update',
+      severity: 'info',
+      object: { kind: 'component', name: 'Хранилище' },
+      title: `Очистка хранилища завершена`,
+      detail: `Освобождено ${(freedBytes / (1024 * 1024)).toFixed(1)} МБ.`,
+    })
+    this.emit('runtime')
+    return { freedBytes, storage: clone(st) }
+  }
+  async refreshDnsBlocklist(): Promise<DnsState> {
+    await this.latency(250, 500)
+    this.requireWrite()
+    const policy = this.s.config.dns.find((item) => item.managed) ?? this.s.config.dns[0]
+    const nowIso = new Date().toISOString()
+    const nextIso = inMin(60 * 24)
+    const entries = 177_587 + Math.floor(Math.random() * 140)
+    const sizeBytes = 3_420_160 + Math.floor(Math.random() * 8_192)
+    if (policy && this.s.runtime.dns[policy.id]) {
+      this.s.runtime.dns[policy.id].blocklist = {
+        entries,
+        sampleBlocked: true,
+        updatedAt: nowIso,
+        nextRefreshAt: nextIso,
+        sizeBytes,
+        refreshing: false,
+      }
+    }
+    this.event({
+      type: 'dns',
+      severity: 'ok',
+      object: { kind: 'dns', id: policy?.id, name: policy?.name ?? 'DNS' },
+      title: 'Список блокировки DNS обновлён',
+      detail: `${entries.toLocaleString('ru-RU')} записей.`,
+    })
+    this.emit('runtime')
+    return {
+      protocol: policy?.primary.protocol === 'udp' ? 'plain' : (policy?.primary.protocol ?? 'doh'),
+      primary: policy?.primary.address ?? '',
+      secondary: policy?.fallback?.address ?? '',
+      cache: policy?.cache ?? true,
+      adblock: policy?.filteringEnabled ?? Boolean(policy?.blocklists.length),
+      lan: policy?.lan,
+      lists: policy?.blocklists ?? [],
+      exceptions: policy?.exceptions ?? [],
+      enabled: policy?.managed ?? true,
+      blocklistEntries: entries,
+      sampleBlocked: true,
+      blocklistUpdatedAt: nowIso,
+      blocklistNextRefreshAt: nextIso,
+      blocklistSizeBytes: sizeBytes,
+      blocklistRefreshing: false,
+    }
   }
 
   /* ───────────── apply ───────────── */

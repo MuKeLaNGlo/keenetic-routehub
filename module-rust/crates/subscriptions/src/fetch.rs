@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,6 +21,92 @@ const NETWORK_ERROR: &str = "сервер подписки не ответил �
 const OVERSIZE: &str = "ответ подписки больше 384 КиБ";
 const REDIRECT_REJECTED: &str = "сервер подписки вернул неподдерживаемое перенаправление";
 pub const PROFILE_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+const FETCH_TIMEOUT: Duration = Duration::from_secs(25);
+const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const STICKY_VPN_TTL: Duration = Duration::from_secs(6 * 3600);
+
+#[derive(Clone)]
+pub struct SocksProxy {
+    pub address: SocketAddrV4,
+    pub username: String,
+    pub password: String,
+}
+
+impl fmt::Debug for SocksProxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SocksProxy")
+            .field("address", &self.address)
+            .field("username", &"<redacted>")
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+impl SocksProxy {
+    fn proxy_url(&self) -> Option<Url> {
+        if !self.address.ip().is_loopback()
+            || self.address.port() == 0
+            || self.username.is_empty()
+            || self.password.is_empty()
+        {
+            return None;
+        }
+        let mut url = Url::parse(&format!("socks5h://{}", self.address)).ok()?;
+        url.set_username(&self.username).ok()?;
+        url.set_password(Some(&self.password)).ok()?;
+        Some(url)
+    }
+}
+
+fn sticky_vpn_hosts() -> &'static Mutex<HashMap<String, Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+fn host_prefers_vpn(host: &str) -> bool {
+    let key = host.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    let now = Instant::now();
+    let mut map = sticky_vpn_hosts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.retain(|_, exp| *exp > now);
+    map.get(&key).is_some_and(|exp| *exp > now)
+}
+
+fn mark_host_vpn(host: &str) {
+    let key = host.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let mut map = sticky_vpn_hosts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.retain(|_, exp| *exp > now);
+    if map.len() >= 64
+        && !map.contains_key(&key)
+        && let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, exp)| *exp)
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest);
+    }
+    map.insert(key, now + STICKY_VPN_TTL);
+}
+
+fn clear_host_vpn(host: &str) {
+    let key = host.trim().to_ascii_lowercase();
+    if !key.is_empty() {
+        sticky_vpn_hosts()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+    }
+}
 
 /// Checks the authenticated ephemeral SOCKS process. The control request
 /// cannot fall back to a direct connection, follow a redirect or fetch a body.
@@ -167,31 +254,116 @@ impl Resolve for PublicResolver {
     }
 }
 
-pub async fn fetch_subscription(source: &Subscription) -> Result<SubscriptionDownload, String> {
-    let client = Client::builder()
+fn build_direct_client() -> Result<Client, String> {
+    Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
         .http1_only()
         .dns_resolver(Arc::new(PublicResolver))
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
-        .connect_timeout(Duration::from_secs(3))
+        .connect_timeout(DIRECT_CONNECT_TIMEOUT)
         .pool_max_idle_per_host(0)
-        .timeout(Duration::from_secs(15))
+        .timeout(FETCH_TIMEOUT)
         .build()
-        .map_err(|_| "не удалось подготовить сеанс подписки")?;
-    tokio::time::timeout(Duration::from_secs(15), download(source, &client))
-        .await
-        .map_err(|_| NETWORK_ERROR.to_owned())?
+        .map_err(|_| "не удалось подготовить сеанс подписки".to_owned())
 }
 
-async fn download(source: &Subscription, client: &Client) -> Result<SubscriptionDownload, String> {
+fn build_socks_client(socks: &SocksProxy) -> Result<Client, String> {
+    let url = socks
+        .proxy_url()
+        .ok_or_else(|| "некорректный прокси VPN для подписки".to_owned())?;
+    let proxy = reqwest::Proxy::all(url)
+        .map_err(|_| "не удалось подготовить прокси VPN для подписки".to_owned())?;
+    Client::builder()
+        .no_proxy()
+        .proxy(proxy)
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .http1_only()
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .connect_timeout(Duration::from_secs(8))
+        .pool_max_idle_per_host(0)
+        .timeout(FETCH_TIMEOUT)
+        .build()
+        .map_err(|_| "не удалось подготовить сеанс подписки через VPN".to_owned())
+}
+
+enum DownloadError {
+    Transport,
+    Fatal(String),
+}
+
+impl From<String> for DownloadError {
+    fn from(value: String) -> Self {
+        Self::Fatal(value)
+    }
+}
+
+pub async fn fetch_subscription(
+    source: &Subscription,
+    socks: Option<&SocksProxy>,
+) -> Result<SubscriptionDownload, String> {
+    let initial = subscription_endpoint(&source.url)?;
+    let host = initial.host_str().unwrap_or_default().to_owned();
+    let prefer_vpn = socks.is_some() && host_prefers_vpn(&host);
+
+    tokio::time::timeout(FETCH_TIMEOUT, async {
+        if prefer_vpn && let Some(proxy) = socks {
+            let vpn_client = build_socks_client(proxy)?;
+            match download(source, &vpn_client).await {
+                Ok(data) => return Ok(data),
+                Err(DownloadError::Fatal(msg)) => return Err(msg),
+                Err(DownloadError::Transport) => {
+                    let direct = build_direct_client()?;
+                    return match download(source, &direct).await {
+                        Ok(data) => {
+                            clear_host_vpn(&host);
+                            Ok(data)
+                        }
+                        Err(DownloadError::Fatal(msg)) => Err(msg),
+                        Err(DownloadError::Transport) => Err(NETWORK_ERROR.to_owned()),
+                    };
+                }
+            }
+        }
+
+        let direct = build_direct_client()?;
+        match download(source, &direct).await {
+            Ok(data) => Ok(data),
+            Err(DownloadError::Fatal(msg)) => Err(msg),
+            Err(DownloadError::Transport) => {
+                if let Some(proxy) = socks {
+                    let vpn_client = build_socks_client(proxy)?;
+                    match download(source, &vpn_client).await {
+                        Ok(data) => {
+                            mark_host_vpn(&host);
+                            return Ok(data);
+                        }
+                        Err(DownloadError::Fatal(msg)) => return Err(msg),
+                        Err(DownloadError::Transport) => return Err(NETWORK_ERROR.to_owned()),
+                    }
+                }
+                Err(NETWORK_ERROR.to_owned())
+            }
+        }
+    })
+    .await
+    .map_err(|_| NETWORK_ERROR.to_owned())?
+}
+
+async fn download(
+    source: &Subscription,
+    client: &Client,
+) -> Result<SubscriptionDownload, DownloadError> {
     let initial = subscription_endpoint(&source.url)?;
     if !valid_user_agent(&source.user_agent) {
-        return Err("некорректный User-Agent подписки".into());
+        return Err("некорректный User-Agent подписки".to_owned().into());
     }
     if !source.device_id.is_empty() && !valid_device_id(&source.device_id) {
-        return Err("некорректный идентификатор устройства подписки".into());
+        return Err("некорректный идентификатор устройства подписки"
+            .to_owned()
+            .into());
     }
     let mut url = initial.clone();
     let cookie_jar = Jar::default();
@@ -224,7 +396,7 @@ async fn download(source: &Subscription, client: &Client) -> Result<Subscription
         if let Some(cookies) = sent_cookies.as_ref() {
             request = request.header(header::COOKIE, cookies.clone());
         }
-        let mut response = request.send().await.map_err(|_| NETWORK_ERROR)?;
+        let mut response = request.send().await.map_err(|_| DownloadError::Transport)?;
         if response
             .headers()
             .iter()
@@ -232,7 +404,7 @@ async fn download(source: &Subscription, client: &Client) -> Result<Subscription
             .sum::<usize>()
             > 16 << 10
         {
-            return Err(NETWORK_ERROR.into());
+            return Err(NETWORK_ERROR.to_owned().into());
         }
         cookie_jar.set_cookies(
             &mut response.headers().get_all(header::SET_COOKIE).iter(),
@@ -250,7 +422,7 @@ async fn download(source: &Subscription, client: &Client) -> Result<Subscription
                 .content_length()
                 .is_some_and(|n| n > MAX_SUBSCRIPTION_BODY as u64)
             {
-                return Err(OVERSIZE.into());
+                return Err(OVERSIZE.to_owned().into());
             }
             let read_header = |name| {
                 response
@@ -267,10 +439,10 @@ async fn download(source: &Subscription, client: &Client) -> Result<Subscription
             while let Some(chunk) = response
                 .chunk()
                 .await
-                .map_err(|_| "не удалось прочитать ответ подписки")?
+                .map_err(|_| DownloadError::Fatal("не удалось прочитать ответ подписки".into()))?
             {
                 if chunk.len() > MAX_SUBSCRIPTION_BODY - body.len() {
-                    return Err(OVERSIZE.into());
+                    return Err(OVERSIZE.to_owned().into());
                 }
                 body.extend_from_slice(&chunk);
             }
@@ -297,7 +469,7 @@ async fn download(source: &Subscription, client: &Client) -> Result<Subscription
             )?;
             continue;
         }
-        return Err("сервер подписки отклонил запрос".into());
+        return Err("сервер подписки отклонил запрос".to_owned().into());
     }
 }
 

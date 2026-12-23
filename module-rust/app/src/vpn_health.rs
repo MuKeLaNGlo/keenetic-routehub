@@ -1,5 +1,5 @@
 use std::{
-    io,
+    fmt, io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::RwLock,
     time::Duration,
@@ -13,8 +13,53 @@ use tokio::{
     sync::watch,
     time::{self, MissedTickBehavior},
 };
+use url::Url;
 
 use crate::{config::Plan, runtime::Selected};
+
+#[derive(Clone)]
+pub struct SocksFallback {
+    pub address: SocketAddrV4,
+    pub user: String,
+    pub password: String,
+}
+
+impl fmt::Debug for SocksFallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SocksFallback")
+            .field("address", &self.address)
+            .field("user", &"<redacted>")
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+impl SocksFallback {
+    pub fn proxy_url(&self) -> Result<Url> {
+        ensure!(
+            self.address.ip().is_loopback() && self.address.port() != 0,
+            "SOCKS5 fallback должен слушать loopback"
+        );
+        ensure!(
+            !self.user.is_empty() && !self.password.is_empty(),
+            "SOCKS5 fallback требует учётные данные"
+        );
+        let mut url = Url::parse(&format!("socks5h://{}", self.address))?;
+        url.set_username(&self.user)
+            .map_err(|_| anyhow::anyhow!("некорректный логин SOCKS5"))?;
+        url.set_password(Some(&self.password))
+            .map_err(|_| anyhow::anyhow!("некорректный пароль SOCKS5"))?;
+        Ok(url)
+    }
+
+    pub fn as_subscription_proxy(&self) -> routehub_subscriptions::SocksProxy {
+        routehub_subscriptions::SocksProxy {
+            address: self.address,
+            username: self.user.clone(),
+            password: self.password.clone(),
+        }
+    }
+}
 
 pub struct Health {
     address: SocketAddrV4,
@@ -73,6 +118,22 @@ impl Health {
         (self.address.port(), &self.user, &self.password)
     }
 
+    pub fn socks_fallback(&self) -> Option<SocksFallback> {
+        if self.selection.borrow().is_none()
+            || !self.address.ip().is_loopback()
+            || self.address.port() == 0
+            || self.user.is_empty()
+            || self.password.is_empty()
+        {
+            return None;
+        }
+        Some(SocksFallback {
+            address: self.address,
+            user: self.user.clone(),
+            password: self.password.clone(),
+        })
+    }
+
     pub fn append_config(&self, config: &mut Value, plan: &Plan) -> Result<()> {
         const ID: &str = "routehub-vpn-health";
         let selected = (!plan.health_target.is_empty())
@@ -108,10 +169,30 @@ impl Health {
             "tag":ID,"listen":"127.0.0.1","port":self.address.port(),"protocol":"socks",
             "settings":{"auth":"password","accounts":[{"user":self.user,"pass":self.password}],"udp":false}
         }));
-        config["routing"]["rules"]
+        // SSRF guard: block private, loopback, link-local, and CGNAT destinations
+        // on routehub-vpn-health ahead of the VPN route so socks5h:// fallback can
+        // never dial internal router or LAN addresses.
+        let ssrf_block = json!({
+            "type": "field",
+            "inboundTag": [ID],
+            "ip": [
+                "127.0.0.0/8",
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "169.254.0.0/16",
+                "100.64.0.0/10",
+                "::1/128",
+                "fc00::/7",
+                "fe80::/10"
+            ],
+            "outboundTag": "@block"
+        });
+        let rules = config["routing"]["rules"]
             .as_array_mut()
-            .expect("Xray route rules")
-            .insert(0, route);
+            .expect("Xray route rules");
+        rules.insert(0, route);
+        rules.insert(0, ssrf_block);
         Ok(())
     }
 
@@ -186,5 +267,59 @@ impl Health {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(status);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use routehub_subscriptions::Profile;
+
+    #[test]
+    fn append_config_inserts_private_ip_block_before_vpn_route() {
+        let health = Health::from_adopted(19999, "u".into(), "p".into()).unwrap();
+        let plan = Plan {
+            health_target: "vpn-1".into(),
+            profiles: vec![Profile {
+                id: "vpn-1".into(),
+                protocol: "vless".into(),
+                ..Default::default()
+            }],
+            ..Plan::default()
+        };
+        let mut config = json!({
+            "inbounds": [],
+            "outbounds": [{"tag": "vpn-1", "protocol": "vless"}],
+            "routing": {
+                "rules": [{"type": "field", "outboundTag": "direct"}]
+            }
+        });
+
+        health.append_config(&mut config, &plan).unwrap();
+
+        let rules = config["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 3);
+        // Rule 0 MUST be the @block SSRF guard for routehub-vpn-health
+        assert_eq!(rules[0]["inboundTag"], json!(["routehub-vpn-health"]));
+        assert_eq!(rules[0]["outboundTag"], json!("@block"));
+        let ips = rules[0]["ip"].as_array().unwrap();
+        for cidr in [
+            "127.0.0.0/8",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+            "100.64.0.0/10",
+            "::1/128",
+            "fc00::/7",
+            "fe80::/10",
+        ] {
+            assert!(ips.contains(&json!(cidr)), "missing SSRF CIDR {cidr}");
+        }
+        // Rule 1 MUST be the VPN route for routehub-vpn-health
+        assert_eq!(rules[1]["inboundTag"], json!(["routehub-vpn-health"]));
+        assert_eq!(rules[1]["outboundTag"], json!("vpn-1"));
+        // Rule 2 is the original rule
+        assert_eq!(rules[2]["outboundTag"], json!("direct"));
     }
 }

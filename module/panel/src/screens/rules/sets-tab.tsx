@@ -1,14 +1,14 @@
 import { useMemo } from 'react'
-import type { Config, GeoSource, NamedSet, Policy } from '@/api/contract'
+import type { Config, NamedSet, Policy } from '@/api/contract'
 import { ChevronRight, Plus } from 'lucide-react'
-import { useCanWrite, useGeo, useRuntime } from '@/state/resource'
+import { useCanWrite, useRuntime } from '@/state/resource'
 import { href, setQuery } from '@/state/router'
-import { Gate, KV, Notice, Section } from '@/components/rh/layout'
+import { KV, Notice, Section } from '@/components/rh/layout'
 import { StatusBadge, type Tone } from '@/components/rh/status'
 import { Mono, TimeAgo, WriteButton } from '@/components/rh/controls'
-import { bytes, count, dateTime } from '@/lib/format'
+import { count, dateTime } from '@/lib/format'
 import { isSetPreviewMarker } from '@/lib/rule-entries'
-import { RuleDisclosure } from './disclosure'
+import { GeoSources } from './geo-sources'
 
 const SOURCE_STATE: Record<'ok' | 'failed' | 'stale', { tone: Tone; label: string; dashed?: boolean }> = {
   ok: { tone: 'ok', label: 'обновлён' },
@@ -167,96 +167,6 @@ export function SetSourceDetails({ set: s, config, rulesPath, compact = false }:
   )
 }
 
-const geoUsers = (config: Config, kind: 'geosite' | 'geoip', tag: string): Policy[] =>
-  config.policies.filter((p) => p.rules.some((r) => r.matches.some((m) => m.type === kind && m.value === tag)))
-
 export function GeoTab({ config, compact = false, rulesPath = '/rules' }: { config: Config; compact?: boolean; rulesPath?: string }) {
-  const geo = useGeo()
-  return (
-    <Section
-      title={compact ? undefined : 'Геоданные'}
-      description={compact ? undefined : 'GeoSite и GeoIP приходят одним пакетом. Метка, исчезнувшая из новой версии, ломает правила, которые на неё ссылаются — это видно до применения.'}
-    >
-      <Gate res={geo}>
-        {(list) => (
-          <div className="divide-y overflow-hidden rounded-xl ring-1 ring-border">
-            {list.map((g) => (
-              <GeoRow key={g.id} source={g} config={config} compact={compact} rulesPath={rulesPath} />
-            ))}
-            {compact && list.length === 0 && <div className="bg-card px-3 py-4 text-[13px] text-muted-foreground">Геоданных пока нет</div>}
-          </div>
-        )}
-      </Gate>
-    </Section>
-  )
-}
-
-function GeoRow({ source: g, config, compact, rulesPath }: { source: GeoSource; config: Config; compact: boolean; rulesPath: string }) {
-  const kind = g.kind === 'geosite' ? 'geosite' : 'geoip'
-  const type = <StatusBadge tone="muted">{kind === 'geosite' ? 'GeoSite' : 'GeoIP'}</StatusBadge>
-  const state = g.status === 'ok' ? (
-    <StatusBadge tone="ok">проверен</StatusBadge>
-  ) : g.status === 'stale' ? (
-    <StatusBadge tone="warn" dashed>устарел</StatusBadge>
-  ) : (
-    <StatusBadge tone="bad">ошибка</StatusBadge>
-  )
-
-  const details = (
-    <>
-      <KV
-        cols={2}
-        className="mt-2"
-        items={[
-          ['Версия', <Mono>{g.version}</Mono>],
-          ['Объём', bytes(g.sizeKb * 1024)],
-          ['Меток в наборе', String(g.tags)],
-          ['Последняя проверка', <TimeAgo at={g.lastCheck} />],
-        ]}
-      />
-
-      {g.usedTags.length > 0 && (
-        <div className="mt-2 flex flex-wrap items-center gap-1">
-          <span className="mr-1 text-[11.5px] text-muted-foreground">Используемые метки:</span>
-          {g.usedTags.map((tag) => {
-            const users = geoUsers(config, kind, tag)
-            return users.length ? (
-              <a key={tag} href={href(rulesPath, { policy: users[0].id })} className="pressable inline-flex h-6 items-center gap-1 rounded-full bg-muted px-2 text-[12px] hover:bg-accent" title={users.map((p) => p.name).join(', ')}>
-                {tag}
-                <span className="text-[10.5px] text-muted-foreground">{users.length}</span>
-              </a>
-            ) : (
-              <StatusBadge key={tag} tone="muted" dashed>
-                {tag} · не используется
-              </StatusBadge>
-            )
-          })}
-        </div>
-      )}
-
-      {g.status !== 'ok' && g.error && (
-        <Notice tone={g.status === 'failed' ? 'bad' : 'warn'} title="Набор не обновлён" className="mt-3">
-          {g.error}. Действуют метки версии {g.version}; правила на исчезнувшие метки перестанут совпадать — проверьте их в правилах области.
-        </Notice>
-      )}
-    </>
-  )
-
-  if (compact)
-    return (
-      <RuleDisclosure title={g.name} meta={<>{type}{state}<Mono className="text-xs text-muted-foreground">{g.version}</Mono></>}>
-        {details}
-      </RuleDisclosure>
-    )
-
-  return (
-    <div className="bg-card px-3.5 py-3">
-      <div className="flex flex-wrap items-center gap-2">
-        {type}
-        <span className="text-[14px] font-medium">{g.name}</span>
-        {state}
-      </div>
-      {details}
-    </div>
-  )
+  return <GeoSources config={config} compact={compact} rulesPath={rulesPath} />
 }

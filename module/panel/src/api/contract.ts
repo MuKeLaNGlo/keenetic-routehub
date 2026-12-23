@@ -118,6 +118,7 @@ export interface Device {
   binding: 'confirmed' | 'observed' | 'ambiguous' | 'lost'
   bindingNote?: string
   online: boolean
+  onlineKnown?: boolean
   connectionKnown?: boolean
   lastSeen: IsoTime
 }
@@ -244,17 +245,49 @@ export interface SetSourceStatus {
   error?: string
 }
 
+export type GeoSourceStatus = 'ok' | 'ready' | 'missing' | 'stale' | 'failed'
+
+export interface GeoUpdateResult {
+  revision?: string
+  updated?: number
+  unchanged?: number
+  failed?: number
+  reloaded?: boolean
+}
+
+export interface GeoSourceInput {
+  id: Id
+  name: string
+  repository: string
+  asset: string
+  auto: boolean
+  frequency: number
+}
+
 export interface GeoSource {
   id: Id
   kind: 'geosite' | 'geoip'
   name: string
+  repository?: string
+  asset?: string
   version: string
   sizeKb: number
+  sizeBytes?: number
   tags: number
   lastCheck: IsoTime
-  status: 'ok' | 'failed' | 'stale'
+  updatedAt?: IsoTime
+  lastCheckedAt?: IsoTime
+  lastAttemptAt?: IsoTime
+  nextUpdateAt?: IsoTime
+  status: GeoSourceStatus
   error?: string
+  lastError?: string
+  auto?: boolean
+  frequency?: number
+  groups?: string[]
+  categories?: string[]
   usedTags: string[]
+  usedByCount?: number
 }
 
 /* ───────────────────────────── config: exits ─────────────────────────── */
@@ -515,6 +548,39 @@ export interface ZapretServiceRuntime {
   lanMode?: string
 }
 
+export interface DnsBlocklistState {
+  entries?: number
+  sampleBlocked?: boolean
+  updatedAt?: IsoTime
+  nextRefreshAt?: IsoTime
+  sizeBytes?: number
+  error?: string
+  refreshing?: boolean
+}
+
+export interface DnsState {
+  protocol: 'plain' | 'doh' | 'dot'
+  primary: string
+  secondary?: string
+  cache: boolean
+  adblock: boolean
+  lan?: boolean
+  lists: string[]
+  exceptions: string[]
+  enabled: boolean
+  lanAvailable?: boolean
+  lanActive?: boolean
+  error?: string
+  active?: 'primary' | 'fallback' | 'none' | 'unknown'
+  blocklistEntries?: number
+  sampleBlocked?: boolean
+  blocklistUpdatedAt?: IsoTime
+  blocklistNextRefreshAt?: IsoTime
+  blocklistSizeBytes?: number
+  blocklistError?: string
+  blocklistRefreshing?: boolean
+}
+
 export interface Runtime {
   link: { state: 'online' | 'slow' | 'offline'; latencyMs: number; lastSyncAt: IsoTime }
   vpn?: { enabled: boolean; available: boolean; profile: Id; health?: ActiveVpnHealth }
@@ -528,7 +594,15 @@ export interface Runtime {
   groups: Record<Id, ExitGroupRuntime>
   /** Per URL set: outcome of its downloads. Absent = never fetched yet. */
   sets: Record<Id, SetSourceStatus>
-  dns: Record<Id, { primary: ProbeResult; fallback: ProbeResult | null; active: 'primary' | 'fallback' | 'none' | 'unknown'; since?: IsoTime; lanActive?: boolean; error?: string }>
+  dns: Record<Id, {
+    primary: ProbeResult
+    fallback: ProbeResult | null
+    active: 'primary' | 'fallback' | 'none' | 'unknown'
+    since?: IsoTime
+    lanActive?: boolean
+    error?: string
+    blocklist?: DnsBlocklistState
+  }>
   zapret: Record<ZapretServiceId, ZapretServiceRuntime>
   zapretTelemetry?: ZapretTelemetry
   engines: EngineInfo[]
@@ -541,8 +615,8 @@ export interface EngineInfo {
   installed: string | null
   available: string | null
   source: string
-  ramMb: number
-  diskMb: number
+  ramMb: number | null
+  diskMb: number | null
   status: ServiceState
   usedBy: number
   capabilities: string[]
@@ -1009,6 +1083,47 @@ export interface SystemUpdateActionResponse {
   status: SystemUpdateStatus
 }
 
+export interface StorageMount {
+  id: string
+  label: string
+  path: string
+  totalBytes: number
+  availableBytes: number
+  usedBytes: number
+}
+
+export interface StorageBreakdown {
+  binaryBytes: number
+  rollbackBytes: number
+  geoipBytes: number
+  dnsBlocklistBytes: number
+  revisionsBytes: number
+  xrayCoreBytes: number
+  logsBytes: number
+  tempBytes: number
+}
+
+export interface SystemStorageReport {
+  mounts: StorageMount[]
+  breakdown: StorageBreakdown
+  rollbackAvailable: boolean
+  reclaimableBytes: number
+  safeReclaimableBytes?: number
+  updateBusy: boolean
+}
+
+export interface StorageCleanupRequest {
+  discardRollback?: boolean
+  pruneRevisions?: boolean
+  cleanLogs?: boolean
+  cleanTemp?: boolean
+}
+
+export interface StorageCleanupResult {
+  freedBytes: number
+  storage: SystemStorageReport
+}
+
 export interface SupportReport {
   sections: { title: string; lines: { key: string; value: string; redacted?: boolean }[] }[]
   redactedCount: number
@@ -1067,6 +1182,7 @@ export interface RouteHubApi {
   getClassifiedFlows(): Promise<ClassifiedFlow[]>
   getUpdates(): Promise<UpdateInfo[]>
   getSystemUpdate(): Promise<SystemUpdateStatus>
+  getSystemStorage?(): Promise<SystemStorageReport>
   getDaemonStatus?(): Promise<{ version: string; startedAt?: string }>
 
   /** Validate and save a settings change against the active revision in one request. */
@@ -1107,11 +1223,16 @@ export interface RouteHubApi {
   zapretAutoSelect(service: ZapretServiceId, preferredStrategyId: Id): Promise<Task>
   dnsCheck(policyId: Id): Promise<Task>
   saveDns?(policyId: Id): Promise<Config>
+  refreshDnsBlocklist?(): Promise<DnsState>
+  updateGeoSource?(id: string): Promise<GeoUpdateResult | void>
+  saveGeoSource?(source: GeoSourceInput): Promise<void>
+  deleteGeoSource?(id: Id): Promise<void>
   checkUpdate(component: UpdateComponent): Promise<Task>
   runUpdate(component: UpdateComponent): Promise<Task>
   checkSystemUpdate(channel?: SystemUpdateChannel): Promise<SystemUpdateStatus>
   applySystemUpdate(targetVersion?: string, channel?: SystemUpdateChannel): Promise<SystemUpdateActionResponse>
   rollbackSystemUpdate(): Promise<SystemUpdateActionResponse>
+  cleanupSystemStorage?(req: StorageCleanupRequest): Promise<StorageCleanupResult>
   cancelTask(taskId: Id): Promise<void>
 
   /** Push channel (SSE / WebSocket in production). Returns unsubscribe. */

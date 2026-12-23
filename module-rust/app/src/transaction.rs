@@ -380,7 +380,10 @@ pub fn prune(dir: &Path) {
     prune_with_index(dir, index.as_ref());
 }
 
-fn prune_with_index(dir: &Path, index: Option<&RevisionIndex>) {
+fn sorted_revisions(
+    dir: &Path,
+    index: Option<&RevisionIndex>,
+) -> Vec<(Option<u64>, SystemTime, PathBuf, u64)> {
     let seq_by_token: std::collections::HashMap<&str, u64> = index
         .map(|idx| {
             idx.entries
@@ -406,6 +409,36 @@ fn prune_with_index(dir: &Path, index: Option<&RevisionIndex>) {
         .then_with(|| b.1.cmp(&a.1))
         .then_with(|| b.2.cmp(&a.2))
     });
+    revisions
+}
+
+pub fn prunable_bytes(dir: &Path, keep: usize) -> u64 {
+    let index = read_index(dir).ok().flatten();
+    sorted_revisions(dir, index.as_ref())
+        .into_iter()
+        .skip(keep)
+        .map(|(_, _, _, len)| len)
+        .sum()
+}
+
+pub fn prune_keep(dir: &Path, keep: usize) -> Result<u64> {
+    let mut index = read_index(dir).ok().flatten();
+    let revisions = sorted_revisions(dir, index.as_ref());
+    let mut freed = 0_u64;
+    for (_, _, path, len) in revisions.into_iter().skip(keep) {
+        if fs::remove_file(&path).is_ok() {
+            freed = freed.saturating_add(len);
+        }
+    }
+    if let Some(ref mut idx) = index {
+        sync_entries_with_disk(dir, &mut idx.entries);
+        write_index(dir, idx)?;
+    }
+    Ok(freed)
+}
+
+fn prune_with_index(dir: &Path, index: Option<&RevisionIndex>) {
+    let revisions = sorted_revisions(dir, index);
     let mut total = 0_u64;
     for (index, (_, _, path, length)) in revisions.into_iter().enumerate() {
         total = total.saturating_add(length);
@@ -573,5 +606,19 @@ mod tests {
                 "newer seq {tok} should be retained"
             );
         }
+
+        // prune_keep(3) retains only the 3 newest archived revisions and updates index.json.
+        let freed = prune_keep(&rev_dir, 3).unwrap();
+        assert!(freed > 0);
+        for tok in &tokens[1..4] {
+            assert!(!revision_path(&rev_dir, tok).unwrap().exists());
+        }
+        for tok in &tokens[4..7] {
+            assert!(revision_path(&rev_dir, tok).unwrap().exists());
+        }
+        let updated_idx = read_index(&rev_dir).unwrap().unwrap();
+        assert_eq!(updated_idx.entries.len(), 3);
+        assert_eq!(updated_idx.entries[0].seq, 7);
+        assert_eq!(updated_idx.entries[2].seq, 5);
     }
 }

@@ -1,10 +1,10 @@
 import { diffConfig } from '@/lib/configDiff'
 import { subscriptionPreviewFailure } from '@/lib/subscriptions'
 import type {
-  ApplyPlan, ApplyResult, Capabilities, ChangeTopic, CheckComparison, Config, ConnectionObservation, DnsCheckResult, EngineInfo,
-  GeoSource, JournalEvent, ProfileImportCandidate, ProfileImportOptions, ProbeResult, ProfileProbeUpdate, Proto, Revision, RouteHubApi,
-  RouterResources, RuleImportOptions, RuleImportPreview, Runtime, ServiceCheckItem, ServiceLogStorage, SubscriptionInput, SubscriptionPreview, SubscriptionStatus, SupportReport,
-  SystemUpdateActionResponse, SystemUpdateChannel, SystemUpdateStatus,
+  ApplyPlan, ApplyResult, Capabilities, ChangeTopic, CheckComparison, Config, ConnectionObservation, DnsBlocklistState, DnsCheckResult, DnsState, EngineInfo,
+  GeoSource, GeoSourceInput, GeoSourceStatus, GeoUpdateResult, JournalEvent, ProfileImportCandidate, ProfileImportOptions, ProbeResult, ProfileProbeUpdate, Proto, Revision, RouteHubApi,
+  RouterResources, RuleImportOptions, RuleImportPreview, Runtime, ServiceCheckItem, ServiceLogStorage, StorageCleanupRequest, StorageCleanupResult, SubscriptionInput, SubscriptionPreview, SubscriptionStatus, SupportReport,
+  SystemStorageReport, SystemUpdateActionResponse, SystemUpdateChannel, SystemUpdateStatus,
   Task, TaskKind, Topology, TraceQuery, TraceResult, TrafficPeriod, TrafficSeries, UpdateComponent, UpdateInfo,
   ZapretAutoSelectResult, ZapretCheckResult, ZapretServiceId, ZapretStrategy, ZapretTelemetry,
 } from './contract'
@@ -349,10 +349,23 @@ export class HttpRouteHub implements RouteHubApi {
     const state = (enabled?: boolean) => enabled ? 'running' as const : 'stopped' as const
     const activeProfiles = config.profiles.filter((p) => p.lifecycle !== 'missing-upstream')
     const awgProfiles = activeProfiles.filter(({ protocol }) => protocol === 'awg')
-    const engine = (id: EngineInfo['id'], name: string, installed: string | null, usedBy: number, running = false, capabilities: string[] = [], source = 'RouteHub'): EngineInfo => ({
-      id, name, installed, available: null, source, ramMb: 0, diskMb: 0,
+    const engine = (
+      id: EngineInfo['id'],
+      name: string,
+      installed: string | null,
+      usedBy: number,
+      running = false,
+      capabilities: string[] = [],
+      source = 'RouteHub',
+      ramMb: number | null = null,
+      diskMb: number | null = null,
+    ): EngineInfo => ({
+      id, name, installed, available: null, source, ramMb, diskMb,
       status: installed ? state(running) : 'not-installed', usedBy, capabilities,
     })
+    const xrayRamMb = typeof runtime?.xrayRssBytes === 'number' && Number.isFinite(runtime.xrayRssBytes) && runtime.xrayRssBytes >= 0
+      ? Math.round(runtime.xrayRssBytes / (1024 * 1024))
+      : null
     const profiles = Object.fromEntries(config.profiles.filter(({ id }) => this.probes[id]).map(({ id }) => [id, this.probes[id]]))
     const dnsError = dns?.error?.trim() || undefined
     const lanBroken = Boolean(dns?.lan && !dns.lanActive)
@@ -376,7 +389,33 @@ export class HttpRouteHub implements RouteHubApi {
         (cached && cached.active !== 'unknown' ? cached.active : undefined)
         ?? apiActive
         ?? (primary.state === 'ok' ? 'primary' : fallback?.state === 'ok' ? 'fallback' : (hasConfirmedProbe(apiPrimary) || hasConfirmedProbe(apiFallback) ? 'none' : 'unknown'))
-      return { [DNS_ID]: { primary, fallback, active, lanActive: dns.lanActive, error: dnsError } }
+      const blocklist: DnsBlocklistState | undefined = (
+        dns.blocklistEntries !== undefined
+        || dns.sampleBlocked !== undefined
+        || dns.blocklistUpdatedAt !== undefined
+        || dns.blocklistNextRefreshAt !== undefined
+        || dns.blocklistSizeBytes !== undefined
+        || dns.blocklistError !== undefined
+        || dns.blocklistRefreshing !== undefined
+      ) ? {
+        ...(typeof dns.blocklistEntries === 'number' ? { entries: dns.blocklistEntries } : {}),
+        ...(typeof dns.sampleBlocked === 'boolean' ? { sampleBlocked: dns.sampleBlocked } : {}),
+        ...(dns.blocklistUpdatedAt ? { updatedAt: dns.blocklistUpdatedAt } : {}),
+        ...(dns.blocklistNextRefreshAt ? { nextRefreshAt: dns.blocklistNextRefreshAt } : {}),
+        ...(typeof dns.blocklistSizeBytes === 'number' ? { sizeBytes: dns.blocklistSizeBytes } : {}),
+        ...(dns.blocklistError?.trim() ? { error: dns.blocklistError.trim() } : {}),
+        ...(typeof dns.blocklistRefreshing === 'boolean' ? { refreshing: dns.blocklistRefreshing } : {}),
+      } : undefined
+      return {
+        [DNS_ID]: {
+          primary,
+          fallback,
+          active,
+          lanActive: dns.lanActive,
+          error: dnsError,
+          ...(blocklist ? { blocklist } : {}),
+        },
+      }
     })()
     const activeZapret = runtime?.zapret
     const expectedZapret = activeZapret?.youtube.enabled || activeZapret?.discord.enabled
@@ -445,7 +484,7 @@ export class HttpRouteHub implements RouteHubApi {
       groups: {}, sets: {}, dns: dnsRuntime, zapret, zapretTelemetry,
       engines: [
         engine('xray', 'Xray', runtime?.xrayVersion?.trim() || 'версия не сообщена', activeProfiles.length - awgProfiles.length, true,
-          ['VLESS', 'Hysteria2', 'Trojan'], 'Пакет RouteHub или GitHub Releases'),
+          ['VLESS', 'Hysteria2', 'Trojan'], 'Пакет RouteHub или GitHub Releases', xrayRamMb, null),
         engine('sing-box', 'sing-box', null, 0, false),
         engine('awg-routehub', 'AmneziaWG RouteHub', `пакет RouteHub ${status.version}`,
           awgProfiles.filter(({ adapter }) => adapter.engine === 'awg-routehub').length,
@@ -562,19 +601,140 @@ export class HttpRouteHub implements RouteHubApi {
 
   async getGeoSources(): Promise<GeoSource[]> {
     const { plan } = await this.readConfig(false, false)
-    const { sources } = await json<{ sources: { id: string; status: string; version?: string; updatedAt?: string; countries?: string[]; sites?: string[] }[] }>('/api/geoip')
+    interface RawGeoSource {
+      id: string
+      name?: string
+      repository?: string
+      asset?: string
+      status?: string
+      version?: string
+      updatedAt?: string
+      sizeBytes?: number
+      lastCheckedAt?: string
+      lastAttemptAt?: string
+      nextUpdateAt?: string
+      lastError?: string
+      auto?: boolean
+      frequency?: number
+      groups?: string[]
+      categories?: string[]
+      countries?: string[]
+      sites?: string[]
+      usedBy?: string[] | number
+    }
+    const { sources } = await json<{ sources?: RawGeoSource[] }>('/api/geoip')
+    const normalizeStatus = (raw: string | undefined, hasVersion: boolean): GeoSourceStatus => {
+      if (raw === 'ready' || raw === 'ok') return 'ready'
+      if (raw === 'missing') return 'missing'
+      if (raw === 'stale') return 'stale'
+      if (raw === 'failed' || raw === 'error') return 'failed'
+      return hasVersion ? 'ready' : 'missing'
+    }
+    const allRules = [
+      ...(plan.rules ?? []),
+      ...(plan.devices ?? []).flatMap((device) => device.rules ?? []),
+    ]
     return (sources ?? []).map((item) => {
       const source = plan.geoSources?.find(({ id }) => id === item.id)
-      const tags = [...(item.countries ?? []), ...(item.sites ?? [])]
-      const uses = (plan.rules ?? []).filter((rule) => rule.geoSource === item.id)
+      const asset = item.asset ?? source?.asset
+      const repository = item.repository ?? source?.repository
+      const groups = item.groups ?? item.countries ?? []
+      const categories = item.categories ?? item.sites ?? []
+      const tags = [...groups, ...categories]
+      const uses = allRules.filter((rule) => rule.geoSource === item.id)
+      const sizeBytes = typeof item.sizeBytes === 'number' && Number.isFinite(item.sizeBytes) && item.sizeBytes >= 0
+        ? item.sizeBytes
+        : undefined
+      const lastError = item.lastError?.trim() || undefined
+      const version = item.version?.trim() || '—'
+      const hasVersion = Boolean(item.version?.trim())
+      const kind: GeoSource['kind'] = (asset ?? '').toLowerCase().includes('geosite')
+        || (asset ?? '').toLowerCase() === 'dlc.dat'
+        || item.id.toLowerCase().includes('geosite')
+        || categories.length > 0
+        ? 'geosite'
+        : 'geoip'
+      const usedByCount = Array.isArray(item.usedBy)
+        ? item.usedBy.length
+        : typeof item.usedBy === 'number'
+          ? item.usedBy
+          : uses.length
       return {
-        id: item.id, name: source?.name ?? item.id, version: item.version ?? '—', sizeKb: 0,
-        tags: tags.length, kind: source?.asset.includes('geosite') ? 'geosite' : 'geoip',
-        lastCheck: item.updatedAt ?? dateUnknown,
-        status: item.version ? 'ok' : 'failed',
+        id: item.id,
+        name: item.name ?? source?.name ?? item.id,
+        ...(repository ? { repository } : {}),
+        ...(asset ? { asset } : {}),
+        version,
+        sizeKb: sizeBytes != null ? Math.round(sizeBytes / 1024) : 0,
+        ...(sizeBytes != null ? { sizeBytes } : {}),
+        tags: tags.length,
+        kind,
+        lastCheck: item.lastCheckedAt ?? item.updatedAt ?? dateUnknown,
+        ...(item.updatedAt ? { updatedAt: item.updatedAt } : {}),
+        ...(item.lastCheckedAt ? { lastCheckedAt: item.lastCheckedAt } : {}),
+        ...(item.lastAttemptAt ? { lastAttemptAt: item.lastAttemptAt } : {}),
+        ...(item.nextUpdateAt ? { nextUpdateAt: item.nextUpdateAt } : {}),
+        status: normalizeStatus(item.status, hasVersion),
+        ...(lastError ? { error: lastError, lastError } : {}),
+        auto: item.auto ?? source?.auto,
+        frequency: item.frequency ?? source?.frequency,
+        ...(groups.length ? { groups } : {}),
+        ...(categories.length ? { categories } : {}),
         usedTags: [...new Set(uses.map((rule) => rule.geoIP || rule.geoSite || '').filter(Boolean))],
+        usedByCount,
       }
     })
+  }
+
+  async updateGeoSource(id: string): Promise<GeoUpdateResult> {
+    const result = await json<GeoUpdateResult>('/api/geoip/update', 'POST', { id })
+    this.cacheUntil = 0
+    this.publish('config', 'runtime', 'events')
+    return {
+      ...(result?.revision !== undefined ? { revision: result.revision } : {}),
+      ...(typeof result?.updated === 'number' ? { updated: result.updated } : {}),
+      ...(typeof result?.unchanged === 'number' ? { unchanged: result.unchanged } : {}),
+      ...(typeof result?.failed === 'number' ? { failed: result.failed } : {}),
+      ...(typeof result?.reloaded === 'boolean' ? { reloaded: result.reloaded } : {}),
+    }
+  }
+
+  async saveGeoSource(source: GeoSourceInput): Promise<void> {
+    const active = await json<LegacyPlan>('/api/plan')
+    const before = active.geoSources ?? []
+    const exists = before.some((item) => item.id === source.id)
+    const geoSources = exists
+      ? before.map((item) => (item.id === source.id ? source : item))
+      : [...before, source]
+    const payload: LegacyPlanUpdate = {
+      revision: active.revision,
+      profiles: active.profiles.map(({ id, protocol, label, location }) => ({ id, protocol, label, location })),
+      rules: active.rules ?? [],
+      devices: active.devices ?? [],
+      defaultTarget: active.defaultTarget ?? 'direct',
+      geoSources,
+    }
+    await json<LegacyPlan>('/api/plan', 'PUT', payload)
+    this.cacheUntil = 0
+    this.lastApply = undefined
+    this.publish('config', 'runtime', 'events')
+  }
+
+  async deleteGeoSource(id: string): Promise<void> {
+    const active = await json<LegacyPlan>('/api/plan')
+    const geoSources = (active.geoSources ?? []).filter((item) => item.id !== id)
+    const payload: LegacyPlanUpdate = {
+      revision: active.revision,
+      profiles: active.profiles.map(({ id: pid, protocol, label, location }) => ({ id: pid, protocol, label, location })),
+      rules: active.rules ?? [],
+      devices: active.devices ?? [],
+      defaultTarget: active.defaultTarget ?? 'direct',
+      geoSources,
+    }
+    await json<LegacyPlan>('/api/plan', 'PUT', payload)
+    this.cacheUntil = 0
+    this.lastApply = undefined
+    this.publish('config', 'runtime', 'events')
   }
 
   getClassifiedFlows = emptyList
@@ -588,6 +748,16 @@ export class HttpRouteHub implements RouteHubApi {
 
   getSystemUpdate(): Promise<SystemUpdateStatus> {
     return json<SystemUpdateStatus>('/api/system/update')
+  }
+
+  getSystemStorage(): Promise<SystemStorageReport> {
+    return json<SystemStorageReport>('/api/system/storage')
+  }
+
+  async cleanupSystemStorage(req: StorageCleanupRequest): Promise<StorageCleanupResult> {
+    const result = await json<StorageCleanupResult>('/api/system/storage/cleanup', 'POST', req)
+    this.publish('runtime', 'tasks', 'events')
+    return result
   }
 
   async checkSystemUpdate(channel?: SystemUpdateChannel): Promise<SystemUpdateStatus> {
@@ -1282,6 +1452,17 @@ export class HttpRouteHub implements RouteHubApi {
     this.lastApply = { revision: applied.revision, at: now(), result: 'ok' }
     this.publish('config', 'runtime', 'capabilities', 'events')
     return applied
+  }
+
+  async refreshDnsBlocklist(): Promise<DnsState> {
+    const dns = await json<LegacyDNS>('/api/dns/blocklist/refresh', 'POST', {})
+    if (this.snapshot) {
+      this.remember({ ...this.snapshot, dns, config: projectConfig(this.snapshot.plan, this.snapshot.runtime, dns) })
+    } else {
+      this.cacheUntil = 0
+    }
+    this.publish('runtime', 'config', 'events')
+    return dns
   }
 
   async dnsCheck(policyId: string): Promise<Task> {

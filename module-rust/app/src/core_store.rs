@@ -385,19 +385,20 @@ pub(crate) async fn prepare_update(
     runtime_dir: &Path,
     state_dir: &Path,
     current: &str,
+    fallback: Option<&crate::vpn_health::SocksFallback>,
 ) -> Result<UpdateCheck> {
     ensure!(
         managed_supported() && version_parts(current).is_some(),
         "обновление поддерживается для установленного Xray на Linux ARM64"
     );
-    let client = release_client()?;
-    let release = read_release(&client).await?;
+    let opts = release_client_options();
+    let release = read_release(&opts, fallback).await?;
     if !version_is_newer(&release.version, current) {
         return Ok(UpdateCheck::Current {
             latest: release.version,
         });
     }
-    let archive = download_release(&client, state_dir, &release).await?;
+    let archive = download_release(&opts, fallback, state_dir, &release).await?;
     let runtime_dir = runtime_dir.to_owned();
     let executable =
         tokio::task::spawn_blocking(move || unpack_release(archive, &runtime_dir)).await??;
@@ -411,18 +412,11 @@ pub(crate) async fn prepare_update(
     }))
 }
 
-fn release_client() -> Result<reqwest::Client> {
+fn release_client_options() -> crate::upstream_http::ClientOptions {
     use std::time::Duration;
 
-    Ok(reqwest::Client::builder()
-        .no_proxy()
-        .https_only(true)
-        .min_tls_version(reqwest::tls::Version::TLS_1_2)
-        .user_agent("RouteHub")
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(75))
-        .pool_max_idle_per_host(0)
-        .redirect(reqwest::redirect::Policy::custom(|redirect| {
+    crate::upstream_http::ClientOptions::new(Duration::from_secs(75), "RouteHub", || {
+        reqwest::redirect::Policy::custom(|redirect| {
             let target = redirect.url();
             if redirect.previous().len() <= 4
                 && target.scheme() == "https"
@@ -443,20 +437,24 @@ fn release_client() -> Result<reqwest::Client> {
             } else {
                 redirect.error("неподдерживаемое перенаправление GitHub Releases")
             }
-        }))
-        .build()?)
+        })
+    })
 }
 
-async fn read_release(client: &reqwest::Client) -> Result<Release> {
+async fn read_release(
+    opts: &crate::upstream_http::ClientOptions,
+    fallback: Option<&crate::vpn_health::SocksFallback>,
+) -> Result<Release> {
     const LIMIT: usize = 1 << 20;
-    let mut response = client
-        .get(RELEASE_API)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await
-        .context("не удалось проверить релиз Xray")?
-        .error_for_status()
-        .context("GitHub не вернул релиз Xray")?;
+    let url = url::Url::parse(RELEASE_API)?;
+    let mut response = crate::upstream_http::send_with_fallback(&url, opts, fallback, |c, u| {
+        c.get(u.clone())
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+    })
+    .await
+    .context("не удалось проверить релиз Xray")?
+    .error_for_status()
+    .context("GitHub не вернул релиз Xray")?;
     ensure!(
         response
             .content_length()
@@ -479,7 +477,8 @@ async fn read_release(client: &reqwest::Client) -> Result<Release> {
 }
 
 async fn download_release(
-    client: &reqwest::Client,
+    opts: &crate::upstream_http::ClientOptions,
+    fallback: Option<&crate::vpn_health::SocksFallback>,
     state_dir: &Path,
     release: &Release,
 ) -> Result<File> {
@@ -487,15 +486,14 @@ async fn download_release(
 
     check_disk(state_dir, release.size + DISK_RESERVE)?;
     let archive = tempfile::tempfile_in(state_dir)?;
-    let address = format!(
+    let address = url::Url::parse(&format!(
         "https://github.com/XTLS/Xray-core/releases/download/v{}/{ARM64_ASSET}",
         release.version
-    );
-    let mut response = client
-        .get(address)
-        .send()
-        .await
-        .context("не удалось скачать архив Xray из GitHub Releases")?;
+    ))?;
+    let mut response =
+        crate::upstream_http::send_with_fallback(&address, opts, fallback, |c, u| c.get(u.clone()))
+            .await
+            .context("не удалось скачать архив Xray из GitHub Releases")?;
     ensure!(
         response.status() == reqwest::StatusCode::OK
             && response

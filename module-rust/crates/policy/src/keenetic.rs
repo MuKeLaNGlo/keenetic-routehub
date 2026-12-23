@@ -24,6 +24,8 @@ pub struct Neighbor {
     pub address: String,
     pub label: String,
     pub fixed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub online: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -72,18 +74,17 @@ where
     let reservations = configured
         .as_deref()
         .map_or_else(|_| Vec::new(), parse_reservations);
-    let hosts = hosts
+    let (hosts, hotspot_online) = hosts
         .as_deref()
-        .map_or_else(|_| Vec::new(), |raw| parse_ndm_clients(raw, "host"));
+        .map_or_else(|_| (Vec::new(), HashMap::new()), parse_hotspot_clients);
     let leases = bindings
         .as_deref()
         .map_or_else(|_| Vec::new(), |raw| parse_ndm_clients(raw, "lease"));
     let neighbors = arp.as_deref().map_or_else(|_| Vec::new(), parse_arp);
-    Ok(merge_neighbors([
-        confirmed_leases(&reservations, leases),
-        hosts,
-        neighbors,
-    ]))
+    Ok(merge_neighbors_with_online(
+        [confirmed_leases(&reservations, leases), hosts, neighbors],
+        &hotspot_online,
+    ))
 }
 
 fn read_limited(input: impl Read) -> io::Result<Vec<u8>> {
@@ -170,12 +171,27 @@ fn lines(raw: &[u8]) -> impl Iterator<Item = Cow<'_, str>> {
         .map(|line| String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line)))
 }
 
-fn normalize_neighbor(mac: &str, address: &str, label: String, fixed: bool) -> Option<Neighbor> {
+fn merge_online(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
+    }
+}
+
+fn normalize_neighbor(
+    mac: &str,
+    address: &str,
+    label: String,
+    fixed: bool,
+    online: Option<bool>,
+) -> Option<Neighbor> {
     Some(Neighbor {
         mac: normalize_mac(mac).ok()?,
         address: client_ip(address).ok()?.to_string(),
         label,
         fixed,
+        online,
     })
 }
 
@@ -185,7 +201,17 @@ fn clean_label(value: &str) -> String {
     clean.trim().chars().take(128).collect()
 }
 
-pub fn parse_ndm_clients(raw: &[u8], group: &str) -> Vec<Neighbor> {
+fn parse_active_flag(value: &str) -> Option<bool> {
+    if value.eq_ignore_ascii_case("yes") {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("no") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_ndm_clients_inner(raw: &[u8], group: &str) -> (Vec<Neighbor>, HashMap<String, bool>) {
     #[derive(Default)]
     struct RawClient {
         mac: String,
@@ -193,22 +219,40 @@ pub fn parse_ndm_clients(raw: &[u8], group: &str) -> Vec<Neighbor> {
         name: String,
         hostname: String,
         expires: String,
+        active: String,
     }
     impl RawClient {
-        fn into_neighbor(self, group: &str) -> Option<Neighbor> {
+        fn into_parts(self, group: &str) -> (Option<Neighbor>, Option<(String, bool)>) {
+            let online = (group == "host")
+                .then(|| parse_active_flag(&self.active))
+                .flatten();
+            let mac_online = normalize_mac(&self.mac).ok().zip(online);
             let mut label = clean_label(&self.name);
             if label.is_empty() {
                 label = clean_label(&self.hostname);
             }
-            normalize_neighbor(
+            let neighbor = normalize_neighbor(
                 &self.mac,
                 &self.ip,
                 label,
                 group == "lease" && self.expires == "infinity",
-            )
+                online,
+            );
+            (neighbor, mac_online)
         }
     }
     let mut rows = Vec::new();
+    let mut online_by_mac: HashMap<String, bool> = HashMap::new();
+    let mut record = |raw_client: RawClient| {
+        let (neighbor, mac_online) = raw_client.into_parts(group);
+        if let Some((mac, flag)) = mac_online {
+            online_by_mac
+                .entry(mac)
+                .and_modify(|existing| *existing |= flag)
+                .or_insert(flag);
+        }
+        rows.extend(neighbor);
+    };
     let mut client = RawClient::default();
     let mut field_column = None;
     for line in lines(raw) {
@@ -218,7 +262,7 @@ pub fn parse_ndm_clients(raw: &[u8], group: &str) -> Vec<Neighbor> {
         let column = key.len();
         let (key, value) = (key.trim(), value.trim());
         if key == group && value.is_empty() {
-            rows.extend(std::mem::take(&mut client).into_neighbor(group));
+            record(std::mem::take(&mut client));
             field_column = Some(column + 4);
             continue;
         }
@@ -231,12 +275,21 @@ pub fn parse_ndm_clients(raw: &[u8], group: &str) -> Vec<Neighbor> {
             "name" => &mut client.name,
             "hostname" => &mut client.hostname,
             "expires" => &mut client.expires,
+            "active" => &mut client.active,
             _ => continue,
         };
         value.clone_into(field);
     }
-    rows.extend(client.into_neighbor(group));
-    rows
+    record(client);
+    (rows, online_by_mac)
+}
+
+fn parse_hotspot_clients(raw: &[u8]) -> (Vec<Neighbor>, HashMap<String, bool>) {
+    parse_ndm_clients_inner(raw, "host")
+}
+
+pub fn parse_ndm_clients(raw: &[u8], group: &str) -> Vec<Neighbor> {
+    parse_ndm_clients_inner(raw, group).0
 }
 
 pub fn parse_reservations(raw: &[u8]) -> Vec<Neighbor> {
@@ -253,7 +306,7 @@ pub fn parse_reservations(raw: &[u8]) -> Vec<Neighbor> {
             ) else {
                 return None;
             };
-            normalize_neighbor(mac, address, String::new(), false)
+            normalize_neighbor(mac, address, String::new(), false, None)
         })
         .collect()
 }
@@ -316,24 +369,35 @@ pub fn parse_arp(raw: &[u8]) -> Vec<Neighbor> {
             if parse_flag(flags)? & 0x02 == 0 {
                 return None;
             }
-            normalize_neighbor(mac, address, String::new(), false)
+            normalize_neighbor(mac, address, String::new(), false, None)
         })
         .collect()
 }
 
-fn merge_neighbors(lists: impl IntoIterator<Item = Vec<Neighbor>>) -> Vec<Neighbor> {
+fn merge_neighbors_with_online(
+    lists: impl IntoIterator<Item = Vec<Neighbor>>,
+    hotspot_online: &HashMap<String, bool>,
+) -> Vec<Neighbor> {
     let mut unique: BTreeMap<(String, String), Neighbor> = BTreeMap::new();
     let mut labels = HashMap::new();
+    let mut online_by_mac: HashMap<String, bool> = hotspot_online.clone();
     for mut row in lists.into_iter().flatten() {
         let key = (row.mac.clone(), row.address.clone());
         if let Some(previous) = unique.get(&key) {
             row.fixed |= previous.fixed;
+            row.online = merge_online(previous.online, row.online);
             if row.label.is_empty() {
                 row.label.clone_from(&previous.label);
             }
         }
         if !row.label.is_empty() {
             labels.insert(row.mac.clone(), row.label.clone());
+        }
+        if let Some(flag) = row.online {
+            online_by_mac
+                .entry(row.mac.clone())
+                .and_modify(|existing| *existing |= flag)
+                .or_insert(flag);
         }
         unique.insert(key, row);
     }
@@ -344,6 +408,9 @@ fn merge_neighbors(lists: impl IntoIterator<Item = Vec<Neighbor>>) -> Vec<Neighb
                 && let Some(label) = labels.get(&row.mac)
             {
                 row.label.clone_from(label);
+            }
+            if let Some(&flag) = online_by_mac.get(&row.mac) {
+                row.online = merge_online(row.online, Some(flag));
             }
             row
         })
@@ -613,5 +680,79 @@ mod tests {
         assert_eq!(rows[1].kind, "l3");
         assert_eq!(rows[1].state, "down");
         assert_eq!(rows[1].prefix.unwrap().to_string(), "192.168.63.32/28");
+    }
+
+    #[test]
+    fn hotspot_active_preserved_across_arp_and_zero_ip_offline_leases() {
+        let output = HashMap::from([
+            (
+                HOTSPOT,
+                records(
+                    "host",
+                    &[
+                        &[
+                            ("mac", "02:00:00:00:00:11"),
+                            ("ip", "192.168.10.11"),
+                            ("name", "Laptop"),
+                            ("active", "yes"),
+                        ],
+                        &[
+                            ("mac", "02:00:00:00:00:22"),
+                            ("ip", "0.0.0.0"),
+                            ("name", "OfflineTablet"),
+                            ("active", "no"),
+                        ],
+                        &[
+                            ("mac", "02:00:00:00:00:33"),
+                            ("ip", "192.168.10.33"),
+                            ("name", "SleepPhone"),
+                            ("active", "no"),
+                        ],
+                    ],
+                ),
+            ),
+            (RESERVATIONS, Vec::new()),
+            (
+                BINDINGS,
+                records(
+                    "lease",
+                    &[
+                        &[
+                            ("mac", "02:00:00:00:00:22"),
+                            ("ip", "192.168.10.22"),
+                            ("expires", "3600"),
+                        ],
+                        &[
+                            ("mac", "02:00:00:00:00:44"),
+                            ("ip", "192.168.10.44"),
+                            ("expires", "3600"),
+                        ],
+                    ],
+                ),
+            ),
+        ]);
+        // ARP includes all devices (with online: None) — MUST NOT clobber hotspot active!
+        let arp = b"IP address HW type Flags HW address Mask Device\n\
+            192.168.10.11 0x1 0x2 02:00:00:00:00:11 * br0\n\
+            192.168.10.22 0x1 0x2 02:00:00:00:00:22 * br0\n\
+            192.168.10.33 0x1 0x2 02:00:00:00:00:33 * br0\n\
+            192.168.10.44 0x1 0x2 02:00:00:00:00:44 * br0\n"
+            .to_vec();
+        let rows = inventory_with(
+            |q, _| Ok(output[q].clone()),
+            || Ok(arp.clone()),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        let by_mac: HashMap<&str, Option<bool>> =
+            rows.iter().map(|r| (r.mac.as_str(), r.online)).collect();
+        assert_eq!(by_mac["02:00:00:00:00:11"], Some(true));
+        assert_eq!(
+            by_mac["02:00:00:00:00:22"],
+            Some(false),
+            "0.0.0.0 offline host should propagate Some(false) to its DHCP lease"
+        );
+        assert_eq!(by_mac["02:00:00:00:00:33"], Some(false));
+        assert_eq!(by_mac["02:00:00:00:00:44"], None);
     }
 }

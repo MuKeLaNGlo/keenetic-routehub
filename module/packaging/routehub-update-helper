@@ -45,6 +45,7 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+: "$RUNTIME_DIR"
 
 case "$ACTION" in
     apply|rollback) ;;
@@ -350,6 +351,22 @@ atomic_copy() {
     mv -f "$ac_tmp" "$ac_dst" || { rm -f "$ac_tmp"; return 1; }
 }
 
+link_or_copy() {
+    loc_src="$1"
+    loc_dst="$2"
+    loc_mode="$3"
+    loc_dir=$(dirname "$loc_dst")
+    mkdir -p "$loc_dir" || return 1
+    loc_tmp="$loc_dst.new.$$"
+    rm -f "$loc_tmp"
+    if ln "$loc_src" "$loc_tmp" 2>/dev/null; then
+        mv -f "$loc_tmp" "$loc_dst" || { rm -f "$loc_tmp"; return 1; }
+        return 0
+    fi
+    rm -f "$loc_tmp"
+    atomic_copy "$loc_src" "$loc_dst" "$loc_mode"
+}
+
 copy_tree_into() {
     ct_src_root="$1"
     ct_dst_root="$2"
@@ -417,16 +434,21 @@ backup_tree_into() {
 }
 
 create_backup() {
-    rm -rf "$BACKUP_TMP" "$BACKUP_OLD"
-    (umask 077; mkdir -p "$BACKUP_TMP") || return 1
-    cb_list="$BACKUP_TMP/.files.tmp"
-    : > "$cb_list"
-
     if [ ! -x "$INSTALL_ROOT/sbin/routehub" ]; then
         log_msg "Cannot backup: missing $INSTALL_ROOT/sbin/routehub"
         return 1
     fi
-    atomic_copy "$INSTALL_ROOT/sbin/routehub" "$BACKUP_TMP/sbin/routehub" 0755 || return 1
+
+    # Delete superseded N-2 backup before backing up N-1 so flash space is
+    # reclaimed immediately while live N-1 stays intact if power fails here.
+    rm -rf "$BACKUP_DIR" "$BACKUP_TMP" "$BACKUP_OLD"
+    (umask 077; mkdir -p "$BACKUP_TMP") || return 1
+    cb_list="$BACKUP_TMP/.files.tmp"
+    : > "$cb_list"
+
+    # Prefer same-FS hard-link (0 extra flash bytes); install_from_tree writes a
+    # new inode on apply so the backup inode stays pinned to N-1.
+    link_or_copy "$INSTALL_ROOT/sbin/routehub" "$BACKUP_TMP/sbin/routehub" 0755 || return 1
     record_manifest_file "sbin/routehub" "$cb_list"
 
     backup_tree_into "$INSTALL_ROOT" "$BACKUP_TMP" "lib/routehub" 0755 "$cb_list" || return 1
@@ -460,14 +482,8 @@ create_backup() {
     chmod 0600 "$BACKUP_TMP/manifest.json" || return 1
     rm -f "$cb_list"
 
-    if [ -e "$BACKUP_DIR" ]; then
-        mv "$BACKUP_DIR" "$BACKUP_OLD" || return 1
-    fi
-    if ! mv "$BACKUP_TMP" "$BACKUP_DIR"; then
-        [ ! -e "$BACKUP_OLD" ] || mv "$BACKUP_OLD" "$BACKUP_DIR" 2>/dev/null || true
-        return 1
-    fi
-    rm -rf "$BACKUP_OLD"
+    mv "$BACKUP_TMP" "$BACKUP_DIR" || return 1
+    sync 2>/dev/null || true
 }
 
 mirror_live_files() {
@@ -493,7 +509,10 @@ install_from_tree() {
     if [ ! -f "$ift_src/sbin/routehub" ]; then
         return 1
     fi
-    atomic_copy "$ift_src/sbin/routehub" "$INSTALL_ROOT/sbin/routehub" 0755 || return 1
+    # Prefer hard-link when source and dest share a filesystem (0-byte rollback
+    # immune to ENOSPC); across filesystems (e.g. /tmp -> flash), falls back to
+    # atomic_copy writing a fresh inode so the backup hard-link stays intact.
+    link_or_copy "$ift_src/sbin/routehub" "$INSTALL_ROOT/sbin/routehub" 0755 || return 1
     copy_tree_into "$ift_src" "$INSTALL_ROOT" "lib/routehub" 0755 || return 1
     copy_tree_into "$ift_src" "$INSTALL_ROOT" "share/routehub" preserve || return 1
     if [ -d "$ift_src/etc/routehub/zapret-strategies" ]; then
@@ -509,7 +528,8 @@ install_from_tree() {
         fi
         copy_tree_into "$ift_src" "$INSTALL_ROOT" "etc/ndm/netfilter.d" 0755 || return 1
     fi
-    mirror_live_files
+    mirror_live_files || return 1
+    sync 2>/dev/null || true
 }
 
 supports_usr2_handoff() {

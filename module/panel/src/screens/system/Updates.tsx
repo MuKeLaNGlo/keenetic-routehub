@@ -7,6 +7,7 @@ import { api } from '@/api'
 import { useTasks, useUpdates } from '@/state/resource'
 import { closeQuery, setQuery, useRoute } from '@/state/router'
 import { EmptyState, Gate, Notice, Panel, Section } from '@/components/rh/layout'
+import { StorageCard } from './StorageCard'
 import { SystemUpdateCard } from './SystemUpdateCard'
 import { StatusBadge, TaskStateBadge, type Tone } from '@/components/rh/status'
 import { Mono, TimeAgo, WriteButton } from '@/components/rh/controls'
@@ -31,6 +32,7 @@ export function Updates({ compact = false }: { compact?: boolean }) {
     return (
       <div className="space-y-4">
         <SystemUpdateCard compact />
+        <StorageCard compact />
         <Gate res={updates}>
           {(list) => list.length > 0 ? (
             <div className="space-y-3">
@@ -50,6 +52,7 @@ export function Updates({ compact = false }: { compact?: boolean }) {
   return (
     <div className="space-y-6">
       <SystemUpdateCard />
+      <StorageCard />
       <Section
         title="Обновления компонентов"
         description="Текущие версии, доступные обновления и результаты проверки пакетов."

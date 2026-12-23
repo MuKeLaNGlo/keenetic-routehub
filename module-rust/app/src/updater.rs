@@ -10,7 +10,7 @@ use std::{
     path::{Component, Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -49,14 +49,14 @@ const MAX_IPK_BYTES: u64 = 40 << 20;
 const MAX_BINARY_BYTES: u64 = 64 << 20;
 const MAX_EXTRACTED_TOTAL: u64 = 96 << 20;
 const MAX_EXTRACTED_FILES: usize = 1024;
-const MIN_FREE_BYTES: u64 = 24 << 20;
-const EXTRA_FREE_BYTES: u64 = 8 << 20;
+const SPACE_RESERVE_BYTES: u64 = 4 << 20;
 const HISTORY_LIMIT: usize = 12;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const API_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_CONFIRM_DELAY: Duration = Duration::from_secs(6);
+const HANDOFF_IN_FLIGHT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,6 +69,7 @@ enum UrlScope {
 pub(crate) struct UpdaterState {
     op_lock: Arc<Mutex<()>>,
     live_state: RwLock<Option<UpdateState>>,
+    in_flight_until: std::sync::Mutex<Option<Instant>>,
 }
 
 impl UpdaterState {
@@ -77,6 +78,24 @@ impl UpdaterState {
             .clone()
             .try_lock_owned()
             .map_err(|_| fail(StatusCode::CONFLICT, "Операция обновления уже выполняется"))
+    }
+
+    pub(crate) fn mark_in_flight(&self, duration: Duration) {
+        *self
+            .in_flight_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now() + duration);
+    }
+
+    pub(crate) fn is_in_flight(&self) -> bool {
+        self.in_flight_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.op_lock.try_lock().is_err() || self.is_in_flight() || helper_lock_active()
     }
 }
 
@@ -382,7 +401,7 @@ async fn post_check(
 ) -> Result<Json<SystemUpdateStatus>, ServerError> {
     let input: CheckRequest = read_input(&app, req).await?;
     let _guard = app.updater.try_lock()?;
-    if helper_lock_active() {
+    if app.updater.is_in_flight() || helper_lock_active() {
         return Err(fail(
             StatusCode::CONFLICT,
             "Операция обновления уже выполняется",
@@ -401,9 +420,10 @@ async fn post_check(
 
     let op_id = new_operation_id()?;
     let started_at = now_rfc3339();
+    let fallback = app.socks_fallback();
     let outcome = async {
         let cfg = CheckConfig::from_env()?;
-        check_releases_with_config(&cfg, current_ver, channel).await
+        check_releases_with_config(&cfg, current_ver, channel, fallback.as_ref()).await
     }
     .await;
 
@@ -480,7 +500,7 @@ async fn post_apply(
 ) -> Result<(StatusCode, Json<SystemUpdateActionResponse>), ServerError> {
     let input: ApplyRequest = read_input(&app, req).await?;
     let _guard = app.updater.try_lock()?;
-    if helper_lock_active() {
+    if app.updater.is_in_flight() || helper_lock_active() {
         return Err(fail(
             StatusCode::CONFLICT,
             "Операция обновления уже выполняется",
@@ -529,13 +549,14 @@ async fn post_apply(
     let op_id = new_operation_id()?;
     let started_at = now_rfc3339();
     let stage_dir = stage_root();
+    let fallback = app.socks_fallback();
 
     let stage_result = async {
         {
             let mut live = app.updater.live_state.write().await;
             *live = Some(UpdateState::Downloading);
         }
-        check_apply_space(&install_root, &stage_dir, avail.size)?;
+        check_apply_space(&install_root, &stage_dir, &avail)?;
 
         let cfg = CheckConfig::from_env()?;
         let api_override = cfg.has_custom_base.then_some(&cfg.api_base);
@@ -551,9 +572,10 @@ async fn post_apply(
         let rootfs_dir = stage_dir.join("rootfs");
         prepare_clean_dir(&rootfs_dir)?;
 
-        let client = build_http_client(DOWNLOAD_TIMEOUT)?;
+        let opts = build_http_options(DOWNLOAD_TIMEOUT, api_override.is_none());
         download_ipk_verified(
-            &client,
+            &opts,
+            fallback.as_ref(),
             &download_url,
             api_override,
             &cfg.repo,
@@ -585,7 +607,7 @@ async fn post_apply(
         run_preflight(&staged_bin, e_machine, &app.config_path, &app.engine_path).await?;
         let _ = fs::remove_file(&ipk_path);
 
-        let helper = resolve_update_helper(&app.helper_dir, &install_root, &rootfs_dir)
+        let helper = resolve_update_helper("apply", &app.helper_dir, &install_root, &rootfs_dir)
             .context("не найден скрипт routehub-update-helper")?;
         Ok::<_, anyhow::Error>(helper)
     }
@@ -693,6 +715,8 @@ async fn post_apply(
         return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, reason));
     }
 
+    app.updater.mark_in_flight(HANDOFF_IN_FLIGHT_WINDOW);
+
     app.diagnostics.event(
         "update",
         "info",
@@ -719,7 +743,7 @@ async fn post_rollback(
 ) -> Result<(StatusCode, Json<SystemUpdateActionResponse>), ServerError> {
     let _: RollbackRequest = read_input(&app, req).await?;
     let _guard = app.updater.try_lock()?;
-    if helper_lock_active() {
+    if app.updater.is_in_flight() || helper_lock_active() {
         return Err(fail(
             StatusCode::CONFLICT,
             "Операция обновления уже выполняется",
@@ -755,8 +779,9 @@ async fn post_rollback(
             )
         })?;
 
-    let helper_path = resolve_update_helper(&app.helper_dir, &install_root, &install_root)
-        .map_err(|err| fail(StatusCode::UNPROCESSABLE_ENTITY, err.to_string()))?;
+    let helper_path =
+        resolve_update_helper("rollback", &app.helper_dir, &install_root, &install_root)
+            .map_err(|err| fail(StatusCode::UNPROCESSABLE_ENTITY, err.to_string()))?;
 
     let mut status = load_or_init_status(&app.data_dir, current_ver);
     let op_id = new_operation_id()?;
@@ -810,6 +835,8 @@ async fn post_rollback(
         let _ = save_status(&app.data_dir, &status);
         return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, reason));
     }
+
+    app.updater.mark_in_flight(HANDOFF_IN_FLIGHT_WINDOW);
 
     app.diagnostics.event(
         "update",
@@ -967,6 +994,36 @@ fn stage_root() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join(DEFAULT_STAGE_DIR_NAME))
 }
 
+pub(crate) fn stage_root_dir() -> PathBuf {
+    stage_root()
+}
+
+pub(crate) fn lock_root_dir() -> PathBuf {
+    std::env::var_os("ROUTEHUB_UPDATE_LOCK")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_LOCK_DIR))
+}
+
+pub(crate) fn detect_install_root_path(data_dir: &Path) -> Option<PathBuf> {
+    detect_install_root(data_dir).root
+}
+
+pub(crate) fn rollback_available(data_dir: &Path) -> bool {
+    let layout = detect_install_root(data_dir);
+    layout
+        .root
+        .as_deref()
+        .is_some_and(|root| read_rollback_info(root, current_version()).available)
+}
+
+pub(crate) fn sync_state_after_rollback_discard(data_dir: &Path) -> Result<()> {
+    let Some(mut status) = read_state_file(data_dir) else {
+        return Ok(());
+    };
+    status.rollback = RollbackInfo::default();
+    save_status(data_dir, &status)
+}
+
 #[cfg(target_os = "linux")]
 fn is_process_alive(pid: u32) -> bool {
     let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
@@ -991,10 +1048,8 @@ fn cleanup_stale_lock(lock: &Path) {
     let _ = fs::remove_dir(lock);
 }
 
-fn helper_lock_active() -> bool {
-    let lock = std::env::var_os("ROUTEHUB_UPDATE_LOCK")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_LOCK_DIR));
+pub(crate) fn helper_lock_active() -> bool {
+    let lock = lock_root_dir();
     helper_lock_active_at(&lock)
 }
 
@@ -1254,6 +1309,7 @@ fn validate_repo_slug(repo: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+#[cfg(test)]
 pub(crate) fn validate_download_url(raw: &str) -> Result<Url> {
     validate_download_url_with_override(raw, None, DEFAULT_REPO, UrlScope::ReleaseAsset)
 }
@@ -1318,9 +1374,18 @@ fn validate_download_url_with_override(
     bail!("недопустимый хост загрузки обновления: {host}")
 }
 
+fn build_http_options(timeout: Duration, https_only: bool) -> crate::upstream_http::ClientOptions {
+    let ua = format!("RouteHub/{}", current_version());
+    crate::upstream_http::ClientOptions::new(timeout, ua, reqwest::redirect::Policy::none)
+        .with_https_only(https_only)
+        .with_connect_timeout(CONNECT_TIMEOUT.min(crate::upstream_http::DIRECT_CONNECT_TIMEOUT))
+}
+
+#[allow(dead_code)]
 fn build_http_client(timeout: Duration) -> Result<Client> {
     let ua = format!("RouteHub/{}", current_version());
     Client::builder()
+        .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
@@ -1330,7 +1395,8 @@ fn build_http_client(timeout: Duration) -> Result<Client> {
 }
 
 async fn get_following_allowlist(
-    client: &Client,
+    opts: &crate::upstream_http::ClientOptions,
+    fallback: Option<&crate::vpn_health::SocksFallback>,
     initial: &Url,
     api_override: Option<&Url>,
     repo: &str,
@@ -1340,14 +1406,15 @@ async fn get_following_allowlist(
     let mut current =
         validate_download_url_with_override(initial.as_str(), api_override, repo, scope)?;
     for _ in 0..=MAX_REDIRECTS {
-        let mut req = client.get(current.clone());
-        if let Some(accept) = accept {
-            req = req.header(header::ACCEPT, accept);
-        }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("ошибка запроса {}", current.host_str().unwrap_or("")))?;
+        let resp = crate::upstream_http::send_with_fallback(&current, opts, fallback, |c, u| {
+            let mut req = c.get(u.clone());
+            if let Some(accept) = accept {
+                req = req.header(header::ACCEPT, accept);
+            }
+            req
+        })
+        .await
+        .with_context(|| format!("ошибка запроса {}", current.host_str().unwrap_or("")))?;
         if resp.status().is_redirection() {
             let loc = resp
                 .headers()
@@ -1371,8 +1438,10 @@ async fn get_following_allowlist(
     bail!("превышено число перенаправлений при загрузке обновления")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_bounded_bytes(
-    client: &Client,
+    opts: &crate::upstream_http::ClientOptions,
+    fallback: Option<&crate::vpn_health::SocksFallback>,
     url: &Url,
     api_override: Option<&Url>,
     repo: &str,
@@ -1380,7 +1449,8 @@ async fn fetch_bounded_bytes(
     accept: Option<&str>,
     limit: usize,
 ) -> Result<Vec<u8>> {
-    let mut resp = get_following_allowlist(client, url, api_override, repo, scope, accept).await?;
+    let mut resp =
+        get_following_allowlist(opts, fallback, url, api_override, repo, scope, accept).await?;
     if let Some(len) = resp.content_length() {
         ensure!(
             len <= limit as u64,
@@ -1408,14 +1478,16 @@ async fn check_releases_with_config(
     cfg: &CheckConfig,
     current_ver: &str,
     channel: Channel,
+    fallback: Option<&crate::vpn_health::SocksFallback>,
 ) -> Result<Option<AvailableUpdate>> {
-    let client = build_http_client(API_TIMEOUT)?;
     let api_override = cfg.has_custom_base.then_some(&cfg.api_base);
+    let opts = build_http_options(API_TIMEOUT, api_override.is_none());
     let releases_url = cfg
         .api_base
         .join(&format!("repos/{}/releases?per_page=10", cfg.repo))?;
     let body = fetch_bounded_bytes(
-        &client,
+        &opts,
+        fallback,
         &releases_url,
         api_override,
         &cfg.repo,
@@ -1451,7 +1523,8 @@ async fn check_releases_with_config(
             break;
         }
         match resolve_release_candidate(
-            &client,
+            &opts,
+            fallback,
             api_override,
             &cfg.repo,
             &rel,
@@ -1482,7 +1555,8 @@ async fn check_releases_with_config(
 }
 
 async fn resolve_release_candidate(
-    client: &Client,
+    opts: &crate::upstream_http::ClientOptions,
+    fallback: Option<&crate::vpn_health::SocksFallback>,
     api_override: Option<&Url>,
     repo: &str,
     rel: &GithubRelease,
@@ -1501,7 +1575,8 @@ async fn resolve_release_candidate(
             UrlScope::ReleaseAsset,
         )?;
         let bytes = fetch_bounded_bytes(
-            client,
+            opts,
+            fallback,
             &manifest_url,
             api_override,
             repo,
@@ -1606,7 +1681,8 @@ async fn resolve_release_candidate(
         UrlScope::ReleaseAsset,
     )?;
     let sums_bytes = fetch_bounded_bytes(
-        client,
+        opts,
+        fallback,
         &sums_url,
         api_override,
         repo,
@@ -1669,32 +1745,66 @@ fn parse_sha256sums_for(text: &str, filename: &str) -> Option<String> {
     None
 }
 
-fn check_apply_space(install_root: &Path, stage_dir: &Path, artifact_size: u64) -> Result<()> {
-    let required_install = artifact_size
-        .saturating_add(EXTRA_FREE_BYTES)
-        .max(MIN_FREE_BYTES);
-    let install_avail = crate::storage::disk(install_root)
-        .context("не удалось проверить свободное место в корне установки")?
-        .available;
+fn supports_same_fs_hardlink(dir: &Path) -> bool {
+    let Ok(probe) = tempfile::Builder::new()
+        .prefix(".routehub-hl-probe-")
+        .tempfile_in(dir)
+    else {
+        return false;
+    };
+    let link_path = dir.join(format!(".routehub-hl-link-{}", std::process::id()));
+    let _ = fs::remove_file(&link_path);
+    let ok = fs::hard_link(probe.path(), &link_path).is_ok();
+    let _ = fs::remove_file(&link_path);
+    ok
+}
+
+fn required_space_bytes(avail: &AvailableUpdate, can_hardlink: bool) -> (u64, u64) {
+    let bin_size = avail
+        .binary_size
+        .unwrap_or_else(|| avail.size.saturating_mul(3));
+    let required_install = if can_hardlink {
+        bin_size.saturating_add(SPACE_RESERVE_BYTES)
+    } else {
+        bin_size
+            .saturating_mul(2)
+            .saturating_add(SPACE_RESERVE_BYTES)
+    };
+    let required_stage = avail
+        .size
+        .saturating_add(bin_size)
+        .saturating_add(SPACE_RESERVE_BYTES);
+    (required_install, required_stage)
+}
+
+fn check_apply_space(install_root: &Path, stage_dir: &Path, avail: &AvailableUpdate) -> Result<()> {
+    let can_hardlink = supports_same_fs_hardlink(install_root);
+    let (required_install, required_stage) = required_space_bytes(avail, can_hardlink);
+
+    let install_cap = crate::storage::disk(install_root)
+        .context("не удалось проверить свободное место в корне установки")?;
+    let live_bin = install_root.join("sbin/routehub");
+    let reclaimable_rollback = crate::storage::reclaimable_rollback_bytes(install_root, &live_bin);
+    let install_avail = install_cap.available.saturating_add(reclaimable_rollback);
     ensure!(
         install_avail >= required_install,
-        "недостаточно свободного места для обновления (требуется {} МиБ)",
-        required_install.div_ceil(1 << 20)
+        "недостаточно свободного места для обновления (требуется {} МиБ, доступно {} МиБ)",
+        required_install.div_ceil(1 << 20),
+        install_avail / (1 << 20),
     );
-    let required_stage = artifact_size
-        .saturating_mul(2)
-        .saturating_add(EXTRA_FREE_BYTES)
-        .max(MIN_FREE_BYTES);
     let stage_parent = stage_dir
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
     if let Some(tmp_cap) = crate::storage::disk(&stage_parent) {
+        let reclaimable_stage = crate::storage::dir_bytes_on_same_dev(stage_dir, &stage_parent);
+        let stage_avail = tmp_cap.available.saturating_add(reclaimable_stage);
         ensure!(
-            tmp_cap.available >= required_stage,
-            "недостаточно свободного места в /tmp для обновления (требуется {} МиБ)",
-            required_stage.div_ceil(1 << 20)
+            stage_avail >= required_stage,
+            "недостаточно свободного места в /tmp для обновления (требуется {} МиБ, доступно {} МиБ)",
+            required_stage.div_ceil(1 << 20),
+            stage_avail / (1 << 20),
         );
     }
     Ok(())
@@ -1715,8 +1825,10 @@ fn prepare_clean_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_ipk_verified(
-    client: &Client,
+    opts: &crate::upstream_http::ClientOptions,
+    fallback: Option<&crate::vpn_health::SocksFallback>,
     url: &Url,
     api_override: Option<&Url>,
     repo: &str,
@@ -1729,7 +1841,8 @@ async fn download_ipk_verified(
         "недопустимый размер пакета обновления"
     );
     let mut resp = get_following_allowlist(
-        client,
+        opts,
+        fallback,
         url,
         api_override,
         repo,
@@ -2342,6 +2455,7 @@ async fn execute_preflight(staged_bin: &Path, config_path: &Path, xray_path: &Pa
 }
 
 fn resolve_update_helper(
+    action: &str,
     helper_dir: &Path,
     install_root: &Path,
     stage_or_root: &Path,
@@ -2354,11 +2468,14 @@ fn resolve_update_helper(
         );
         return Ok(p);
     }
-    let candidates = [
-        helper_dir.join("routehub-update-helper"),
-        install_root.join("lib/routehub/routehub-update-helper"),
-        stage_or_root.join("opt/lib/routehub/routehub-update-helper"),
-    ];
+    let staged = stage_or_root.join("opt/lib/routehub/routehub-update-helper");
+    let installed_helper = helper_dir.join("routehub-update-helper");
+    let root_helper = install_root.join("lib/routehub/routehub-update-helper");
+    let candidates = if action == "apply" {
+        [staged, installed_helper, root_helper]
+    } else {
+        [installed_helper, root_helper, staged]
+    };
     for candidate in candidates {
         if fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
             return Ok(candidate);
@@ -2936,14 +3053,14 @@ mod tests {
             has_custom_base: true,
         };
 
-        let pre = check_releases_with_config(&cfg, "0.1.0-alpha.2", Channel::Prerelease)
+        let pre = check_releases_with_config(&cfg, "0.1.0-alpha.2", Channel::Prerelease, None)
             .await
             .unwrap()
             .expect("prerelease candidate");
         assert_eq!(pre.version, "0.2.0-rc.1");
         assert_eq!(pre.channel, Channel::Prerelease);
 
-        let stable = check_releases_with_config(&cfg, "0.1.0-alpha.2", Channel::Stable)
+        let stable = check_releases_with_config(&cfg, "0.1.0-alpha.2", Channel::Stable, None)
             .await
             .unwrap()
             .expect("stable candidate");
@@ -3455,23 +3572,209 @@ mod tests {
             has_custom_base: true,
         };
 
-        let step1 = check_releases_with_config(&cfg, "0.1.0-alpha.1", Channel::Stable)
+        let step1 = check_releases_with_config(&cfg, "0.1.0-alpha.1", Channel::Stable, None)
             .await
             .unwrap()
             .expect("intermediate release 0.2.0");
         assert_eq!(step1.version, "0.2.0");
 
-        let blocked = check_releases_with_config(&cfg, "0.0.9", Channel::Stable)
+        let blocked = check_releases_with_config(&cfg, "0.0.9", Channel::Stable, None)
             .await
             .unwrap_err();
         assert!(blocked.to_string().contains("0.2.0"));
 
-        let up_to_date = check_releases_with_config(&cfg, "0.3.0", Channel::Stable)
+        let up_to_date = check_releases_with_config(&cfg, "0.3.0", Channel::Stable, None)
             .await
             .unwrap();
         assert!(up_to_date.is_none());
 
         server.abort();
+    }
+
+    #[test]
+    fn space_budget_uses_uncompressed_binary_size_and_hardlink_mode() {
+        let with_bin = AvailableUpdate {
+            version: "0.2.0".into(),
+            tag: "v0.2.0".into(),
+            channel: Channel::Stable,
+            published_at: String::new(),
+            notes: String::new(),
+            filename: "pkg.ipk".into(),
+            url: "https://github.com/a/b/releases/download/v0.2.0/pkg.ipk".into(),
+            sha256: "00".repeat(32),
+            size: 3 << 20,
+            binary_sha256: None,
+            binary_size: Some(9 << 20),
+            staged: false,
+        };
+        let (inst_hl, stage_hl) = required_space_bytes(&with_bin, true);
+        assert_eq!(inst_hl, (9 << 20) + (4 << 20));
+        assert_eq!(stage_hl, (3 << 20) + (9 << 20) + (4 << 20));
+
+        let (inst_copy, stage_copy) = required_space_bytes(&with_bin, false);
+        assert_eq!(inst_copy, (18 << 20) + (4 << 20));
+        assert_eq!(stage_copy, (3 << 20) + (9 << 20) + (4 << 20));
+
+        let mut without_bin = with_bin.clone();
+        without_bin.binary_size = None;
+        let (inst_est, stage_est) = required_space_bytes(&without_bin, true);
+        assert_eq!(inst_est, (9 << 20) + (4 << 20));
+        assert_eq!(stage_est, (3 << 20) + (9 << 20) + (4 << 20));
+    }
+
+    #[test]
+    fn resolve_update_helper_prefers_staged_for_apply_and_installed_for_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper_dir = dir.path().join("helpers");
+        let install_root = dir.path().join("opt");
+        let stage_root = dir.path().join("stage/rootfs");
+        fs::create_dir_all(&helper_dir).unwrap();
+        fs::create_dir_all(install_root.join("lib/routehub")).unwrap();
+        fs::create_dir_all(stage_root.join("opt/lib/routehub")).unwrap();
+
+        let installed = helper_dir.join("routehub-update-helper");
+        let staged = stage_root.join("opt/lib/routehub/routehub-update-helper");
+        fs::write(&installed, b"#!/bin/sh\n# old\n").unwrap();
+        fs::write(&staged, b"#!/bin/sh\n# new\n").unwrap();
+
+        assert_eq!(
+            resolve_update_helper("apply", &helper_dir, &install_root, &stage_root).unwrap(),
+            staged
+        );
+        assert_eq!(
+            resolve_update_helper("rollback", &helper_dir, &install_root, &stage_root).unwrap(),
+            installed
+        );
+    }
+
+    #[tokio::test]
+    async fn helper_hardlinks_backup_and_replaces_superseded_n_minus_2() {
+        use std::os::unix::fs::MetadataExt;
+
+        let helper = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../module/packaging/routehub-update-helper");
+        let temp = tempfile::tempdir().unwrap();
+        let install_root = temp.path().join("opt");
+        let data_dir = install_root.join("etc/routehub");
+        let stage_dir = temp.path().join("stage");
+        let lock_dir = temp.path().join("hl.lock");
+        let service_script = install_root.join("etc/init.d/S98routehub");
+
+        fs::create_dir_all(install_root.join("sbin")).unwrap();
+        fs::create_dir_all(install_root.join("etc/init.d")).unwrap();
+        fs::create_dir_all(install_root.join(".rollback-prev/sbin")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(stage_dir.join("rootfs/opt/sbin")).unwrap();
+
+        // Superseded N-2 backup present before apply
+        fs::write(
+            install_root.join(".rollback-prev/sbin/routehub"),
+            b"n-2-old",
+        )
+        .unwrap();
+        fs::write(
+            install_root.join(".rollback-prev/manifest.json"),
+            b"{\"version\":\"0.0.1\"}\n",
+        )
+        .unwrap();
+
+        let live_bin = install_root.join("sbin/routehub");
+        fs::write(&live_bin, b"n-1-current").unwrap();
+        fs::set_permissions(&live_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let n_minus_1_ino = fs::symlink_metadata(&live_bin).unwrap().ino();
+
+        let staged_bin = stage_dir.join("rootfs/opt/sbin/routehub");
+        fs::write(&staged_bin, b"n-new-release").unwrap();
+        fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let active_ver = temp.path().join("ver");
+        fs::write(&active_ver, b"0.1.0-alpha.4").unwrap();
+        let mock_service = format!(
+            "#!/bin/sh\ncase \"$1\" in\n  stop) exit 0 ;;\n  start-once) printf '0.1.0-alpha.5' > '{}'; exit 0 ;;\nesac\n",
+            active_ver.display()
+        );
+        fs::write(&service_script, mock_service).unwrap();
+        fs::set_permissions(&service_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ver_clone = active_ver.clone();
+        let status_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let v = fs::read_to_string(&ver_clone).unwrap_or_default();
+                let body = format!(
+                    "{{\"version\":\"{}\",\"startedAt\":\"2026-12-23T00:00:01Z\"}}",
+                    v.trim()
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let out = tokio::process::Command::new("/bin/sh")
+            .arg(&helper)
+            .arg("apply")
+            .arg("--install-root")
+            .arg(&install_root)
+            .arg("--install-mode")
+            .arg("entware")
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .arg("--stage-dir")
+            .arg(&stage_dir)
+            .arg("--live-exe")
+            .arg(&live_bin)
+            .arg("--runtime-dir")
+            .arg(temp.path())
+            .arg("--service-script")
+            .arg(&service_script)
+            .arg("--pid")
+            .arg("999999")
+            .arg("--authority")
+            .arg(addr.to_string())
+            .arg("--from-version")
+            .arg("0.1.0-alpha.4")
+            .arg("--to-version")
+            .arg("0.1.0-alpha.5")
+            .arg("--before-started-at")
+            .arg("2026-12-23T00:00:00Z")
+            .arg("--operation-id")
+            .arg("upd-hl")
+            .env("ROUTEHUB_UPDATE_LOCK", &lock_dir)
+            .env("ROUTEHUB_UPDATE_GRACE_SLEEP", "0")
+            .env("ROUTEHUB_UPDATE_POLL_TIMEOUT", "3")
+            .env("ROUTEHUB_UPDATE_SOAK_SLEEP", "0")
+            .output()
+            .await
+            .unwrap();
+        status_srv.abort();
+        assert!(
+            out.status.success(),
+            "helper failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Backup must contain the exact hard-linked N-1 inode (0 extra bytes during backup)
+        let backup_bin = install_root.join(".rollback-prev/sbin/routehub");
+        assert_eq!(fs::read(&backup_bin).unwrap(), b"n-1-current");
+        assert_eq!(
+            fs::symlink_metadata(&backup_bin).unwrap().ino(),
+            n_minus_1_ino
+        );
+        // Live binary must now be the new N release on a different inode
+        assert_eq!(fs::read(&live_bin).unwrap(), b"n-new-release");
+        assert_ne!(
+            fs::symlink_metadata(&live_bin).unwrap().ino(),
+            n_minus_1_ino
+        );
     }
 
     #[test]
@@ -3504,5 +3807,13 @@ mod tests {
             helper_lock_active_at(&lock),
             "live PID lock should be active"
         );
+
+        // In-flight handoff window keeps updater busy even after op_lock is released
+        // and before the detached helper creates $LOCK_DIR.
+        let state = UpdaterState::default();
+        assert!(!state.is_in_flight());
+        state.mark_in_flight(Duration::from_secs(60));
+        assert!(state.is_in_flight());
+        assert!(state.is_busy());
     }
 }

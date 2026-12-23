@@ -111,7 +111,13 @@ function overlayDns(out: Runtime, flags: ScenarioFlags, config: Pick<Config, 'dn
     }
 
     const active = !primaryDown ? 'primary' : fallback?.state === 'ok' ? 'fallback' : 'none'
-    out.dns[policy.id] = { primary, fallback, active, since: primaryDown ? ago(4) : base?.since }
+    out.dns[policy.id] = {
+      primary,
+      fallback,
+      active,
+      since: primaryDown ? ago(4) : base?.since,
+      ...(base?.blocklist ? { blocklist: base.blocklist } : {}),
+    }
     if (active === 'fallback' && policy.fallback) fallbackHost = serverHost(policy.fallback.address)
     unavailable ||= active === 'none'
   }
