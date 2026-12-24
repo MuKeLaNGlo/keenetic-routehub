@@ -638,6 +638,37 @@ mangle_ready() {
     tproxy_chain_ready && mangle_jumps_ready
 }
 
+load_kernel_module() {
+    lkm_name=$1
+    lkm_modules=${ROUTEHUB_TPROXY_MODULES:-/lib/modules/$(uname -r 2>/dev/null || echo unknown)}
+    if command -v modprobe >/dev/null 2>&1; then
+        if modprobe "$lkm_name" >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    if command -v insmod >/dev/null 2>&1 && [ -d "$lkm_modules" ]; then
+        lkm_ko=$(find "$lkm_modules" -maxdepth 6 -name "${lkm_name}.ko*" 2>/dev/null | head -n 1 || true)
+        if [ -n "$lkm_ko" ]; then
+            insmod "$lkm_ko" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+ensure_tproxy_kernel_modules() {
+    et_proc=${ROUTEHUB_TPROXY_PROC:-$proc}
+    if [ -r "$et_proc/net/ip_tables_targets" ]; then
+        if ! grep -qx TPROXY "$et_proc/net/ip_tables_targets" 2>/dev/null; then
+            load_kernel_module nf_tproxy_core
+            load_kernel_module xt_TPROXY
+        fi
+    fi
+    if [ -r "$et_proc/net/ip_tables_matches" ]; then
+        if ! grep -qx addrtype "$et_proc/net/ip_tables_matches" 2>/dev/null; then
+            load_kernel_module xt_addrtype
+        fi
+    fi
+}
+
 mangle_attach() {
     if competing_proxy; then
         nat_detach || true
@@ -648,6 +679,7 @@ mangle_attach() {
     if mangle_ready; then
         return 0
     fi
+    ensure_tproxy_kernel_modules
     mangle_detach || return 1
 
     ipt -N "$chain" || return 1
@@ -700,6 +732,7 @@ capture_layers_ready() {
 }
 
 capture_layers_attach() {
+    ensure_tproxy_kernel_modules
     nat_attach || return 1
     if ! mangle_attach; then
         nat_detach || true

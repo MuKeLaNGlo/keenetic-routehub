@@ -519,4 +519,29 @@ PY
 sleep 0.3
 [ ! -e "$tmp/run/routehub-transparent.active" ]
 
+# 11. Cold-boot kernel module autoload (KeeneticOS does not auto-load xt_TPROXY.ko on boot)
+: > "$tmp/proc/net/ip_tables_targets"
+: > "$tmp/proc/net/ip_tables_matches"
+touch "$tmp/mods/xt_TPROXY.ko" "$tmp/mods/xt_addrtype.ko"
+cat > "$tmp/bin/insmod" <<'SH'
+#!/bin/sh
+printf '%s\n' "$1" >> "$MOCK_INSMOD_LOG"
+case "$1" in
+    *xt_TPROXY.ko*) printf 'TPROXY\n' >> "$ROUTEHUB_TPROXY_PROC/net/ip_tables_targets" ;;
+    *xt_addrtype.ko*) printf 'addrtype\n' >> "$ROUTEHUB_TPROXY_PROC/net/ip_tables_matches" ;;
+esac
+exit 0
+SH
+chmod 0755 "$tmp/bin/insmod"
+export MOCK_INSMOD_LOG="$tmp/insmod.log"
+: > "$MOCK_INSMOD_LOG"
+"$helper" start br0 192.168.10.0/24 18954 "$owner_pid"
+[ "$("$helper" status)" = "active" ]
+grep -q 'xt_TPROXY.ko' "$MOCK_INSMOD_LOG"
+grep -q 'xt_addrtype.ko' "$MOCK_INSMOD_LOG"
+grep -qx 'TPROXY' "$tmp/proc/net/ip_tables_targets"
+"$helper" stop
+sleep 0.3
+[ ! -e "$tmp/run/routehub-transparent.active" ]
+
 printf '%s\n' 'PASS: routehub-transparent Hybrid TPROXY (TCP REDIRECT + UDP TPROXY) mock lifecycle verified'

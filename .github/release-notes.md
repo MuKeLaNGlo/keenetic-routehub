@@ -1,12 +1,10 @@
-## RouteHub v0.1.0-alpha.12
+## RouteHub v0.1.0-alpha.13
 
-Гибридный режим TPROXY (`TCP REDIRECT + UDP TPROXY`) для полной совместимости с Keenetic PPE, Telegram на порту 443 и нативного UDP/QUIC.
+Автоматическая загрузка модулей ядра `xt_TPROXY` и `xt_addrtype` при старте гибридного TPROXY после перезагрузки или обновления прошивки KeeneticOS.
 
 <!-- panel-notes-start -->
-### Улучшения и исправления
-- **Гибридный TPROXY (`TCP REDIRECT + UDP TPROXY`):** TCP-трафик теперь перехватывается через `nat PREROUTING` (`REDIRECT`), а UDP — через `mangle PREROUTING` (`TPROXY`). Это полностью исправляет загрузку медиа в Telegram (MTProto Obfuscated2 на TCP-порту 443) и сохраняет аппаратное ускорение Keenetic PPE без отключения QUIC.
-- **Нативный UDP, QUIC и игры:** Discord Voice, Chrome Remote Desktop (STUN), HTTP/3 QUIC и WebRTC продолжают работать нативно через UDP TPROXY без принудительной блокировки UDP/443.
-- **Дополнительные сегменты LAN в TPROXY:** дополнительные мосты (`br1`, `br2`, …) теперь полноценно обслуживаются по TCP и UDP в гибридном режиме TPROXY, а входящие проброшенные порты (homelab) остаются нетронутыми.
+### Исправления
+- **Старт гибридного TPROXY после перезагрузки роутера:** `routehub-transparent` теперь автоматически подгружает `xt_TPROXY.ko` (и `xt_addrtype.ko`) через `modprobe`/`insmod`, если ядро KeeneticOS (5.1.9 / 5.2.2+) ещё не загрузило их после холодной загрузки.
 <!-- panel-notes-end -->
 
 ### Обновление
