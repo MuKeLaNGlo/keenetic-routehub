@@ -135,7 +135,12 @@ service_pid() {
         sp_exe=$(readlink "/proc/$sp_pid/exe" 2>/dev/null || true)
         case "$sp_exe" in
             "$runtime/routehub"|"$runtime/routehub (deleted)") ;;
-            *) return 1 ;;
+            *)
+                if [ ! -r "/proc/$sp_pid/cmdline" ] ||
+                    ! tr '\0' '\n' < "/proc/$sp_pid/cmdline" 2>/dev/null | grep -Fx -- "$runtime/routehub" >/dev/null 2>&1; then
+                    return 1
+                fi
+                ;;
         esac
     fi
     printf '%s\n' "$sp_pid"

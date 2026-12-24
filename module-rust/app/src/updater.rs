@@ -4251,6 +4251,7 @@ mod tests {
             .env("ROUTEHUB_READY_TIMEOUT", "10")
             .env("ROUTEHUB_UPDATE_GRACE_SLEEP", "0")
             .env("ROUTEHUB_UPDATE_POLL_TIMEOUT", "10")
+            .env("ROUTEHUB_UPDATE_ROLLBACK_TIMEOUT", "5")
             .env("ROUTEHUB_UPDATE_SOAK_SLEEP", "0")
             .output()
             .await
