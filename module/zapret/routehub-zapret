@@ -78,7 +78,10 @@ load_config() {
         *) fail "ENABLED, IPV6 and REPLY_HOOK must be 0 or 1" || return 1 ;;
     esac
     case "$queue" in ''|*[!0-9]*) fail "Invalid NFQUEUE number" || return 1 ;; esac
-    [ "${#queue}" -le 5 ] && [ "$queue" -le 65535 ] || { fail "Invalid NFQUEUE number"; return 1; }
+    if [ "${#queue}" -gt 5 ] || [ "$queue" -gt 65535 ]; then
+        fail "Invalid NFQUEUE number"
+        return 1
+    fi
     # Use decimal notation consistently in argv, rules and the /proc queue listing.
     case "$queue" in 0[0-9]*) fail "NFQUEUE number cannot have leading zeros" || return 1 ;; esac
     case "$binary" in /*) ;; *) fail "NFQWS must be an absolute path" || return 1 ;; esac
@@ -703,8 +706,10 @@ detect_mode() {
 configured_mode() {
     detect_mode
     if [ "$queue_mode" = userspace ]; then
-        [ "${ROUTEHUB_ZAPRET_MANAGED:-0}" = 1 ] && [ -n "${ROUTEHUB_ZAPRET_ARGS:-}" ] ||
-            { fail "Enable a managed YouTube or Discord strategy when kernel accounting is unavailable"; return 1; }
+        if [ "${ROUTEHUB_ZAPRET_MANAGED:-0}" != 1 ] || [ -z "${ROUTEHUB_ZAPRET_ARGS:-}" ]; then
+            fail "Enable a managed YouTube or Discord strategy when kernel accounting is unavailable"
+            return 1
+        fi
     fi
 }
 

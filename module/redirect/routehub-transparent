@@ -37,7 +37,9 @@ read_state() {
     extra_segments=
     if [ -s "$extra_state" ]; then
         while IFS=' ' read -r es_if es_src; do
-            [ -n "${es_if:-}" ] && [ -n "${es_src:-}" ] || continue
+            if [ -z "${es_if:-}" ] || [ -z "${es_src:-}" ]; then
+                continue
+            fi
             if [ -n "$extra_segments" ]; then
                 extra_segments="$extra_segments;$es_if:$es_src"
             else
