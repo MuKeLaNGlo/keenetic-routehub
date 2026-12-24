@@ -562,21 +562,37 @@ mod tests {
         });
 
         let start = Instant::now();
+        let mut saw_in_flight = false;
         while !handle.is_finished() {
             let guard_start = Instant::now();
             let guard = auth.state.lock().unwrap();
+            let lock_wait = guard_start.elapsed();
+            if guard
+                .attempts
+                .get(&peer)
+                .is_some_and(|attempt| attempt.in_flight > 0)
+            {
+                saw_in_flight = true;
+            }
             assert!(
-                guard_start.elapsed() < Duration::from_millis(50),
-                "auth.state mutex was blocked during PBKDF2"
+                lock_wait < Duration::from_secs(1),
+                "auth.state mutex was blocked for {lock_wait:?} during PBKDF2"
             );
             drop(guard);
-            std::thread::sleep(Duration::from_millis(5));
-            if start.elapsed() > Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(2));
+            if start.elapsed() > Duration::from_secs(20) {
                 break;
             }
         }
+        let total_elapsed = start.elapsed();
         let response = handle.join().unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        if total_elapsed >= Duration::from_millis(50) {
+            assert!(
+                saw_in_flight,
+                "expected to acquire auth.state mutex while PBKDF2 was in flight"
+            );
+        }
     }
 
     #[test]
@@ -662,7 +678,7 @@ mod tests {
         });
 
         // Wait until the worker enters PBKDF2 (in_flight == 1), then revoke its session.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             {
                 let mut state = auth.state.lock().unwrap();

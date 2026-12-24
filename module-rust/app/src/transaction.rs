@@ -488,8 +488,14 @@ mod tests {
         let tok_old = "00000000000000000000000000000001";
         let tok_mid = "00000000000000000000000000000002";
         let p_old = archive(&rev_dir, tok_old, &plan).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
         let p_mid = archive(&rev_dir, tok_mid, &plan).unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(2);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&p_old)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
         assert!(p_old.exists() && p_mid.exists());
 
         let tok_cur = "00000000000000000000000000000003";
@@ -574,8 +580,17 @@ mod tests {
         for tok in &tokens[..7] {
             archive(&rev_dir, tok, &plan).unwrap();
         }
-        // Rewrite token 1 last so its mtime is newer than tokens 2..=7.
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        // Give token 1 a strictly newer mtime than tokens 2..=7 without relying on clock sleeps.
+        let older_time = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        for tok in &tokens[1..7] {
+            let path = revision_path(&rev_dir, tok).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(older_time)
+                .unwrap();
+        }
         fs::remove_file(revision_path(&rev_dir, &tokens[0]).unwrap()).unwrap();
         archive(&rev_dir, &tokens[0], &plan).unwrap();
 

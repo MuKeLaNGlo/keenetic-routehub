@@ -35,13 +35,17 @@ fail() {
 }
 
 resolve_default_binary() {
-    if [ -z "$binary" ] || [ "$binary" = "/opt/usr/bin/nfqws2" ]; then
-        if [ -x "$helper_dir/zapret2/bin/nfqws2" ]; then
-            binary="$helper_dir/zapret2/bin/nfqws2"
-        else
-            binary="/opt/usr/bin/nfqws2"
-        fi
-    fi
+    case "$binary" in
+        ""|"/opt/usr/bin/nfqws2"|"$helper_dir/zapret2/nfqws2"|"/opt/lib/routehub/zapret2/nfqws2")
+            if [ -z "$binary" ] || [ "$binary" = "/opt/usr/bin/nfqws2" ] || [ ! -x "$binary" ]; then
+                if [ -x "$helper_dir/zapret2/bin/nfqws2" ]; then
+                    binary="$helper_dir/zapret2/bin/nfqws2"
+                elif [ -z "$binary" ]; then
+                    binary="/opt/usr/bin/nfqws2"
+                fi
+            fi
+            ;;
+    esac
 }
 
 load_config() {
@@ -139,6 +143,47 @@ trim_log() {
     rm -f "$tmp_log"
 }
 
+resolve_zapret_asset_arg() {
+    local raw="$1" rel path prefix
+    case "$raw" in
+        --lua-init=@/opt/lib/routehub/zapret2/*)
+            rel=${raw#--lua-init=@/opt/lib/routehub/zapret2/}
+            if [ "$helper_dir" != "/opt/lib/routehub" ] && [ -f "$helper_dir/zapret2/$rel" ]; then
+                printf '%s\n' "--lua-init=@$helper_dir/zapret2/$rel"
+                return 0
+            fi
+            case "$rel" in
+                *.lua)
+                    if [ "$helper_dir" != "/opt/lib/routehub" ] && [ -f "$helper_dir/zapret2/$rel.gz" ]; then
+                        printf '%s\n' "--lua-init=@$helper_dir/zapret2/$rel.gz"
+                        return 0
+                    fi
+                    if [ ! -f "/opt/lib/routehub/zapret2/$rel" ] && [ -f "/opt/lib/routehub/zapret2/$rel.gz" ]; then
+                        printf '%s\n' "--lua-init=@/opt/lib/routehub/zapret2/$rel.gz"
+                        return 0
+                    fi
+                    ;;
+            esac
+            ;;
+        --lua-init=@*.lua)
+            path=${raw#--lua-init=@}
+            if [ ! -f "$path" ] && [ -f "$path.gz" ]; then
+                printf '%s\n' "--lua-init=@$path.gz"
+                return 0
+            fi
+            ;;
+        --blob=*:@/opt/lib/routehub/zapret2/*)
+            prefix=${raw%%:@/opt/lib/routehub/zapret2/*}
+            rel=${raw#*:@/opt/lib/routehub/zapret2/}
+            if [ "$helper_dir" != "/opt/lib/routehub" ] && [ -f "$helper_dir/zapret2/$rel" ]; then
+                printf '%s\n' "${prefix}:@$helper_dir/zapret2/$rel"
+                return 0
+            fi
+            ;;
+    esac
+    printf '%s\n' "$raw"
+}
+
 profile_command() {
     local mode="$1" target_queue="${2:-$queue}" log_name="${3:-nfqws2.log}"
     local line strategy=0 hostlist=0 any_hostlist=0 service_port=0 layer7=0 payload=0 voice_l7=0
@@ -150,6 +195,8 @@ profile_command() {
             ''|'#'*) continue ;;
             --q*|--fw*|--pi*|--da*|--dry*|--int*|--vers*|--he*)
                 fail "zapret.args contains a service-managed argument"; return 1 ;;
+            --lua-init=*|--blob=*)
+                line=$(resolve_zapret_asset_arg "$line") ;;
             --lua-desync=*) strategy=1 ;;
             --new) ;;
             --[a-z]*) ;;

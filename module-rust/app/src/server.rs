@@ -1395,7 +1395,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                 repoint_core(&core_link, candidate.path())?;
             }
             drop(reservation);
-            let mut xray = async {
+            let xray = async {
                 xray::check(&core_link, &xray_config).await?;
                 if let Some(candidate) = &managed {
                     let candidate_config = xray::private_copy(&xray_config)?;
@@ -1426,104 +1426,27 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                 initial_engine(&core_link, xray_config, socks, capture.as_ref(), &version).await
             }
             .await;
-            if let Err(tproxy_err) = &xray
-                && capture.as_ref().is_some_and(|c| c.name() == "tproxy")
-            {
-                let msg = format!(
-                    "Не удалось активировать TPROXY при старте ({tproxy_err}); автоматический откат на redirect-tcp"
-                );
-                if let Some(log) = &log {
-                    let _ = log.append(&msg);
-                }
-                if let Some(prev) = &capture {
-                    let _ = prev.cleanup().await;
-                }
-                if let Ok(fallback_capture) = crate::lan::Capture::for_mode(
-                    &published.plan,
-                    &helper_dir,
-                    "redirect-tcp",
-                    false,
-                ) {
-                    let mut fb_plan =
-                        selected.apply_with_groups(published.plan.clone(), &active_groups);
-                    if let Some(transparent) = fb_plan.transparent.as_mut() {
-                        transparent.mode = "redirect-tcp".to_owned();
-                    }
-                    if let Ok(mut fb_compiled) = xray::compile_runtime(
-                        &fb_plan,
-                        true,
-                        &published.policy,
-                        &awg.ports(),
-                        &published.geo,
-                    ) {
-                        xray::set_access_log(&mut fb_compiled.json, &access_log_path);
-                        let health_ok = health
-                            .as_ref()
-                            .map_or(Ok(()), |h| h.append_config(&mut fb_compiled.json, &fb_plan));
-                        if health_ok.is_ok()
-                            && let Ok(fb_cfg) =
-                                fb_compiled.write(runtime_dir.path(), &published.geo, None)
-                            && let Ok(fb_digest) = fb_cfg.fingerprint()
-                        {
-                            let fb_result = initial_engine(
-                                &core_link,
-                                fb_cfg,
-                                socks,
-                                Some(&fallback_capture),
-                                &version,
-                            )
-                            .await;
-                            if fb_result.is_ok() {
-                                capture = Some(fallback_capture);
-                                compiled_digest = fb_digest;
-                                boot_lan_warning = Some(msg);
-                                xray = fb_result;
-                            } else {
-                                let _ = fallback_capture.cleanup().await;
-                            }
-                        }
-                    }
-                }
-            }
-            if let Err(cap_err) = &xray
-                && capture.is_some()
-            {
-                let msg = format!(
-                    "Не удалось активировать перехват LAN при старте ({cap_err}); панель запущена без перехвата LAN"
-                );
-                if let Some(log) = &log {
-                    let _ = log.append(&msg);
-                }
-                if let Some(prev) = capture.take() {
-                    let _ = prev.cleanup().await;
-                }
-                let nc_plan = selected.apply_with_groups(published.plan.clone(), &active_groups);
-                if let Ok(mut nc_compiled) = xray::compile_runtime(
-                    &nc_plan,
-                    false,
-                    &published.policy,
-                    &awg.ports(),
-                    &published.geo,
-                ) {
-                    xray::set_access_log(&mut nc_compiled.json, &access_log_path);
-                    let health_ok = health
-                        .as_ref()
-                        .map_or(Ok(()), |h| h.append_config(&mut nc_compiled.json, &nc_plan));
-                    if health_ok.is_ok()
-                        && let Ok(nc_cfg) =
-                            nc_compiled.write(runtime_dir.path(), &published.geo, None)
-                        && let Ok(nc_digest) = nc_cfg.fingerprint()
-                    {
-                        let nc_result =
-                            initial_engine(&core_link, nc_cfg, socks, None, &version).await;
-                        if nc_result.is_ok() {
-                            compiled_digest = nc_digest;
-                            boot_lan_warning = Some(msg);
-                            xray = nc_result;
-                        }
-                    }
-                }
-            }
+            let (xray, next_capture, next_digest, next_warning) = boot_lan_fallback(
+                xray,
+                capture,
+                compiled_digest,
+                &published,
+                &selected,
+                &active_groups,
+                &awg.ports(),
+                &helper_dir,
+                &core_link,
+                runtime_dir.path(),
+                &access_log_path,
+                health.as_ref(),
+                socks,
+                &version,
+                log.as_deref(),
+            )
+            .await;
+            capture = next_capture;
+            compiled_digest = next_digest;
+            boot_lan_warning = next_warning;
             let xray = match xray {
                 Ok(engine) => engine,
                 Err(err) => {
@@ -2034,6 +1957,117 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     }
     let _ = stop.send(ShutdownAction::Stop);
     server_result.and(task.await??.into_unit())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn boot_lan_fallback(
+    mut xray: Result<xray::Engine>,
+    mut capture: Option<crate::lan::Capture>,
+    mut compiled_digest: [u8; 32],
+    published: &Published,
+    selected: &Selected,
+    active_groups: &std::collections::HashMap<String, String>,
+    awg_ports: &std::collections::HashMap<String, u16>,
+    helper_dir: &Path,
+    core_link: &Path,
+    runtime_dir: &Path,
+    access_log_path: &Path,
+    health: Option<&Arc<crate::vpn_health::Health>>,
+    socks: SocketAddr,
+    version: &str,
+    log: Option<&crate::storage::Log>,
+) -> (
+    Result<xray::Engine>,
+    Option<crate::lan::Capture>,
+    [u8; 32],
+    Option<String>,
+) {
+    let mut boot_lan_warning: Option<String> = None;
+    if let Err(tproxy_err) = &xray
+        && capture.as_ref().is_some_and(|c| c.name() == "tproxy")
+    {
+        let msg = format!(
+            "Не удалось активировать TPROXY при старте ({tproxy_err}); автоматический откат на redirect-tcp"
+        );
+        if let Some(log) = log {
+            let _ = log.append(&msg);
+        }
+        if let Some(prev) = &capture {
+            let _ = prev.cleanup().await;
+        }
+        #[cfg(test)]
+        let fallback_cap =
+            crate::lan::Capture::for_mode_test(&published.plan, helper_dir, "redirect-tcp", false);
+        #[cfg(not(test))]
+        let fallback_cap =
+            crate::lan::Capture::for_mode(&published.plan, helper_dir, "redirect-tcp", false);
+        if let Ok(fallback_capture) = fallback_cap {
+            let mut fb_plan = selected.apply_with_groups(published.plan.clone(), active_groups);
+            if let Some(transparent) = fb_plan.transparent.as_mut() {
+                transparent.mode = "redirect-tcp".to_owned();
+            }
+            if let Ok(mut fb_compiled) =
+                xray::compile_runtime(&fb_plan, true, &published.policy, awg_ports, &published.geo)
+            {
+                xray::set_access_log(&mut fb_compiled.json, access_log_path);
+                let health_ok =
+                    health.map_or(Ok(()), |h| h.append_config(&mut fb_compiled.json, &fb_plan));
+                if health_ok.is_ok()
+                    && let Ok(fb_cfg) = fb_compiled.write(runtime_dir, &published.geo, None)
+                    && let Ok(fb_digest) = fb_cfg.fingerprint()
+                {
+                    let fb_result =
+                        initial_engine(core_link, fb_cfg, socks, Some(&fallback_capture), version)
+                            .await;
+                    if fb_result.is_ok() {
+                        capture = Some(fallback_capture);
+                        compiled_digest = fb_digest;
+                        boot_lan_warning = Some(msg);
+                        xray = fb_result;
+                    } else {
+                        let _ = fallback_capture.cleanup().await;
+                    }
+                }
+            }
+        }
+    }
+    if let Err(cap_err) = &xray
+        && capture.is_some()
+    {
+        let msg = format!(
+            "Не удалось активировать перехват LAN при старте ({cap_err}); панель запущена без перехвата LAN"
+        );
+        if let Some(log) = log {
+            let _ = log.append(&msg);
+        }
+        if let Some(prev) = capture.take() {
+            let _ = prev.cleanup().await;
+        }
+        let nc_plan = selected.apply_with_groups(published.plan.clone(), active_groups);
+        if let Ok(mut nc_compiled) = xray::compile_runtime(
+            &nc_plan,
+            false,
+            &published.policy,
+            awg_ports,
+            &published.geo,
+        ) {
+            xray::set_access_log(&mut nc_compiled.json, access_log_path);
+            let health_ok =
+                health.map_or(Ok(()), |h| h.append_config(&mut nc_compiled.json, &nc_plan));
+            if health_ok.is_ok()
+                && let Ok(nc_cfg) = nc_compiled.write(runtime_dir, &published.geo, None)
+                && let Ok(nc_digest) = nc_cfg.fingerprint()
+            {
+                let nc_result = initial_engine(core_link, nc_cfg, socks, None, version).await;
+                if nc_result.is_ok() {
+                    compiled_digest = nc_digest;
+                    boot_lan_warning = Some(msg);
+                    xray = nc_result;
+                }
+            }
+        }
+    }
+    (xray, capture, compiled_digest, boot_lan_warning)
 }
 
 async fn initial_engine(
@@ -9306,5 +9340,176 @@ mod tests {
 
         app.dns.shutdown().await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn cold_boot_lan_fallback_recovers_from_tproxy_to_redirect_tcp_and_no_capture() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let helper_dir = dir.path().join("helpers");
+        let runtime_dir = dir.path().join("rt");
+        std::fs::create_dir_all(&helper_dir).unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+
+        let socks_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = socks_probe.local_addr().unwrap().port();
+        drop(socks_probe);
+        let lan_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lan_port = lan_probe.local_addr().unwrap().port();
+        drop(lan_probe);
+
+        let mock_xray = dir.path().join("mock-xray");
+        std::fs::write(
+            &mock_xray,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"Xray 25.1.1\"; exit 0; fi\nfor arg in \"$@\"; do if [ \"$arg\" = \"-test\" ]; then exit 0; fi; done\nexec python3 -c \"import socket, signal, sys\ns = socket.socket()\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', {socks_port}))\ns.listen(5)\nsignal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\nwhile True:\n    c, _ = s.accept()\n    c.recv(3)\n    c.sendall(b'\\\\x05\\\\x00')\n    c.close()\n\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_xray, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let write_helper = |name: &str, fail_start: bool| {
+            let p = helper_dir.join(name);
+            let script = if fail_start {
+                "#!/bin/sh\ncase \"$1\" in\n  stop|cleanup) exit 0 ;;\n  *) echo 'simulated kernel TPROXY failure' >&2; exit 1 ;;\nesac\n"
+            } else {
+                "#!/bin/sh\nexit 0\n"
+            };
+            std::fs::write(&p, script).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let mut plan = Plan {
+            panel_host: "192.168.50.1".into(),
+            panel_port: 18952,
+            panel_network: "192.168.50.0/24".into(),
+            socks_port,
+            default_target: "direct".into(),
+            transparent: Some(crate::config::Transparent {
+                mode: "tproxy".into(),
+                interface: "br0".into(),
+                source: "192.168.50.0/24".into(),
+                port: lan_port,
+            }),
+            ..Plan::default()
+        };
+        let geo = Arc::new(GeoCache::default());
+        plan.normalize(&geo).unwrap();
+        let selected = Selected::default();
+        let active_groups = std::collections::HashMap::new();
+        let awg_ports = std::collections::HashMap::new();
+        let published = publish(
+            plan.clone(),
+            &selected,
+            "25.1.1",
+            &Settings::default().boot,
+            "11111111111111111111111111111111".to_owned(),
+            1,
+            None,
+            geo,
+            &active_groups,
+        )
+        .unwrap();
+        let socks: SocketAddr = format!("127.0.0.1:{socks_port}").parse().unwrap();
+        let access_log_path = runtime_dir.join("xray-access.log");
+
+        // Case 1: tproxy fails on cold boot -> automatically falls back to redirect-tcp.
+        write_helper("routehub-transparent", true);
+        write_helper("routehub-redirect-tcp", false);
+        let tproxy_cap =
+            crate::lan::Capture::for_mode_test(&plan, &helper_dir, "tproxy", false).unwrap();
+        assert_eq!(tproxy_cap.name(), "tproxy");
+        let (res1, cap1, _, warn1) = boot_lan_fallback(
+            Err(anyhow::anyhow!("tproxy kernel module missing")),
+            Some(tproxy_cap),
+            [0u8; 32],
+            &published,
+            &selected,
+            &active_groups,
+            &awg_ports,
+            &helper_dir,
+            &mock_xray,
+            &runtime_dir,
+            &access_log_path,
+            None,
+            socks,
+            "25.1.1",
+            None,
+        )
+        .await;
+        let engine1 = res1.expect("fallback to redirect-tcp must succeed");
+        assert_eq!(cap1.as_ref().map(|c| c.name()), Some("redirect-tcp"));
+        assert!(
+            warn1.as_deref().is_some_and(|w| w.contains("redirect-tcp")),
+            "expected redirect-tcp fallback warning, got: {warn1:?}"
+        );
+        let _ = engine1.stop().await;
+
+        // Case 2: both tproxy AND redirect-tcp fail -> falls back to no-capture panel-only mode!
+        write_helper("routehub-transparent", true);
+        write_helper("routehub-redirect-tcp", true);
+        let tproxy_cap2 =
+            crate::lan::Capture::for_mode_test(&plan, &helper_dir, "tproxy", false).unwrap();
+        let (res2, cap2, _, warn2) = boot_lan_fallback(
+            Err(anyhow::anyhow!("tproxy unavailable")),
+            Some(tproxy_cap2),
+            [0u8; 32],
+            &published,
+            &selected,
+            &active_groups,
+            &awg_ports,
+            &helper_dir,
+            &mock_xray,
+            &runtime_dir,
+            &access_log_path,
+            None,
+            socks,
+            "25.1.1",
+            None,
+        )
+        .await;
+        let engine2 = res2.expect("no-capture fallback must succeed so panel always boots");
+        assert!(
+            cap2.is_none(),
+            "capture must be None after no-capture fallback"
+        );
+        assert!(
+            warn2
+                .as_deref()
+                .is_some_and(|w| w.contains("без перехвата LAN")),
+            "expected no-capture warning, got: {warn2:?}"
+        );
+        let _ = engine2.stop().await;
+
+        // Case 3: direct redirect-tcp failure -> falls back to no-capture panel-only mode!
+        let rtcp_cap =
+            crate::lan::Capture::for_mode_test(&plan, &helper_dir, "redirect-tcp", false).unwrap();
+        let (res3, cap3, _, warn3) = boot_lan_fallback(
+            Err(anyhow::anyhow!("iptables lock failed")),
+            Some(rtcp_cap),
+            [0u8; 32],
+            &published,
+            &selected,
+            &active_groups,
+            &awg_ports,
+            &helper_dir,
+            &mock_xray,
+            &runtime_dir,
+            &access_log_path,
+            None,
+            socks,
+            "25.1.1",
+            None,
+        )
+        .await;
+        let engine3 = res3.expect("redirect-tcp failure must fall back to no-capture");
+        assert!(cap3.is_none());
+        assert!(
+            warn3
+                .as_deref()
+                .is_some_and(|w| w.contains("без перехвата LAN"))
+        );
+        let _ = engine3.stop().await;
     }
 }

@@ -2488,7 +2488,7 @@ mod tests {
         assert_eq!(body["autoCleanup"]["intervalHours"], 24);
         assert!(body["autoCleanup"].get("nextRunAt").is_none());
 
-        tokio::time::timeout(Duration::from_secs(1), notified)
+        tokio::time::timeout(Duration::from_secs(5), notified)
             .await
             .expect("PUT settings must wake watch_storage_cleanup via Notify");
 

@@ -167,6 +167,7 @@ def package_files(binary, zapret2_dir=None):
         "opt/etc/routehub/config.json": (MODULE / "example.json", 0o600),
         "opt/share/routehub/profiles.example.json": (MODULE / "profiles.example.json", 0o644),
         "opt/share/routehub/S98routehub-internal": (PACKAGING / "S98routehub-internal", 0o755),
+        "opt/share/routehub/service-internal.sh": (PACKAGING / "service-internal.sh", 0o755),
         "opt/share/routehub/61-routehub-dns-internal.sh": (PACKAGING / "61-routehub-dns-internal.sh", 0o755),
         "opt/share/routehub/60-routehub-transparent-internal.sh": (PACKAGING / "60-routehub-transparent-internal.sh", 0o755),
         "opt/share/routehub/90-routehub-zapret-internal.sh": (PACKAGING / "90-routehub-zapret-internal.sh", 0o755),

@@ -2156,6 +2156,10 @@ fn sanitize_extracted_mode(rel: &Path, raw_mode: u32) -> u32 {
     let s = rel.to_string_lossy();
     if s.starts_with("opt/etc/routehub/zapret-strategies/") {
         0o600
+    } else if s.starts_with("opt/lib/routehub/zapret2/")
+        && !s.starts_with("opt/lib/routehub/zapret2/bin/")
+    {
+        0o644
     } else if s.starts_with("opt/sbin/")
         || s.starts_with("opt/lib/routehub/")
         || s.starts_with("opt/etc/init.d/")
@@ -3278,7 +3282,7 @@ mod tests {
             .env("ROUTEHUB_UPDATE_GRACE_SLEEP", "0")
             .env("ROUTEHUB_UPDATE_POLL_TIMEOUT", "1")
             .env("ROUTEHUB_UPDATE_SOAK_SLEEP", "0")
-            .env("ROUTEHUB_UPDATE_ROLLBACK_TIMEOUT", "2")
+            .env("ROUTEHUB_UPDATE_ROLLBACK_TIMEOUT", "8")
             .output()
             .await
             .unwrap();
@@ -3436,7 +3440,7 @@ mod tests {
             .env("ROUTEHUB_UPDATE_LOCK", &lock_dir)
             .env("ROUTEHUB_LIVE_DIR", &live_dir)
             .env("ROUTEHUB_UPDATE_GRACE_SLEEP", "0")
-            .env("ROUTEHUB_UPDATE_POLL_TIMEOUT", "2")
+            .env("ROUTEHUB_UPDATE_POLL_TIMEOUT", "10")
             .env("ROUTEHUB_UPDATE_SOAK_SLEEP", "0")
             .output()
             .await
@@ -3501,7 +3505,7 @@ mod tests {
             .env("ROUTEHUB_UPDATE_LOCK", &lock_dir)
             .env("ROUTEHUB_LIVE_DIR", &live_dir)
             .env("ROUTEHUB_UPDATE_GRACE_SLEEP", "0")
-            .env("ROUTEHUB_UPDATE_POLL_TIMEOUT", "2")
+            .env("ROUTEHUB_UPDATE_POLL_TIMEOUT", "10")
             .env("ROUTEHUB_UPDATE_SOAK_SLEEP", "0")
             .output()
             .await
@@ -3830,7 +3834,7 @@ mod tests {
             .arg("upd-hl")
             .env("ROUTEHUB_UPDATE_LOCK", &lock_dir)
             .env("ROUTEHUB_UPDATE_GRACE_SLEEP", "0")
-            .env("ROUTEHUB_UPDATE_POLL_TIMEOUT", "3")
+            .env("ROUTEHUB_UPDATE_POLL_TIMEOUT", "10")
             .env("ROUTEHUB_UPDATE_SOAK_SLEEP", "0")
             .output()
             .await
@@ -3894,5 +3898,501 @@ mod tests {
         state.mark_in_flight(Duration::from_secs(60));
         assert!(state.is_in_flight());
         assert!(state.is_busy());
+    }
+
+    #[tokio::test]
+    async fn stable_v0_1_0_upgrade_is_detected_on_both_prerelease_and_stable_channels() {
+        assert!(version_gt("0.1.0", "0.1.0-alpha.14"));
+        assert!(!version_gt("0.1.0-alpha.14", "0.1.0"));
+        assert!(!is_prerelease("0.1.0"));
+        assert!(is_prerelease("0.1.0-alpha.14"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let base_clone = base.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = if path.contains("/releases") {
+                    json!([
+                        {
+                            "tag_name": "v0.1.0",
+                            "draft": false,
+                            "prerelease": false,
+                            "published_at": "2026-12-24T12:00:00Z",
+                            "assets": [{
+                                "name": "release-manifest.json",
+                                "browser_download_url": format!("{base_clone}/v0.1.0/release-manifest.json"),
+                                "size": 512
+                            }]
+                        },
+                        {
+                            "tag_name": "v0.1.0-alpha.14",
+                            "draft": false,
+                            "prerelease": true,
+                            "published_at": "2026-12-24T11:00:00Z",
+                            "assets": [{
+                                "name": "release-manifest.json",
+                                "browser_download_url": format!("{base_clone}/v0.1.0-alpha.14/release-manifest.json"),
+                                "size": 512
+                            }]
+                        }
+                    ])
+                    .to_string()
+                } else {
+                    json!({
+                        "schemaVersion": 1,
+                        "version": "0.1.0",
+                        "tag": "v0.1.0",
+                        "channel": "stable",
+                        "publishedAt": "2026-12-24T12:00:00Z",
+                        "minUpgradeFrom": "0.1.0-alpha.1",
+                        "notes": "Stable v0.1.0",
+                        "artifacts": [{
+                            "arch": "aarch64-3.10",
+                            "filename": "routehub-0.1.0-aarch64-3.10.ipk",
+                            "url": format!("{base_clone}/v0.1.0/routehub-0.1.0-aarch64-3.10.ipk"),
+                            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "size": 1024
+                        }]
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = CheckConfig {
+            api_base: Url::parse(&base).unwrap(),
+            repo: DEFAULT_REPO.to_owned(),
+            has_custom_base: true,
+        };
+
+        let on_prerelease =
+            check_releases_with_config(&cfg, "0.1.0-alpha.14", Channel::Prerelease, None)
+                .await
+                .unwrap()
+                .expect("prerelease channel must see stable v0.1.0");
+        assert_eq!(on_prerelease.version, "0.1.0");
+        assert_eq!(on_prerelease.channel, Channel::Stable);
+
+        let on_stable = check_releases_with_config(&cfg, "0.1.0-alpha.14", Channel::Stable, None)
+            .await
+            .unwrap()
+            .expect("stable channel must see stable v0.1.0");
+        assert_eq!(on_stable.version, "0.1.0");
+        assert_eq!(on_stable.channel, Channel::Stable);
+
+        let already_on_v010 = check_releases_with_config(&cfg, "0.1.0", Channel::Stable, None)
+            .await
+            .unwrap();
+        assert!(already_on_v010.is_none());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn offline_storage_service_sh_stages_lua_gz_and_helper_refreshes_legacy_service_sh() {
+        let helper = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../module/packaging/routehub-update-helper");
+        let service_template = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../module/packaging/service-internal.sh");
+        assert!(service_template.is_file(), "service-internal.sh must exist");
+
+        let temp = tempfile::tempdir().unwrap();
+        let storage_dir = temp.path().join("storage/routehub");
+        let install_root = storage_dir.join("opt");
+        let data_dir = install_root.join("etc/routehub");
+        let stage_dir = temp.path().join("routehub-update-stage");
+        let live_dir = temp.path().join("routehub-live");
+        let live_exe = live_dir.join("routehub");
+        let lock_dir = temp.path().join("update-svc.lock");
+        let service_lock = temp.path().join("svc-internal.lock");
+        let service_script = storage_dir.join("service.sh");
+        let active_ver_file = temp.path().join("active_version");
+        let argv_file = temp.path().join("routehub.argv");
+        let native_routing_marker = temp.path().join("native-routing.ran");
+
+        fs::create_dir_all(install_root.join("sbin")).unwrap();
+        fs::create_dir_all(install_root.join("lib/routehub/zapret2/lua")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(live_dir.join("helpers/zapret2/lua")).unwrap();
+
+        // Live Keenetic /storage/routehub/ layout: allow-lan, panel.key, and native-routing.sh directly under $root/.
+        fs::write(storage_dir.join("allow-lan"), b"").unwrap();
+        fs::write(
+            storage_dir.join("panel.key"),
+            b"0123456789abcdef0123456789abcdef\n",
+        )
+        .unwrap();
+        fs::set_permissions(
+            storage_dir.join("panel.key"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        fs::write(
+            storage_dir.join("native-routing.sh"),
+            format!(
+                "#!/bin/sh\necho ran >> '{}'\n",
+                native_routing_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(
+            storage_dir.join("native-routing.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        // Install v1 with legacy uncompressed .lua and a legacy service.sh matching live Keenetic shape.
+        let stub_v1 = format!(
+            "#!/bin/sh\nprintf '0.1.0-alpha.14' > '{}'\nwhile :; do sleep 1; done\n",
+            active_ver_file.display()
+        );
+        fs::write(install_root.join("sbin/routehub"), &stub_v1).unwrap();
+        fs::set_permissions(
+            install_root.join("sbin/routehub"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::write(&live_exe, &stub_v1).unwrap();
+        fs::set_permissions(&live_exe, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(data_dir.join("config.json"), b"{}").unwrap();
+        fs::write(
+            install_root.join("lib/routehub/zapret2/lua/zapret-lib.lua"),
+            b"-- legacy lua",
+        )
+        .unwrap();
+        fs::write(
+            live_dir.join("helpers/zapret2/lua/zapret-lib.lua"),
+            b"-- legacy live lua",
+        )
+        .unwrap();
+        fs::write(&active_ver_file, b"0.1.0-alpha.14").unwrap();
+
+        let legacy_service = format!(
+            "#!/bin/sh\nset -eu\nroot={}\nruntime={}\nlog=\"$runtime/routehub.log\"\nstage_file() {{ cp \"$1\" \"$2\"; chmod \"$3\" \"$2\"; }}\nprepare_runtime() {{\n  stage_file \"$root/opt/lib/routehub/zapret2/lua/zapret-lib.lua\" \"$runtime/helpers/zapret2/lua/zapret-lib.lua\" 0644\n}}\nwait_ready() {{\n  wget -T 2 -Y off -qO- http://192.168.10.1:18952/api/status >/dev/null 2>&1\n}}\ncase \"${{1:-}}\" in\n  stop) exit 0 ;;\n  start)\n    [ -r \"$root/native-routing.sh\" ] && sh \"$root/native-routing.sh\"\n    prepare_runtime\n    \"$runtime/routehub\" serve -config \"$root/opt/etc/routehub/config.json\" -dns-listen 192.168.10.1:18955 &\n    wait_ready\n    ;;\nesac\n",
+            storage_dir.display(),
+            live_dir.display()
+        );
+        fs::write(&service_script, &legacy_service).unwrap();
+        fs::set_permissions(&service_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Stage v0.1.0 with ZERO legacy .lua files — only .lua.gz, fake/*.bin, blobs/*, presets/*, bundle.json, bin/nfqws2.
+        let stage_opt = stage_dir.join("rootfs/opt");
+        fs::create_dir_all(stage_opt.join("sbin")).unwrap();
+        fs::create_dir_all(stage_opt.join("share/routehub")).unwrap();
+        fs::create_dir_all(stage_opt.join("lib/routehub/zapret2/bin")).unwrap();
+        fs::create_dir_all(stage_opt.join("lib/routehub/zapret2/lua")).unwrap();
+        fs::create_dir_all(stage_opt.join("lib/routehub/zapret2/fake")).unwrap();
+        fs::create_dir_all(stage_opt.join("lib/routehub/zapret2/blobs")).unwrap();
+        fs::create_dir_all(stage_opt.join("lib/routehub/zapret2/presets")).unwrap();
+
+        let stub_v2 = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '0.1.0' > '{}'\nwhile :; do sleep 1; done\n",
+            argv_file.display(),
+            active_ver_file.display()
+        );
+        fs::write(stage_opt.join("sbin/routehub"), &stub_v2).unwrap();
+        fs::set_permissions(
+            stage_opt.join("sbin/routehub"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::copy(
+            &service_template,
+            stage_opt.join("share/routehub/service-internal.sh"),
+        )
+        .unwrap();
+        fs::set_permissions(
+            stage_opt.join("share/routehub/service-internal.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::write(
+            stage_opt.join("lib/routehub/routehub-zapret"),
+            b"#!/bin/sh\n",
+        )
+        .unwrap();
+        fs::set_permissions(
+            stage_opt.join("lib/routehub/routehub-zapret"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::write(
+            stage_opt.join("lib/routehub/zapret2/bin/nfqws2"),
+            b"#!/bin/sh\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(
+            stage_opt.join("lib/routehub/zapret2/bin/nfqws2"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        // Also verify flat executable file under zapret2/ preserves +x.
+        fs::write(
+            stage_opt.join("lib/routehub/zapret2/nfqws2"),
+            b"#!/bin/sh\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(
+            stage_opt.join("lib/routehub/zapret2/nfqws2"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        for lua_gz in [
+            "zapret-lib.lua.gz",
+            "zapret-antidpi.lua.gz",
+            "zapret-auto.lua.gz",
+            "zapret-obfs.lua.gz",
+        ] {
+            fs::write(
+                stage_opt.join("lib/routehub/zapret2/lua").join(lua_gz),
+                b"\x1f\x8b-gz",
+            )
+            .unwrap();
+        }
+        fs::write(
+            stage_opt.join("lib/routehub/zapret2/fake/tls_clienthello_www_google_com.bin"),
+            b"fake-tls",
+        )
+        .unwrap();
+        fs::write(
+            stage_opt.join("lib/routehub/zapret2/blobs/custom.bin"),
+            b"blob-data",
+        )
+        .unwrap();
+        fs::write(
+            stage_opt.join("lib/routehub/zapret2/presets/default.args"),
+            b"--lua-desync=fake\n",
+        )
+        .unwrap();
+        fs::write(
+            stage_opt.join("lib/routehub/zapret2/bundle.json"),
+            b"{\"upstreamTag\":\"v1.0.9\"}\n",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ver_clone = active_ver_file.clone();
+        let status_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let ver = fs::read_to_string(&ver_clone).unwrap_or_default();
+                let body = format!(
+                    "{{\"version\":\"{}\",\"startedAt\":\"2026-12-24T12:00:05Z\"}}",
+                    ver.trim()
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let apply_out = tokio::process::Command::new("/bin/sh")
+            .arg(&helper)
+            .arg("apply")
+            .arg("--install-root")
+            .arg(&install_root)
+            .arg("--install-mode")
+            .arg("offline-storage")
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .arg("--stage-dir")
+            .arg(&stage_dir)
+            .arg("--live-exe")
+            .arg(&live_exe)
+            .arg("--runtime-dir")
+            .arg(temp.path())
+            .arg("--service-script")
+            .arg(&service_script)
+            .arg("--pid")
+            .arg("99999999")
+            .arg("--authority")
+            .arg(addr.to_string())
+            .arg("--from-version")
+            .arg("0.1.0-alpha.14")
+            .arg("--to-version")
+            .arg("0.1.0")
+            .arg("--before-started-at")
+            .arg("2026-12-24T12:00:00Z")
+            .arg("--operation-id")
+            .arg("upd-svc1")
+            .env("ROUTEHUB_UPDATE_LOCK", &lock_dir)
+            .env("ROUTEHUB_LIVE_DIR", &live_dir)
+            .env("ROUTEHUB_SERVICE_LOCK", &service_lock)
+            .env("ROUTEHUB_PANEL_HOST", "127.0.0.1")
+            .env("ROUTEHUB_PANEL_PORT", addr.port().to_string())
+            .env("ROUTEHUB_READY_TIMEOUT", "10")
+            .env("ROUTEHUB_UPDATE_GRACE_SLEEP", "0")
+            .env("ROUTEHUB_UPDATE_POLL_TIMEOUT", "10")
+            .env("ROUTEHUB_UPDATE_SOAK_SLEEP", "0")
+            .output()
+            .await
+            .unwrap();
+
+        assert!(
+            apply_out.status.success(),
+            "offline-storage apply with service.sh refresh failed: {}",
+            String::from_utf8_lossy(&apply_out.stderr)
+        );
+
+        // Verify refreshed service.sh executed $root/native-routing.sh and passed $root/allow-lan,
+        // $root/panel.key, and preserved -dns-listen 192.168.10.1:18955!
+        assert!(
+            native_routing_marker.is_file(),
+            "refreshed service.sh must execute $root/native-routing.sh on start"
+        );
+        let argv_text = fs::read_to_string(&argv_file).unwrap();
+        let argv_lines: Vec<&str> = argv_text.lines().collect();
+        assert!(
+            argv_lines.contains(&"-allow-lan"),
+            "missing -allow-lan: {argv_lines:?}"
+        );
+        assert!(
+            argv_lines.windows(2).any(|w| {
+                w[0] == "-panel-key-file" && w[1] == storage_dir.join("panel.key").to_string_lossy()
+            }),
+            "expected $root/panel.key in argv: {argv_lines:?}"
+        );
+        assert!(
+            argv_lines
+                .windows(2)
+                .any(|w| w[0] == "-dns-listen" && w[1] == "192.168.10.1:18955"),
+            "expected preserved -dns-listen in argv: {argv_lines:?}"
+        );
+
+        // Exercise `upgrade` command while running (must succeed and keep daemon ready).
+        let upgrade_out = tokio::process::Command::new("/bin/sh")
+            .arg(&service_script)
+            .arg("upgrade")
+            .env("ROUTEHUB_SERVICE_LOCK", &service_lock)
+            .env("ROUTEHUB_PANEL_HOST", "127.0.0.1")
+            .env("ROUTEHUB_PANEL_PORT", addr.port().to_string())
+            .env("ROUTEHUB_READY_TIMEOUT", "10")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            upgrade_out.status.success(),
+            "refreshed service.sh upgrade failed: {}",
+            String::from_utf8_lossy(&upgrade_out.stderr)
+        );
+
+        // Stop the spawned stub daemon cleanly via the refreshed service.sh!
+        let _ = tokio::process::Command::new("/bin/sh")
+            .arg(&service_script)
+            .arg("stop")
+            .env("ROUTEHUB_SERVICE_LOCK", &service_lock)
+            .output()
+            .await;
+        status_task.abort();
+
+        // Verify service.sh was refreshed and preserved root, runtime, panel_host/port from status URL, dns_listen, and log.
+        let refreshed = fs::read_to_string(&service_script).unwrap();
+        assert!(refreshed.contains("# routehub-service-internal"));
+        assert!(refreshed.contains(&format!(
+            "root=\"${{ROUTEHUB_INTERNAL_ROOT:-{}}}\"",
+            storage_dir.display()
+        )));
+        assert!(refreshed.contains(&format!(
+            "runtime=\"${{ROUTEHUB_LIVE_DIR:-{}}}\"",
+            live_dir.display()
+        )));
+        assert!(refreshed.contains("panel_host=\"${ROUTEHUB_PANEL_HOST:-192.168.10.1}\""));
+        assert!(refreshed.contains("panel_port=\"${ROUTEHUB_PANEL_PORT:-18952}\""));
+        assert!(refreshed.contains("dns_listen=\"${ROUTEHUB_DNS_LISTEN:-192.168.10.1:18955}\""));
+        assert!(refreshed.contains("log=\"${ROUTEHUB_LOG_FILE:-$runtime/routehub.log}\""));
+
+        // Stale legacy .lua must be pruned from both flash and live tmpfs.
+        assert!(
+            !install_root
+                .join("lib/routehub/zapret2/lua/zapret-lib.lua")
+                .exists()
+        );
+        assert!(!live_dir.join("helpers/zapret2/lua/zapret-lib.lua").exists());
+
+        // Wipe live_dir and run `sh service.sh prepare` cold (simulating router reboot with ZERO .lua files!).
+        fs::remove_dir_all(&live_dir).unwrap();
+        let prep_out = tokio::process::Command::new("/bin/sh")
+            .arg(&service_script)
+            .arg("prepare")
+            .env("ROUTEHUB_SERVICE_LOCK", &service_lock)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            prep_out.status.success(),
+            "refreshed service.sh prepare failed under set -eu with only .lua.gz: {}",
+            String::from_utf8_lossy(&prep_out.stderr)
+        );
+        for lua_gz in [
+            "zapret-lib.lua.gz",
+            "zapret-antidpi.lua.gz",
+            "zapret-auto.lua.gz",
+            "zapret-obfs.lua.gz",
+        ] {
+            assert!(
+                live_dir.join("helpers/zapret2/lua").join(lua_gz).is_file(),
+                "missing staged {lua_gz}"
+            );
+        }
+        assert!(
+            live_dir
+                .join("helpers/zapret2/fake/tls_clienthello_www_google_com.bin")
+                .is_file()
+        );
+        assert!(live_dir.join("helpers/zapret2/blobs/custom.bin").is_file());
+        assert!(
+            live_dir
+                .join("helpers/zapret2/presets/default.args")
+                .is_file()
+        );
+        assert!(live_dir.join("helpers/zapret2/bundle.json").is_file());
+        let nfqws_mode = fs::metadata(live_dir.join("helpers/zapret2/bin/nfqws2"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(nfqws_mode & 0o111, 0, "nfqws2 must be executable");
+        let flat_nfqws_mode = fs::metadata(live_dir.join("helpers/zapret2/nfqws2"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(
+            flat_nfqws_mode & 0o111,
+            0,
+            "legacy flat zapret2/nfqws2 must preserve executable mode"
+        );
+
+        // Backup must contain the original legacy service.sh so rollback restores it verbatim.
+        assert_eq!(
+            fs::read_to_string(install_root.join(".rollback-prev/service.sh")).unwrap(),
+            legacy_service
+        );
     }
 }

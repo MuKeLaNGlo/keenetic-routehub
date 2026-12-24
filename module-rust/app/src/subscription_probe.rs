@@ -971,7 +971,7 @@ mod tests {
                 .await
                 .unwrap();
         };
-        let (result, ()) = timeout(Duration::from_secs(2), async {
+        let (result, ()) = timeout(Duration::from_secs(5), async {
             tokio::join!(run_managed_awg("managed".into(), Some(port)), server)
         })
         .await

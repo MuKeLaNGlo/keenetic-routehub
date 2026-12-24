@@ -467,6 +467,9 @@ create_backup() {
             record_manifest_file "etc/init.d/S98routehub" "$cb_list"
         fi
         backup_tree_into "$INSTALL_ROOT" "$BACKUP_TMP" "etc/ndm/netfilter.d" 0755 "$cb_list" || return 1
+    elif [ "$INSTALL_MODE" = "offline-storage" ] && [ -n "$SERVICE_SCRIPT" ] && [ -f "$SERVICE_SCRIPT" ]; then
+        atomic_copy "$SERVICE_SCRIPT" "$BACKUP_TMP/service.sh" 0755 || return 1
+        record_manifest_file "service.sh" "$cb_list"
     fi
 
     cb_at=$(utc_now)
@@ -484,6 +487,176 @@ create_backup() {
 
     mv "$BACKUP_TMP" "$BACKUP_DIR" || return 1
     sync 2>/dev/null || true
+}
+
+extract_sh_assignment() {
+    esa_file="$1"
+    esa_var="$2"
+    esa_allow_var="${3:-0}"
+    awk -v var="$esa_var" -v allow_var="$esa_allow_var" '
+        /^[ \t]*#/ { next }
+        {
+            line = $0
+            sub(/^[ \t]*/, "", line)
+            sub(/^export[ \t]+/, "", line)
+            if (index(line, var "=") == 1) {
+                val = substr(line, length(var) + 2)
+                sub(/[ \t]+#.*$/, "", val)
+                sub(/[ \t]+$/, "", val)
+                if (val ~ /^".*"$/ || val ~ /^'\''.*'\''$/) {
+                    val = substr(val, 2, length(val) - 2)
+                }
+                if (val ~ /^\$\{[A-Za-z0-9_]+:-[^}]*\}$/) {
+                    sub(/^\$\{[A-Za-z0-9_]+:-/, "", val)
+                    sub(/\}$/, "", val)
+                }
+                if (val != "" && val !~ /\$\(/) {
+                    if (allow_var == 1 && val ~ /^[A-Za-z0-9._:\/${}-]+$/) {
+                        found = val
+                    } else if (val ~ /^[A-Za-z0-9._:\/-]+$/) {
+                        found = val
+                    }
+                }
+            }
+        }
+        END { if (found != "") print found }
+    ' "$esa_file" 2>/dev/null || true
+}
+
+extract_status_url_endpoint() {
+    esu_file="$1"
+    awk '
+        /^[ \t]*#/ { next }
+        {
+            if (match($0, /http:\/\/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+\/api\/status/)) {
+                u = substr($0, RSTART, RLENGTH)
+                sub(/^http:\/\//, "", u)
+                sub(/\/api\/status$/, "", u)
+                found = u
+            }
+        }
+        END { if (found != "") print found }
+    ' "$esu_file" 2>/dev/null || true
+}
+
+extract_dns_listen_flag() {
+    edl_file="$1"
+    awk '
+        /^[ \t]*#/ { next }
+        {
+            if (match($0, /-dns-listen([ \t]+|=)["'\'']?[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+["'\'']?/)) {
+                tok = substr($0, RSTART, RLENGTH)
+                sub(/^-dns-listen([ \t]+|=)/, "", tok)
+                gsub(/["'\'']/, "", tok)
+                if (tok != "") found = tok
+            }
+        }
+        END { if (found != "") print found }
+    ' "$edl_file" 2>/dev/null || true
+}
+
+refresh_offline_service_script() {
+    ros_src="$1"
+    [ "$INSTALL_MODE" = "offline-storage" ] || return 0
+    [ -n "$SERVICE_SCRIPT" ] || return 0
+
+    # Rollback path restores the backed-up service.sh verbatim.
+    if [ -f "$ros_src/service.sh" ]; then
+        atomic_copy "$ros_src/service.sh" "$SERVICE_SCRIPT" 0755 || return 1
+        log_msg "Restored offline-storage service script $SERVICE_SCRIPT"
+        return 0
+    fi
+
+    ros_tpl="$ros_src/share/routehub/service-internal.sh"
+    [ -f "$ros_tpl" ] || return 0
+    [ -f "$SERVICE_SCRIPT" ] || return 0
+    if ! grep -Eq 'prepare_runtime|stage_file|routehub-service-internal' "$SERVICE_SCRIPT" 2>/dev/null; then
+        return 0
+    fi
+
+    ros_root=$(extract_sh_assignment "$SERVICE_SCRIPT" "root")
+    if [ -z "$ros_root" ]; then
+        ros_root=$(dirname "$INSTALL_ROOT")
+    fi
+    ros_runtime=$(extract_sh_assignment "$SERVICE_SCRIPT" "runtime")
+    if [ -z "$ros_runtime" ]; then
+        ros_runtime="$LIVE_DIR"
+    fi
+    ros_panel_host=$(extract_sh_assignment "$SERVICE_SCRIPT" "panel_host")
+    if [ -z "$ros_panel_host" ]; then
+        ros_panel_host=$(extract_sh_assignment "$SERVICE_SCRIPT" "panelHost")
+    fi
+    ros_panel_port=$(extract_sh_assignment "$SERVICE_SCRIPT" "panel_port")
+    if [ -z "$ros_panel_port" ]; then
+        ros_panel_port=$(extract_sh_assignment "$SERVICE_SCRIPT" "panelPort")
+    fi
+    if [ -z "$ros_panel_host" ] || [ -z "$ros_panel_port" ]; then
+        ros_endpoint=$(extract_status_url_endpoint "$SERVICE_SCRIPT")
+        if [ -n "$ros_endpoint" ]; then
+            if [ -z "$ros_panel_host" ]; then
+                ros_panel_host=${ros_endpoint%%:*}
+            fi
+            if [ -z "$ros_panel_port" ]; then
+                ros_panel_port=${ros_endpoint#*:}
+            fi
+        fi
+    fi
+    ros_dns_listen=$(extract_sh_assignment "$SERVICE_SCRIPT" "dns_listen")
+    if [ -z "$ros_dns_listen" ]; then
+        ros_dns_listen=$(extract_dns_listen_flag "$SERVICE_SCRIPT")
+    fi
+    ros_log=$(extract_sh_assignment "$SERVICE_SCRIPT" "log" 1)
+
+    ros_tmp="$SERVICE_SCRIPT.new.$$"
+    if ! awk \
+        -v v_root="$ros_root" \
+        -v v_runtime="$ros_runtime" \
+        -v v_host="$ros_panel_host" \
+        -v v_port="$ros_panel_port" \
+        -v v_dns="$ros_dns_listen" \
+        -v v_log="$ros_log" '
+        {
+            if ($0 == "root=\"${ROUTEHUB_INTERNAL_ROOT:-/storage/routehub}\"" && v_root != "") {
+                print "root=\"${ROUTEHUB_INTERNAL_ROOT:-" v_root "}\""
+            } else if ($0 == "runtime=\"${ROUTEHUB_LIVE_DIR:-/tmp/routehub-live}\"" && v_runtime != "") {
+                print "runtime=\"${ROUTEHUB_LIVE_DIR:-" v_runtime "}\""
+            } else if ($0 == "panel_host=\"${ROUTEHUB_PANEL_HOST:-}\"" && v_host != "") {
+                print "panel_host=\"${ROUTEHUB_PANEL_HOST:-" v_host "}\""
+            } else if ($0 == "panel_port=\"${ROUTEHUB_PANEL_PORT:-}\"" && v_port != "") {
+                print "panel_port=\"${ROUTEHUB_PANEL_PORT:-" v_port "}\""
+            } else if ($0 == "dns_listen=\"${ROUTEHUB_DNS_LISTEN:-}\"" && v_dns != "") {
+                print "dns_listen=\"${ROUTEHUB_DNS_LISTEN:-" v_dns "}\""
+            } else if ($0 == "log=\"${ROUTEHUB_LOG_FILE:-$runtime/routehub.log}\"" && v_log != "") {
+                print "log=\"${ROUTEHUB_LOG_FILE:-" v_log "}\""
+            } else {
+                print $0
+            }
+        }
+    ' "$ros_tpl" > "$ros_tmp"; then
+        rm -f "$ros_tmp"
+        return 1
+    fi
+    if ! sh -n "$ros_tmp" 2>/dev/null; then
+        rm -f "$ros_tmp"
+        log_msg "Refused to install invalid service script generated from $ros_tpl"
+        return 1
+    fi
+    chmod 0755 "$ros_tmp" || { rm -f "$ros_tmp"; return 1; }
+    mv -f "$ros_tmp" "$SERVICE_SCRIPT" || { rm -f "$ros_tmp"; return 1; }
+    log_msg "Refreshed offline-storage service script $SERVICE_SCRIPT"
+}
+
+prune_stale_dir() {
+    psd_src="$1"
+    psd_dst="$2"
+    [ -d "$psd_src" ] && [ -d "$psd_dst" ] || return 0
+    for psd_old in "$psd_dst"/*; do
+        [ -f "$psd_old" ] || continue
+        psd_name=$(basename "$psd_old")
+        if [ ! -f "$psd_src/$psd_name" ]; then
+            rm -f "$psd_old"
+        fi
+    done
 }
 
 mirror_live_files() {
@@ -507,6 +680,7 @@ mirror_live_files() {
             done
             if [ -d "$INSTALL_ROOT/lib/routehub/zapret2" ]; then
                 copy_tree_into "$INSTALL_ROOT/lib/routehub" "$LIVE_DIR/helpers" "zapret2" preserve || return 1
+                prune_stale_dir "$INSTALL_ROOT/lib/routehub/zapret2/lua" "$LIVE_DIR/helpers/zapret2/lua"
             else
                 rm -rf "$LIVE_DIR/helpers/zapret2"
             fi
@@ -526,6 +700,8 @@ install_from_tree() {
     copy_tree_into "$ift_src" "$INSTALL_ROOT" "lib/routehub" preserve || return 1
     if [ ! -d "$ift_src/lib/routehub/zapret2" ]; then
         rm -rf "$INSTALL_ROOT/lib/routehub/zapret2" "$LIVE_DIR/helpers/zapret2"
+    else
+        prune_stale_dir "$ift_src/lib/routehub/zapret2/lua" "$INSTALL_ROOT/lib/routehub/zapret2/lua"
     fi
     copy_tree_into "$ift_src" "$INSTALL_ROOT" "share/routehub" preserve || return 1
     if [ -d "$ift_src/etc/routehub/zapret-strategies" ]; then
@@ -549,6 +725,8 @@ install_from_tree() {
             atomic_copy "$ift_src/etc/init.d/S98routehub" "$INSTALL_ROOT/etc/init.d/S98routehub" 0755 || return 1
         fi
         copy_tree_into "$ift_src" "$INSTALL_ROOT" "etc/ndm/netfilter.d" 0755 || return 1
+    elif [ "$INSTALL_MODE" = "offline-storage" ]; then
+        refresh_offline_service_script "$ift_src" || return 1
     fi
     mirror_live_files || return 1
     sync 2>/dev/null || true

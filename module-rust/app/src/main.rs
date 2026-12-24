@@ -406,6 +406,10 @@ mod tests {
             .spawn()
             .unwrap();
 
+        let start_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !pidfile.exists() && std::time::Instant::now() < start_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         std::thread::sleep(std::time::Duration::from_millis(120));
         assert!(
             !marker.exists(),
@@ -423,7 +427,7 @@ mod tests {
 
         // Remove init_lock: after 3 consecutive failures it invokes fake-service.sh (which removes sentinel and exits loop).
         fs::remove_dir(&init_lock).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while !marker.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }

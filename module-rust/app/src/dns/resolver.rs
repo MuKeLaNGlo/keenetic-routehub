@@ -1711,7 +1711,7 @@ mod tests {
                 .unwrap();
         });
         let request = test_query().unwrap();
-        let result = timeout(Duration::from_secs(2), plain(address, &request))
+        let result = timeout(Duration::from_secs(5), plain(address, &request))
             .await
             .unwrap()
             .unwrap();

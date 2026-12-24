@@ -44,6 +44,7 @@ jobs:
           for script in \
             module/packaging/S98routehub \
             module/packaging/S98routehub-internal \
+            module/packaging/service-internal.sh \
             module/packaging/60-routehub-transparent-internal.sh \
             module/packaging/61-routehub-dns-internal.sh \
             module/packaging/90-routehub-zapret-internal.sh \
@@ -68,6 +69,7 @@ jobs:
           shellcheck -s sh \
             module/redirect/routehub-transparent \
             module/zapret/routehub-zapret \
-            module/packaging/routehub-update-helper
+            module/packaging/routehub-update-helper \
+            module/packaging/service-internal.sh
           sh module/tests/tproxy_lifecycle.sh
           sh module/tests/redirect_tcp_noquic.sh

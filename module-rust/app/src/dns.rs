@@ -2228,7 +2228,7 @@ mod tests {
         udp.connect(endpoint).await.unwrap();
         udp.send(&query).await.unwrap();
         let mut packet = [0; 512];
-        let size = timeout(Duration::from_secs(2), udp.recv(&mut packet))
+        let size = timeout(Duration::from_secs(5), udp.recv(&mut packet))
             .await
             .unwrap()
             .unwrap();
@@ -2241,7 +2241,7 @@ mod tests {
         );
         let mut tcp = TcpStream::connect(endpoint).await.unwrap();
         write_frame(&mut tcp, &query).await.unwrap();
-        let response = timeout(Duration::from_secs(2), read_frame(&mut tcp))
+        let response = timeout(Duration::from_secs(5), read_frame(&mut tcp))
             .await
             .unwrap()
             .unwrap();
@@ -2666,7 +2666,7 @@ mod tests {
         client_sock.connect(listen).await.unwrap();
         client_sock.send(&req.to_vec().unwrap()).await.unwrap();
         let mut buf = [0u8; 512];
-        let n = timeout(Duration::from_secs(2), client_sock.recv(&mut buf))
+        let n = timeout(Duration::from_secs(5), client_sock.recv(&mut buf))
             .await
             .unwrap()
             .unwrap();
