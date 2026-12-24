@@ -337,6 +337,11 @@ assert m["RH_TPROXY_DIVERT"] == [
 assert not any("--set-mark" in r for r in m["RH_TPROXY_DIVERT"])
 
 tp = m["RH_TPROXY"]
+assert ["-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"] in tp, tp
+assert ["-m", "conntrack", "--ctstatus", "DNAT", "-j", "RETURN"] in tp, tp
+tproxy_tcp_idx = tp.index(["-p", "tcp", "-j", "TPROXY", "--tproxy-mark", "0x52000/0xff000", "--on-ip", "127.0.0.1", "--on-port", "18954"])
+assert tp.index(["-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"]) < tproxy_tcp_idx, tp
+assert tp.index(["-m", "conntrack", "--ctstatus", "DNAT", "-j", "RETURN"]) < tproxy_tcp_idx, tp
 assert ["-m", "mark", "--mark", "0x51000/0xff000", "-j", "RETURN"] in tp, tp
 assert ["-m", "mark", "--mark", "0x53000/0xff000", "-j", "RETURN"] in tp, tp
 assert ["-p", "udp", "--dport", "53", "-j", "RETURN"] in tp, tp

@@ -502,6 +502,9 @@ mangle_attach() {
     mangle_detach || return 1
 
     ipt -N "$chain" || return 1
+    # Never hijack reply packets of WAN->LAN port-forwarded or inbound connections.
+    ipt -A "$chain" -m conntrack --ctdir REPLY -j RETURN 2>/dev/null || true
+    ipt -A "$chain" -m conntrack --ctstatus DNAT -j RETURN 2>/dev/null || true
     if ! ipt -A "$chain" -m addrtype --dst-type LOCAL -j RETURN 2>/dev/null; then
         local_routes=$(ip -4 route show table local) || return 1
         printf '%s\n' "$local_routes" | awk '$1 == "local" || $1 == "broadcast" {print $2}' |
