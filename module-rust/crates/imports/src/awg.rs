@@ -134,10 +134,11 @@ pub fn parse_managed_awg(text: &str, version: &str) -> ParseResult<ManagedAwg> {
             .ok_or("в [Interface] есть неизвестный параметр либо команда запуска")?;
         let value = match key.as_str() {
             "headerprotectionkey" => awg_key(value),
-            "disablecookies" => {
-                let value = value.to_lowercase();
-                matches!(value.as_str(), "true" | "false").then_some(value)
-            }
+            "disablecookies" | "randomtrailers" => match value.to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" => Some("true".into()),
+                "off" | "false" | "0" => Some("false".into()),
+                _ => None,
+            },
             key if key.len() == 2 && key.starts_with('i') => {
                 (value.len() <= 8192 && value.starts_with('<') && value.ends_with('>'))
                     .then(|| value.clone())
@@ -234,4 +235,90 @@ pub fn parse_managed_awg(text: &str, version: &str) -> ParseResult<ManagedAwg> {
         mtu,
         parameters,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_awg_31_config_with_on_off_booleans_and_i1_header_protection() {
+        let priv_key = STANDARD.encode([0x11u8; 32]);
+        let pub_key = STANDARD.encode([0x22u8; 32]);
+        let hp_key = STANDARD.encode([0x33u8; 32]);
+        let conf = format!(
+            "\
+# AmneziaWG 3.1
+[Interface]
+PrivateKey = {priv_key}
+Address = 10.8.1.2/32
+DNS = 1.1.1.1, 8.8.8.8
+MTU = 1360
+Jc = 4
+Jmin = 40
+Jmax = 70
+S1 = 15
+S2 = 20
+S3 = 10
+S4 = 12
+H1 = 100000-200000
+H2 = 300000-400000
+H3 = 500000-600000
+H4 = 700000-800000
+HeaderProtectionKey = {hp_key}
+ContentPaddingAddition = 10-40
+DisableCookies = on
+RandomTrailers = off
+I1 = <b 0xc00000000108><r 8><b 0x000044a0><r 1184>
+
+[Peer]
+PublicKey = {pub_key}
+Endpoint = 203.0.113.10:51820
+AllowedIPs = 0.0.0.0/0, ::/0
+PersistentKeepalive = 25
+"
+        );
+        let parsed = parse_managed_awg(&conf, "").expect("real AWG 3.1 config must parse");
+        assert_eq!(parsed.version, "3.1");
+        assert_eq!(parsed.mtu, 1360);
+        assert!(parsed.parameters.contains("disable_cookies=true\n"));
+        assert!(parsed.parameters.contains("random_trailers=false\n"));
+        assert!(
+            parsed
+                .parameters
+                .contains("content_padding_addition=10-40\n")
+        );
+        assert!(parsed.parameters.contains("header_protection_key="));
+        assert!(
+            parsed
+                .parameters
+                .contains("i1=<b 0xc00000000108><r 8><b 0x000044a0><r 1184>\n")
+        );
+
+        // Verify all accepted boolean spellings for DisableCookies and RandomTrailers
+        for (dc, rt, expected_dc, expected_rt) in [
+            ("ON", "OFF", "true", "false"),
+            ("off", "on", "false", "true"),
+            ("true", "false", "true", "false"),
+            ("1", "0", "true", "false"),
+            ("0", "1", "false", "true"),
+        ] {
+            let variant = conf
+                .replace("DisableCookies = on", &format!("DisableCookies = {dc}"))
+                .replace("RandomTrailers = off", &format!("RandomTrailers = {rt}"));
+            let p = parse_managed_awg(&variant, "3.1").unwrap();
+            assert!(
+                p.parameters
+                    .contains(&format!("disable_cookies={expected_dc}\n"))
+            );
+            assert!(
+                p.parameters
+                    .contains(&format!("random_trailers={expected_rt}\n"))
+            );
+        }
+
+        // Invalid boolean must be rejected
+        let invalid = conf.replace("RandomTrailers = off", "RandomTrailers = maybe");
+        assert!(parse_managed_awg(&invalid, "3.1").is_err());
+    }
 }

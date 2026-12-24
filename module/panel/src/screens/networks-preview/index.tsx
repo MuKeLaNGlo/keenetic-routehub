@@ -12,6 +12,7 @@ import { TemplatesSection } from '@/screens/networks/templates'
 import { useCaps, useServerConfig, useTopology } from '@/state/resource'
 import { href, useRoute } from '@/state/router'
 import { ExtraSegmentsCard } from './ExtraSegmentsCard'
+import { LanModeCard } from './LanModeCard'
 import { SegmentPreviewSheet } from './SegmentSheet'
 
 const previewPath = '/networks-preview'
@@ -158,6 +159,7 @@ export default function NetworksPreview() {
             ) : (
               <EmptyState title="Нет сетей">Проверьте список сегментов в KeeneticOS.</EmptyState>
             )}
+            <LanModeCard />
             <ExtraSegmentsCard />
           </>
         )

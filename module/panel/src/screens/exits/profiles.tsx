@@ -81,9 +81,14 @@ export default function ProfilesTab({ compact = false }: { compact?: boolean }) 
     return hay.some((x) => x.toLowerCase().includes(needle))
   })
 
-  if (compact && server?.primaryProfileId) {
-    const primaryIndex = list.findIndex((profile) => profile.id === server.primaryProfileId)
-    if (primaryIndex > 0) list.unshift(...list.splice(primaryIndex, 1))
+  const primaryGroup = server?.exitGroups.find((g) => g.id === server.primaryProfileId)
+    ?? config.exitGroups.find((g) => g.id === config.primaryProfileId)
+  const activeGroupMemberId = primaryGroup ? (rt?.groups[primaryGroup.id]?.selectedProfileId ?? null) : null
+  const topProfileId = activeGroupMemberId ?? server?.primaryProfileId ?? config.primaryProfileId
+
+  if (topProfileId) {
+    const topIndex = list.findIndex((profile) => profile.id === topProfileId)
+    if (topIndex > 0) list.unshift(...list.splice(topIndex, 1))
   }
 
   const problemCount = visibleProfiles.filter(problems).length
@@ -234,6 +239,9 @@ function ProfileRow({ profile: p, groups, canProbe, onProbe, onOpen, compact }: 
   const pauseCountdown = formatPauseCountdown(p.pausedUntil)
   const isPrimary = config.primaryProfileId === p.id
   const primarySaved = server?.primaryProfileId === p.id
+  const primaryGroup = server?.exitGroups.find((g) => g.id === server.primaryProfileId)
+    ?? config.exitGroups.find((g) => g.id === config.primaryProfileId)
+  const activeInPrimaryGroup = Boolean(primaryGroup && rt?.groups[primaryGroup.id]?.selectedProfileId === p.id)
   const rowProbing = probe.state === 'probing' || probe.state === 'pending'
   const probeBtn = (
     <WriteButton
@@ -260,6 +268,7 @@ function ProfileRow({ profile: p, groups, canProbe, onProbe, onOpen, compact }: 
             <span className="min-w-0 text-[13px] font-medium [overflow-wrap:anywhere]">{profileLabel(p)}</span>
             {p.xrayGroup && <StatusBadge tone="info">Авто{p.groupSize ? ` · ${p.groupSize}` : ''}</StatusBadge>}
             {primarySaved && <StatusBadge tone="ok">Основной</StatusBadge>}
+            {activeInPrimaryGroup && primaryGroup && <StatusBadge tone="ok">Активен · {primaryGroup.name}</StatusBadge>}
             {isPrimary && !primarySaved && <StatusBadge tone="draft">Основной в черновике</StatusBadge>}
             {paused && <StatusBadge tone="warn" icon={<PauseCircle />}>Пауза{pauseCountdown ? ` · ${pauseCountdown}` : ''}</StatusBadge>}
             {!paused && disabledProfile && <StatusBadge tone="muted" icon={<PauseCircle />}>На паузе</StatusBadge>}
@@ -268,7 +277,7 @@ function ProfileRow({ profile: p, groups, canProbe, onProbe, onOpen, compact }: 
           <span className="block text-[11.5px] text-muted-foreground [overflow-wrap:anywhere]">
             {profileFormatSummary(p)}
             {p.protocol === 'awg' && p.adapter.engine === 'awg-routehub' && (p.awgMtu != null || p.awgKeepaliveSec != null) && (
-              <> · {[p.awgMtu != null ? `MTU ${p.awgMtu}` : null, p.awgKeepaliveSec != null ? `KA ${p.awgKeepaliveSec}с` : null].filter(Boolean).join(', ')}</>
+              <> · {[p.awgMtu != null ? `MTU ${p.awgMtu}` : null, p.awgKeepaliveSec != null ? `Keepalive ${p.awgKeepaliveSec} с` : null].filter(Boolean).join(', ')}</>
             )}
           </span>
         </span>
@@ -293,6 +302,9 @@ function ProfileRow({ profile: p, groups, canProbe, onProbe, onOpen, compact }: 
               <StatusBadge tone="ok" icon={<Star />}>
                 основной
               </StatusBadge>
+            )}
+            {activeInPrimaryGroup && primaryGroup && (
+              <StatusBadge tone="ok">Активен · {primaryGroup.name}</StatusBadge>
             )}
             {life && (
               <StatusBadge tone={life.tone} icon={life.tone === 'warn' ? <AlertTriangle /> : <Ghost />} dashed={life.tone === 'warn'}>
@@ -724,7 +736,7 @@ function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boo
           </div>
           {udpTransport && (
             <p className="mt-3 text-[12.5px] leading-relaxed text-muted-foreground">
-              Профиль работает по UDP. Прозрачный перехват UDP на этой установке — «частично»: только через TPROXY и локальный SOCKS5, и это не проверено на KN‑3811. TCP-пути профиля от этого не зависят.
+              Профиль работает по UDP. Прозрачный перехват UDP на этой установке — «частично»: только через TPROXY и локальный SOCKS5, и это не проверено на этой прошивке KeeneticOS. TCP-пути профиля от этого не зависят.
             </p>
           )}
           <div className="mt-3">
@@ -762,6 +774,9 @@ function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boo
     : undefined
   const persisted = server?.profiles.some((item) => item.id === p.id)
   const primarySaved = server?.primaryProfileId === p.id
+  const primaryGroup = server?.exitGroups.find((g) => g.id === server.primaryProfileId)
+    ?? config.exitGroups.find((g) => g.id === config.primaryProfileId)
+  const activeInPrimaryGroup = Boolean(primaryGroup && rt?.groups[primaryGroup.id]?.selectedProfileId === p.id)
   const primaryInDraft = isPrimary && !primarySaved
   const measuringNow = measuring || measureTask?.state === 'pending' || measureTask?.state === 'running' || probe.state === 'probing'
 
@@ -781,6 +796,7 @@ function ProfileDetail({ profile: p, compact }: { profile: Profile; compact: boo
           <ProbeBadge probe={probe} />
           {probe.state === 'stale' && <span className="text-xs text-warn">Замер устарел</span>}
           {primarySaved && <StatusBadge tone="ok">Основной</StatusBadge>}
+          {activeInPrimaryGroup && primaryGroup && <StatusBadge tone="ok">Активен · {primaryGroup.name}</StatusBadge>}
           {primaryInDraft && <StatusBadge tone="draft">Основной в черновике</StatusBadge>}
           {paused && <StatusBadge tone="warn" icon={<PauseCircle />}>Пауза{pauseCountdown ? ` · ${pauseCountdown}` : ''}</StatusBadge>}
           {!paused && disabledProfile && <StatusBadge tone="muted" icon={<PauseCircle />}>Пауза бессрочно</StatusBadge>}

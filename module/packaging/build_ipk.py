@@ -21,7 +21,47 @@ ROOT = MODULE.parent
 ARCH = "aarch64-3.10"
 DEFAULT_REPO = "MuKeLaNGlo/keenetic-routehub"
 DEFAULT_MIN_UPGRADE_FROM = "0.1.0-alpha.1"
-DEFAULT_NOTES = "Self-update with zero-downtime SIGUSR2 handoff and automatic rollback."
+DEFAULT_NOTES = ""
+
+
+def extract_panel_notes(notes_path, max_chars=1800):
+    text = Path(notes_path).read_text(encoding="utf-8")
+    start_marker = "<!-- panel-notes-start -->"
+    end_marker = "<!-- panel-notes-end -->"
+    start_idx = text.find(start_marker)
+    end_idx = text.find(end_marker, start_idx + len(start_marker)) if start_idx != -1 else -1
+    if start_idx != -1 and end_idx != -1:
+        extracted = text[start_idx + len(start_marker):end_idx].strip()
+    else:
+        sections = []
+        capturing = False
+        fallback_bullets = []
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if line.startswith("### "):
+                heading = line[4:].strip().lower()
+                if "что нового" in heading or "исправлено" in heading:
+                    capturing = True
+                    sections.append(line[4:].strip() + ":")
+                else:
+                    capturing = False
+                continue
+            if line.startswith("# ") or line.startswith("## "):
+                capturing = False
+                continue
+            if not line or line.startswith("<!--"):
+                continue
+            if capturing:
+                sections.append(line)
+            elif line.startswith(("- ", "* ")):
+                fallback_bullets.append(line)
+        extracted = "\n".join(sections if sections else fallback_bullets).strip()
+    if len(extracted) > max_chars:
+        cut = extracted[: max_chars - 1].rsplit("\n", 1)[0].rstrip()
+        if not cut:
+            cut = extracted[: max_chars - 1].rsplit(" ", 1)[0].rstrip()
+        extracted = (cut or extracted[: max_chars - 1]).rstrip() + "…"
+    return extracted
 
 
 def cargo_app_version():
@@ -106,7 +146,21 @@ def build_binary():
     return destination / "routehub-rust"
 
 
-def package_files(binary):
+CONFFILE_PATHS = (
+    "opt/etc/routehub/config.json",
+    "opt/etc/routehub/zapret.conf",
+    "opt/etc/routehub/zapret.args",
+)
+
+
+def verify_arm64_elf(data, label):
+    header = data[:64]
+    # ELF64, little-endian, EM_AARCH64. Avoid packaging a host Mach-O.
+    if len(header) != 64 or header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\xb7\x00":
+        raise ValueError(f"{label} must be Linux ARM64 ELF")
+
+
+def package_files(binary, zapret2_dir=None):
     files = {
         "opt/sbin/routehub": (binary, 0o755),
         "opt/etc/init.d/S98routehub": (PACKAGING / "S98routehub", 0o755),
@@ -153,6 +207,33 @@ def package_files(binary):
         for source in (MODULE / subdirectory).glob("*.md"):
             relative = source.relative_to(MODULE)
             files[f"opt/share/routehub/{relative.as_posix()}"] = (source, 0o644)
+
+    if zapret2_dir is not None:
+        zapret2_root = Path(zapret2_dir)
+        nfqws2 = zapret2_root / "bin" / "nfqws2"
+        if not nfqws2.is_file():
+            raise ValueError(f"missing staged zapret2 binary: {nfqws2}")
+        verify_arm64_elf(nfqws2.read_bytes(), "Bundled nfqws2 executable")
+        files["opt/lib/routehub/zapret2/bin/nfqws2"] = (nfqws2, 0o755)
+
+        lua_files = sorted((zapret2_root / "lua").glob("*.lua.gz"))
+        if not lua_files:
+            raise ValueError(f"missing staged zapret2 Lua scripts under: {zapret2_root / 'lua'}")
+        for source in lua_files:
+            files[f"opt/lib/routehub/zapret2/lua/{source.name}"] = (source, 0o644)
+
+        fake_files = sorted((zapret2_root / "fake").glob("*.bin"))
+        if not fake_files:
+            raise ValueError(f"missing staged zapret2 fake blobs under: {zapret2_root / 'fake'}")
+        for source in fake_files:
+            files[f"opt/lib/routehub/zapret2/fake/{source.name}"] = (source, 0o644)
+
+        bundle_json = zapret2_root / "bundle.json"
+        if not bundle_json.is_file():
+            raise ValueError(f"missing staged zapret2 manifest: {bundle_json}")
+        json.loads(bundle_json.read_text(encoding="utf-8"))
+        files["opt/lib/routehub/zapret2/bundle.json"] = (bundle_json, 0o644)
+
     return {name: (source.read_bytes(), mode) for name, (source, mode) in files.items()}
 
 
@@ -166,17 +247,15 @@ def build(
     min_upgrade_from=DEFAULT_MIN_UPGRADE_FROM,
     notes=DEFAULT_NOTES,
     published_at=None,
+    zapret2_dir=None,
 ):
     app_version, opkg_version, resolved_tag = resolve_versions(version, tag)
     binary = binary if binary is not None else build_binary()
     binary_bytes = binary.read_bytes()
-    header = binary_bytes[:64]
-    # ELF64, little-endian, EM_AARCH64. Avoid packaging a host Mach-O.
-    if len(header) != 64 or header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\xb7\x00":
-        raise ValueError("RouteHub executable must be Linux ARM64 ELF")
-    payload = package_files(binary)
+    verify_arm64_elf(binary_bytes, "RouteHub executable")
+    payload = package_files(binary, zapret2_dir=zapret2_dir)
 
-    config_files = sorted(f"/{name}" for name, (_, mode) in payload.items() if mode == 0o600)
+    config_files = sorted(f"/{name}" for name in CONFFILE_PATHS if name in payload)
     control = (
         "Package: routehub\n"
         f"Version: {opkg_version}\n"
@@ -255,9 +334,11 @@ def main():
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", DEFAULT_REPO), help="GitHub repository owner/name")
     parser.add_argument("--min-upgrade-from", default=DEFAULT_MIN_UPGRADE_FROM, help="minimum supported upgrade source version")
     parser.add_argument("--notes", default=DEFAULT_NOTES, help="release summary notes for release-manifest.json")
+    parser.add_argument("--notes-file", type=Path, default=None, help="markdown file (e.g. .github/release-notes.md) to extract panel release notes from")
     parser.add_argument("--published-at", default=None, help="RFC 3339 UTC timestamp override")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
     parser.add_argument("--binary", type=Path, help="package a prebuilt ARM64 RouteHub Rust executable")
+    parser.add_argument("--zapret2-dir", type=Path, default=None, help="stage directory produced by fetch_zapret2.py")
     parser.add_argument("--rebuild-panel", action="store_true", help="build panel from the pnpm lockfile")
     options = parser.parse_args()
     try:
@@ -274,6 +355,11 @@ def main():
     if options.rebuild_panel or (options.binary is None and panel_missing):
         subprocess.run(["pnpm", "install", "--frozen-lockfile"], cwd=MODULE / "panel", check=True)
         subprocess.run(["pnpm", "build"], cwd=MODULE / "panel", check=True)
+    notes = options.notes
+    if options.notes_file is not None and options.notes_file.is_file():
+        extracted = extract_panel_notes(options.notes_file)
+        if extracted:
+            notes = extracted
     print(
         build(
             options.version,
@@ -283,8 +369,9 @@ def main():
             tag=options.tag,
             repo=options.repo,
             min_upgrade_from=options.min_upgrade_from,
-            notes=options.notes,
+            notes=notes,
             published_at=options.published_at,
+            zapret2_dir=options.zapret2_dir.resolve() if options.zapret2_dir is not None else None,
         )
     )
 

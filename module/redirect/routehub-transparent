@@ -1,101 +1,660 @@
 #!/bin/sh
 set -eu
-PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PATH=${ROUTEHUB_TRANSPARENT_PATH:-/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin}
 export PATH
+umask 077
 
-state=/opt/var/run/routehub-transparent.active
-lock=/opt/var/run/routehub-transparent.lock
+run=${ROUTEHUB_TRANSPARENT_RUN:-/opt/var/run}
+proc=${ROUTEHUB_TRANSPARENT_PROC:-/proc}
+state=$run/routehub-transparent.active
+extra_state=$run/routehub-transparent.segments
+divert_state=$run/routehub-transparent.divert
+lock=$run/routehub-transparent.lock
+
 chain=RH_TPROXY
+divert=RH_TPROXY_DIVERT
+guard=RH_TPROXY_IN
 mark=0x52000/0xff000
+zapret_mark=0x51000/0xff000
+bypass_mark=0x53000/0xff000
 table=7354
 priority=98
+extra_segments=${ROUTEHUB_EXTRA_SEGMENTS:-}
 
 ipt() { iptables -w -t mangle "$@"; }
-input_rule() { iptables -w -t filter "$1" INPUT -i "$interface" -s "$source" -m mark --mark "$mark" -j ACCEPT; }
+flt() { iptables -w -t filter "$@"; }
 
 start_stamp() {
-    awk '{print $22}' "/proc/$1/stat" 2>/dev/null
+    awk '{sub(/^.*\) /,""); if ($1!="Z" && $20 ~ /^[0-9]+$/) print $20}' "$proc/$1/stat" 2>/dev/null || true
 }
 
 read_state() {
-    read -r interface source port owner stamp generation < "$state"
+    phase=
+    read -r interface source port owner stamp generation phase < "$state" || return 1
+    [ -n "${interface:-}" ] && [ -n "${source:-}" ] && [ -n "${port:-}" ] &&
+        [ -n "${owner:-}" ] && [ -n "${stamp:-}" ] && [ -n "${generation:-}" ] || return 1
+    [ -n "${phase:-}" ] || phase=active
+    extra_segments=
+    if [ -s "$extra_state" ]; then
+        while IFS=' ' read -r es_if es_src; do
+            [ -n "${es_if:-}" ] && [ -n "${es_src:-}" ] || continue
+            if [ -n "$extra_segments" ]; then
+                extra_segments="$extra_segments;$es_if:$es_src"
+            else
+                extra_segments="$es_if:$es_src"
+            fi
+        done < "$extra_state"
+    fi
+}
+
+write_state() {
+    ws_phase=$1
+    ws_pending=$(mktemp "$run/.routehub-transparent.XXXXXX") || return 1
+    if ! printf '%s %s %s %s %s %s %s\n' \
+        "$interface" "$source" "$port" "$owner" "$stamp" "$generation" "$ws_phase" > "$ws_pending" ||
+        ! mv -f "$ws_pending" "$state"; then
+        rm -f "$ws_pending"
+        return 1
+    fi
+}
+
+write_extra_state() {
+    if [ -z "${extra_segments:-}" ]; then
+        rm -f "$extra_state"
+        return 0
+    fi
+    es_pending=$(mktemp "$run/.routehub-transparent-seg.XXXXXX") || return 1
+    es_noglob=0
+    case $- in *f*) es_noglob=1 ;; esac
+    set -f
+    es_old_ifs=$IFS
+    IFS=';'
+    es_rc=0
+    for es_entry in $extra_segments; do
+        [ -n "$es_entry" ] || continue
+        IFS=$es_old_ifs
+        es_if=${es_entry%%:*}
+        es_rest=${es_entry#*:}
+        es_src=${es_rest%%:*}
+        if ! printf '%s %s\n' "$es_if" "$es_src" >> "$es_pending"; then
+            es_rc=1
+            break
+        fi
+        IFS=';'
+    done
+    IFS=$es_old_ifs
+    [ "$es_noglob" = 1 ] || set +f
+    if [ "$es_rc" != 0 ]; then
+        rm -f "$es_pending"
+        return "$es_rc"
+    fi
+    if ! mv -f "$es_pending" "$extra_state"; then
+        rm -f "$es_pending"
+        return 1
+    fi
 }
 
 owner_alive() {
-    [ "$(start_stamp "$owner" || true)" = "$stamp" ]
+    [ -n "${stamp:-}" ] && [ "$(start_stamp "$owner")" = "$stamp" ]
 }
 
 competing_proxy() {
-    [ -e /opt/var/run/routehub-redirect-tcp.active ] ||
-        iptables-save -t mangle | grep -q '^:STEALTHSURF_'
+    [ -e "$run/routehub-redirect-tcp.active" ] ||
+        { iptables-save -t mangle 2>/dev/null || true; iptables-save -t nat 2>/dev/null || true; } |
+        grep -q '^:STEALTHSURF_'
 }
 
-detach() {
-    while ipt -C PREROUTING -i "$interface" -s "$source" -j "$chain" 2>/dev/null; do
-        ipt -D PREROUTING -i "$interface" -s "$source" -j "$chain" || return 1
-    done
-    while input_rule -C 2>/dev/null; do
-        input_rule -D || return 1
-    done
+valid_cidr() {
+    vc_cidr=$1
+    vc_private_only=$2
+    awk -v src="$vc_cidr" -v priv="$vc_private_only" '
+        function ipv4(value,a,i,result) {
+            if (split(value,a,".")!=4) return -1
+            for (i=1; i<=4; i++) {
+                if (a[i]!~/^[0-9]+$/ || a[i]>255 || a[i]~/^0[0-9]/) return -1
+                result=result*256+a[i]
+            }
+            return result
+        }
+        BEGIN {
+            if (split(src,s,"/")!=2 || s[2]!~/^([89]|[12][0-9]|3[0-2])$/) exit 1
+            address=ipv4(s[1]); size=2^(32-s[2])
+            if (address<0 || address!=int(address/size)*size) exit 1
+            if (priv == "1") {
+                if (!((address>=167772160 && address+size<=184549376) ||
+                      (address>=2886729728 && address+size<=2887778304) ||
+                      (address>=3232235520 && address+size<=3232301056))) exit 1
+            }
+        }'
 }
 
-cleanup() {
-    detach || return 1
+valid_extra_segment_scope() {
+    ve_if=$1 ve_src=$2
+    valid_cidr "$ve_src" 1 || return 1
+    ip -4 -o addr show dev "$ve_if" | awk -v src="$ve_src" '
+        function ipv4(value,a,i,result) {
+            if (split(value,a,".")!=4) return -1
+            for (i=1; i<=4; i++) {
+                if (a[i]!~/^[0-9]+$/ || a[i]>255 || a[i]~/^0[0-9]/) return -1
+                result=result*256+a[i]
+            }
+            return result
+        }
+        BEGIN {
+            split(src,s,"/")
+            address=ipv4(s[1]); size=2^(32-s[2])
+        }
+        $3=="inet" && split($4,link,"/")==2 && link[2]~/^([89]|[12][0-9]|3[0-2])$/ {
+            host=ipv4(link[1])
+            if (host>=0) {
+                linkSize=2^(32-link[2]); start=int(host/linkSize)*linkSize
+                if (address>=start && address+size<=start+linkSize) ok=1
+            }
+        }
+        END {if (!ok) exit 1}'
+}
+
+valid_scope() {
+    printf '%s\n' "$interface" | grep -Eq '^[[:alnum:]_][[:alnum:]_.-]{0,14}$' || return 1
+    valid_cidr "$source" 0 || return 1
+    printf '%s\n' "$port" "$owner" | awk '!/^[1-9][0-9]*$/ {exit 1}' || return 1
+    [ "$port" -le 65535 ] && [ "$port" -ne 53 ] || return 1
+    ip -4 addr show dev "$interface" >/dev/null || return 1
+    [ -n "${extra_segments:-}" ] || return 0
+
+    vs_seen="|$interface|"
+    vs_noglob=0
+    case $- in *f*) vs_noglob=1 ;; esac
+    set -f
+    vs_old_ifs=$IFS
+    IFS=';'
+    vs_rc=0
+    for vs_entry in $extra_segments; do
+        [ -n "$vs_entry" ] || continue
+        IFS=$vs_old_ifs
+        case "$vs_entry" in
+            *:*) ;;
+            *) vs_rc=1; break ;;
+        esac
+        vs_if=${vs_entry%%:*}
+        vs_rest=${vs_entry#*:}
+        vs_src=${vs_rest%%:*}
+        if ! printf '%s\n' "$vs_if" | grep -Eq '^br([1-9]|[1-9][0-9])$'; then
+            vs_rc=1
+            break
+        fi
+        case "$vs_seen" in
+            *"|$vs_if|"*) vs_rc=1; break ;;
+        esac
+        vs_seen="${vs_seen}${vs_if}|"
+        if ! valid_extra_segment_scope "$vs_if" "$vs_src"; then
+            vs_rc=1
+            break
+        fi
+        IFS=';'
+    done
+    IFS=$vs_old_ifs
+    [ "$vs_noglob" = 1 ] || set +f
+    return "$vs_rc"
+}
+
+listener_bound_proto() {
+    lb_pid=$1 lb_proto=$2 lb_state=$3
+    lb_endpoint=$(printf '0100007F:%04X' "$port")
+    printf '%s\n' "$links" | awk -v endpoint="$lb_endpoint" -v want_state="$lb_state" '
+        FNR==NR {
+            if (match($0,/socket:\[[0-9]+\]$/)) owned[substr($0,RSTART+8,RLENGTH-9)]=1
+            next
+        }
+        $2==endpoint && $4==want_state && $10 in owned {seen=1}
+        END {if (!seen) exit 1}
+    ' - "$proc/$lb_pid/net/$lb_proto" 2>/dev/null
+}
+
+listener_ready() {
+    owner_alive || return 1
+    engine_owner=$(awk '{sub(/^.*\) /,""); if ($1!="Z") print $2}' "$proc/$1/stat" 2>/dev/null) || return 1
+    [ "$engine_owner" = "$owner" ] || return 1
+    links=$(ls -l "$proc/$1/fd" 2>/dev/null) || return 1
+    listener_bound_proto "$1" tcp 0A || return 1
+    listener_bound_proto "$1" udp 07 || return 1
+}
+
+route_ready() {
+    ip -4 route show table "$table" 2>/dev/null | grep -Eq '^local (default|0\.0\.0\.0/0) dev lo( |$)'
+}
+
+route_ensure() {
+    ip -4 route replace local 0.0.0.0/0 dev lo table "$table"
+}
+
+rule_ready() {
+    ip -4 rule show 2>/dev/null | grep -Eq "^$priority:.*fwmark $mark lookup $table( |$)"
+}
+
+rule_ensure() {
+    if ! rule_ready; then
+        ip -4 rule add pref "$priority" fwmark "$mark" lookup "$table" || return 1
+    fi
+}
+
+guard_allow_for() {
+    ga_op=$1 ga_if=$2 ga_src=$3
+    flt "$ga_op" "$guard" -i "$ga_if" -s "$ga_src" -m mark --mark "$mark" -j ACCEPT
+}
+
+guard_chain_ready() {
+    flt -S "$guard" >/dev/null 2>&1 || return 1
+    if flt -S "$guard" 2>/dev/null | grep -Eq ' -j DROP( |$)'; then
+        return 1
+    fi
+    guard_allow_for -C "$interface" "$source" >/dev/null 2>&1 || return 1
+    [ -n "${extra_segments:-}" ] || return 0
+    gc_noglob=0
+    case $- in *f*) gc_noglob=1 ;; esac
+    set -f
+    gc_old_ifs=$IFS
+    IFS=';'
+    gc_rc=0
+    for gc_entry in $extra_segments; do
+        [ -n "$gc_entry" ] || continue
+        IFS=$gc_old_ifs
+        gc_if=${gc_entry%%:*}
+        gc_rest=${gc_entry#*:}
+        gc_src=${gc_rest%%:*}
+        if ! guard_allow_for -C "$gc_if" "$gc_src" >/dev/null 2>&1; then
+            gc_rc=1
+            break
+        fi
+        IFS=';'
+    done
+    IFS=$gc_old_ifs
+    [ "$gc_noglob" = 1 ] || set +f
+    return "$gc_rc"
+}
+
+guard_anchored_first() {
+    input_rules=$(flt -S INPUT 2>/dev/null) || return 1
+    printf '%s\n' "$input_rules" | awk -v target="$guard" '
+        /^-A INPUT / {
+            idx++
+            if ($NF == target && $(NF-1) == "-j") {
+                hits++
+                if (idx == 1) top_hit = 1
+            }
+        }
+        END { exit !(hits == 1 && top_hit == 1) }
+    '
+}
+
+guard_ready() {
+    guard_chain_ready && guard_anchored_first
+}
+
+guard_detach_jumps() {
+    while flt -C INPUT -j "$guard" >/dev/null 2>&1; do
+        flt -D INPUT -j "$guard" || return 1
+    done
+    gd_rules=$(flt -S INPUT 2>/dev/null) || return 0
+    gd_noglob=0
+    case $- in *f*) gd_noglob=1 ;; esac
+    set -f
+    gd_old_ifs=$IFS
+    IFS='
+'
+    for gd_line in $gd_rules; do
+        case "$gd_line" in
+            "-A INPUT "*" -j $guard"|"-A INPUT "*" -j $guard "*|"-A INPUT -j $guard"|"-A INPUT -j $guard "*)
+                IFS=$gd_old_ifs
+                # shellcheck disable=SC2086
+                if ! flt -D INPUT ${gd_line#-A INPUT }; then
+                    [ "$gd_noglob" = 1 ] || set +f
+                    return 1
+                fi
+                IFS='
+'
+                ;;
+        esac
+    done
+    IFS=$gd_old_ifs
+    [ "$gd_noglob" = 1 ] || set +f
+}
+
+guard_ensure() {
+    if ! guard_chain_ready; then
+        if flt -S "$guard" >/dev/null 2>&1; then
+            flt -F "$guard" || return 1
+        else
+            flt -N "$guard" || return 1
+        fi
+        guard_allow_for -A "$interface" "$source" || return 1
+        if [ -n "${extra_segments:-}" ]; then
+            ge_noglob=0
+            case $- in *f*) ge_noglob=1 ;; esac
+            set -f
+            ge_old_ifs=$IFS
+            IFS=';'
+            ge_rc=0
+            for ge_entry in $extra_segments; do
+                [ -n "$ge_entry" ] || continue
+                IFS=$ge_old_ifs
+                ge_if=${ge_entry%%:*}
+                ge_rest=${ge_entry#*:}
+                ge_src=${ge_rest%%:*}
+                if ! guard_allow_for -A "$ge_if" "$ge_src"; then
+                    ge_rc=1
+                    break
+                fi
+                IFS=';'
+            done
+            IFS=$ge_old_ifs
+            [ "$ge_noglob" = 1 ] || set +f
+            [ "$ge_rc" = 0 ] || return "$ge_rc"
+        fi
+    fi
+    if ! guard_anchored_first; then
+        guard_detach_jumps || return 1
+        flt -I INPUT 1 -j "$guard" || return 1
+    fi
+}
+
+guard_detach() {
+    guard_detach_jumps || return 1
+    if flt -S "$guard" >/dev/null 2>&1; then
+        flt -F "$guard" || return 1
+        flt -X "$guard" || return 1
+    fi
+}
+
+tproxy_jump_for() {
+    tj_op=$1 tj_if=$2 tj_src=$3
+    shift 3
+    ipt "$tj_op" PREROUTING "$@" -i "$tj_if" -s "$tj_src" -j "$chain"
+}
+
+divert_jump_for() {
+    dj_op=$1 dj_if=$2 dj_src=$3
+    shift 3
+    ipt "$dj_op" PREROUTING "$@" -i "$dj_if" -s "$dj_src" -p tcp -m socket --transparent -j "$divert"
+}
+
+mangle_detach_jumps() {
+    md_rules=$(ipt -S PREROUTING 2>/dev/null) || return 0
+    md_noglob=0
+    case $- in *f*) md_noglob=1 ;; esac
+    set -f
+    md_old_ifs=$IFS
+    IFS='
+'
+    for md_line in $md_rules; do
+        case "$md_line" in
+            "-A PREROUTING "*" -j $chain"|"-A PREROUTING "*" -j $chain "*|"-A PREROUTING "*" -j $divert"|"-A PREROUTING "*" -j $divert "*)
+                IFS=$md_old_ifs
+                # shellcheck disable=SC2086
+                if ! ipt -D PREROUTING ${md_line#-A PREROUTING }; then
+                    [ "$md_noglob" = 1 ] || set +f
+                    return 1
+                fi
+                IFS='
+'
+                ;;
+        esac
+    done
+    IFS=$md_old_ifs
+    [ "$md_noglob" = 1 ] || set +f
+}
+
+mangle_detach() {
+    mangle_detach_jumps || return 1
+    if ipt -S "$divert" >/dev/null 2>&1; then
+        ipt -F "$divert" || return 1
+        ipt -X "$divert" || return 1
+    fi
     if ipt -S "$chain" >/dev/null 2>&1; then
         ipt -F "$chain" || return 1
         ipt -X "$chain" || return 1
     fi
-    if ip -4 rule show | grep -Eq "^$priority:.*fwmark $mark lookup $table( |$)"; then
-        ip -4 rule del pref "$priority" fwmark "$mark" lookup "$table" || return 1
-    fi
-    if ip -4 route show table "$table" 2>/dev/null | grep -q '^local default dev lo'; then
-        ip -4 route del local 0.0.0.0/0 dev lo table "$table" || return 1
-    fi
-    rm -f "$state"
+    rm -f "$divert_state"
 }
 
-attach() {
+divert_chain_ready() {
+    ipt -S "$divert" >/dev/null 2>&1 &&
+        ipt -C "$divert" -j MARK --set-xmark "$mark" >/dev/null 2>&1 &&
+        ipt -C "$divert" -j ACCEPT >/dev/null 2>&1
+}
+
+tproxy_chain_ready() {
+    ipt -S "$chain" >/dev/null 2>&1 &&
+        ipt -C "$chain" -m mark --mark "$zapret_mark" -j RETURN >/dev/null 2>&1 &&
+        ipt -C "$chain" -m mark --mark "$bypass_mark" -j RETURN >/dev/null 2>&1 &&
+        ipt -C "$chain" -p udp --dport 53 -j RETURN >/dev/null 2>&1 &&
+        ipt -C "$chain" -p tcp --dport 53 -j RETURN >/dev/null 2>&1 &&
+        ipt -C "$chain" -p tcp -j TPROXY --tproxy-mark "$mark" --on-ip 127.0.0.1 --on-port "$port" >/dev/null 2>&1 &&
+        ipt -C "$chain" -p udp -j TPROXY --tproxy-mark "$mark" --on-ip 127.0.0.1 --on-port "$port" >/dev/null 2>&1
+}
+
+mangle_jumps_ready() {
+    mj_need_divert=$1
+    tproxy_jump_for -C "$interface" "$source" >/dev/null 2>&1 || return 1
+    if [ "$mj_need_divert" = 1 ]; then
+        divert_jump_for -C "$interface" "$source" >/dev/null 2>&1 || return 1
+    fi
+    if [ -n "${extra_segments:-}" ]; then
+        mj_noglob=0
+        case $- in *f*) mj_noglob=1 ;; esac
+        set -f
+        mj_old_ifs=$IFS
+        IFS=';'
+        mj_rc=0
+        for mj_entry in $extra_segments; do
+            [ -n "$mj_entry" ] || continue
+            IFS=$mj_old_ifs
+            mj_if=${mj_entry%%:*}
+            mj_rest=${mj_entry#*:}
+            mj_src=${mj_rest%%:*}
+            if ! tproxy_jump_for -C "$mj_if" "$mj_src" >/dev/null 2>&1; then
+                mj_rc=1
+                break
+            fi
+            if [ "$mj_need_divert" = 1 ] && ! divert_jump_for -C "$mj_if" "$mj_src" >/dev/null 2>&1; then
+                mj_rc=1
+                break
+            fi
+            IFS=';'
+        done
+        IFS=$mj_old_ifs
+        [ "$mj_noglob" = 1 ] || set +f
+        [ "$mj_rc" = 0 ] || return "$mj_rc"
+    fi
+    if [ "$mj_need_divert" = 1 ]; then
+        pre_rules=$(ipt -S PREROUTING 2>/dev/null) || return 1
+        printf '%s\n' "$pre_rules" | awk -v div="$divert" -v tp="$chain" '
+            /^-A PREROUTING / {
+                idx++
+                if ($NF == div && $(NF-1) == "-j") last_div = idx
+                if ($NF == tp && $(NF-1) == "-j" && first_tp == 0) first_tp = idx
+            }
+            END { exit !(last_div > 0 && first_tp > 0 && last_div < first_tp) }
+        ' || return 1
+    fi
+}
+
+mangle_ready() {
+    tproxy_chain_ready || return 1
+    mr_need_divert=$(cat "$divert_state" 2>/dev/null || printf '0')
+    if [ "$mr_need_divert" = 1 ]; then
+        divert_chain_ready || return 1
+    fi
+    mangle_jumps_ready "$mr_need_divert"
+}
+
+mangle_attach() {
     if competing_proxy; then
-        detach
-        echo 'RouteHub: обнаружены активные правила StealthSurf' >&2
+        mangle_detach || true
+        echo 'RouteHub: обнаружены активные правила StealthSurf или TCP REDIRECT' >&2
         return 1
     fi
-    # TPROXY preserves the destination address and port. Keenetic's default
-    # INPUT policy otherwise drops traffic diverted to the transparent socket.
-    if ! input_rule -C 2>/dev/null; then
-        input_rule -I
-    fi
-    if ipt -C PREROUTING -i "$interface" -s "$source" -j "$chain" 2>/dev/null; then
+    if mangle_ready; then
         return 0
     fi
-    if ipt -S "$chain" >/dev/null 2>&1; then
-        ipt -F "$chain"
-    else
-        ipt -N "$chain"
-    fi
+    mangle_detach || return 1
+
+    ipt -N "$chain" || return 1
     if ! ipt -A "$chain" -m addrtype --dst-type LOCAL -j RETURN 2>/dev/null; then
-        local_routes=$(ip -4 route show table local)
+        local_routes=$(ip -4 route show table local) || return 1
         printf '%s\n' "$local_routes" | awk '$1 == "local" || $1 == "broadcast" {print $2}' |
             while IFS= read -r address; do
                 ipt -A "$chain" -d "$address" -j RETURN || exit 1
-            done
+            done || return 1
     fi
     for address in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/3; do
-        ipt -A "$chain" -d "$address" -j RETURN
+        ipt -A "$chain" -d "$address" -j RETURN || return 1
     done
-    ipt -A "$chain" -p udp --dport 53 -j RETURN
-    ipt -A "$chain" -p tcp --dport 53 -j RETURN
+    ipt -A "$chain" -m mark --mark "$zapret_mark" -j RETURN || return 1
+    ipt -A "$chain" -m mark --mark "$bypass_mark" -j RETURN || return 1
+    ipt -A "$chain" -p udp --dport 53 -j RETURN || return 1
+    ipt -A "$chain" -p tcp --dport 53 -j RETURN || return 1
     for transport in tcp udp; do
-        ipt -A "$chain" -p "$transport" -j TPROXY --tproxy-mark "$mark" --on-ip 127.0.0.1 --on-port "$port"
+        ipt -A "$chain" -p "$transport" -j TPROXY --tproxy-mark "$mark" --on-ip 127.0.0.1 --on-port "$port" || return 1
     done
-    ipt -I PREROUTING 1 -i "$interface" -s "$source" -j "$chain"
+
+    if [ -n "${extra_segments:-}" ]; then
+        mt_noglob=0
+        case $- in *f*) mt_noglob=1 ;; esac
+        set -f
+        mt_old_ifs=$IFS
+        IFS=';'
+        mt_rc=0
+        for mt_entry in $extra_segments; do
+            [ -n "$mt_entry" ] || continue
+            IFS=$mt_old_ifs
+            mt_if=${mt_entry%%:*}
+            mt_rest=${mt_entry#*:}
+            mt_src=${mt_rest%%:*}
+            if ! tproxy_jump_for -I "$mt_if" "$mt_src" 1; then
+                mt_rc=1
+                break
+            fi
+            IFS=';'
+        done
+        IFS=$mt_old_ifs
+        [ "$mt_noglob" = 1 ] || set +f
+        [ "$mt_rc" = 0 ] || return "$mt_rc"
+    fi
+    tproxy_jump_for -I "$interface" "$source" 1 || return 1
+
+    # Attach RH_TPROXY_DIVERT ahead of RH_TPROXY when -m socket --transparent is supported.
+    divert_ok=0
+    if ipt -N "$divert" 2>/dev/null &&
+        ipt -A "$divert" -j MARK --set-xmark "$mark" 2>/dev/null &&
+        ipt -A "$divert" -j ACCEPT 2>/dev/null; then
+        divert_ok=1
+        if [ -n "${extra_segments:-}" ]; then
+            md_noglob=0
+            case $- in *f*) md_noglob=1 ;; esac
+            set -f
+            md_old_ifs=$IFS
+            IFS=';'
+            for md_entry in $extra_segments; do
+                [ -n "$md_entry" ] || continue
+                IFS=$md_old_ifs
+                md_if=${md_entry%%:*}
+                md_rest=${md_entry#*:}
+                md_src=${md_rest%%:*}
+                if ! divert_jump_for -I "$md_if" "$md_src" 1 2>/dev/null; then
+                    divert_ok=0
+                    break
+                fi
+                IFS=';'
+            done
+            IFS=$md_old_ifs
+            [ "$md_noglob" = 1 ] || set +f
+        fi
+        if [ "$divert_ok" = 1 ] && ! divert_jump_for -I "$interface" "$source" 1 2>/dev/null; then
+            divert_ok=0
+        fi
+    fi
+    if [ "$divert_ok" = 1 ]; then
+        printf '1\n' > "$divert_state"
+    else
+        # Clean up partial divert chain/jumps if xt_socket --transparent is unavailable.
+        md_rules=$(ipt -S PREROUTING 2>/dev/null || true)
+        md_noglob=0
+        case $- in *f*) md_noglob=1 ;; esac
+        set -f
+        md_old_ifs=$IFS
+        IFS='
+'
+        for md_line in $md_rules; do
+            case "$md_line" in
+                "-A PREROUTING "*" -j $divert"|"-A PREROUTING "*" -j $divert "*)
+                    IFS=$md_old_ifs
+                    # shellcheck disable=SC2086
+                    ipt -D PREROUTING ${md_line#-A PREROUTING } 2>/dev/null || true
+                    IFS='
+'
+                    ;;
+            esac
+        done
+        IFS=$md_old_ifs
+        [ "$md_noglob" = 1 ] || set +f
+        if ipt -S "$divert" >/dev/null 2>&1; then
+            ipt -F "$divert" 2>/dev/null || true
+            ipt -X "$divert" 2>/dev/null || true
+        fi
+        printf '0\n' > "$divert_state"
+    fi
+}
+
+flush_udp443_conntrack() {
+    command -v conntrack >/dev/null 2>&1 || return 0
+    conntrack -D -f ipv4 -p udp --orig-src "$source" --orig-port-dst 443 >/dev/null 2>&1 || true
+    [ -n "${extra_segments:-}" ] || return 0
+    fc_noglob=0
+    case $- in *f*) fc_noglob=1 ;; esac
+    set -f
+    fc_old_ifs=$IFS
+    IFS=';'
+    for fc_entry in $extra_segments; do
+        [ -n "$fc_entry" ] || continue
+        IFS=$fc_old_ifs
+        fc_rest=${fc_entry#*:}
+        fc_src=${fc_rest%%:*}
+        conntrack -D -f ipv4 -p udp --orig-src "$fc_src" --orig-port-dst 443 >/dev/null 2>&1 || true
+        IFS=';'
+    done
+    IFS=$fc_old_ifs
+    [ "$fc_noglob" = 1 ] || set +f
+}
+
+cleanup() {
+    mangle_detach || return 1
+    guard_detach || return 1
+    while ip -4 rule show 2>/dev/null | grep -Eq "^$priority:.*fwmark $mark lookup $table( |$)"; do
+        ip -4 rule del pref "$priority" fwmark "$mark" lookup "$table" || return 1
+    done
+    if ip -4 route show table "$table" 2>/dev/null | grep -Eq '^local (default|0\.0\.0\.0/0) dev lo( |$)'; then
+        ip -4 route del local 0.0.0.0/0 dev lo table "$table" || return 1
+    fi
+    rm -f "$state" "$extra_state" "$divert_state"
+}
+
+layers_base_ready() {
+    route_ready && rule_ready && guard_ready
+}
+
+layers_base_ensure() {
+    route_ensure || return 1
+    rule_ensure || return 1
+    guard_ensure || return 1
 }
 
 probe_tproxy_kernel() {
-    tproxy_proc=${ROUTEHUB_TPROXY_PROC:-/proc}
+    tproxy_proc=${ROUTEHUB_TPROXY_PROC:-$proc}
     tproxy_modules=${ROUTEHUB_TPROXY_MODULES:-/lib/modules/$(uname -r 2>/dev/null || echo unknown)}
     xt_tproxy=false
     xt_socket=false
+    ip_rule=false
     if [ -r "$tproxy_proc/net/ip_tables_targets" ] && grep -qx TPROXY "$tproxy_proc/net/ip_tables_targets" 2>/dev/null; then
         xt_tproxy=true
     elif command -v lsmod >/dev/null 2>&1 && lsmod 2>/dev/null | grep -Eq '^xt_TPROXY([[:space:]]|$)'; then
@@ -110,21 +669,63 @@ probe_tproxy_kernel() {
     elif [ -d "$tproxy_modules" ] && find "$tproxy_modules" -maxdepth 6 -name 'xt_socket.ko*' 2>/dev/null | grep -q .; then
         xt_socket=true
     fi
-    if [ "$xt_tproxy" = true ] && [ "$xt_socket" = true ]; then
+    if command -v ip >/dev/null 2>&1 && ip -4 rule show >/dev/null 2>&1; then
+        ip_ver=$(ip -V 2>&1 || true)
+        ip_bin=$(command -v ip 2>/dev/null || true)
+        ip_real=$(readlink -f "$ip_bin" 2>/dev/null || readlink "$ip_bin" 2>/dev/null || printf '%s' "$ip_bin")
+        case "$ip_ver|$ip_real" in
+            *BusyBox*|*busybox*) ip_rule=false ;;
+            *) ip_rule=true ;;
+        esac
+    elif [ "$(uname -s 2>/dev/null || true)" != Linux ] &&
+        [ -z "${ROUTEHUB_TRANSPARENT_PATH:-}" ] &&
+        [ -n "${ROUTEHUB_TPROXY_PROC:-}" ]; then
+        # Non-Linux unit tests mocking only /proc without a mock PATH.
+        ip_rule=true
+    fi
+    if [ "$xt_tproxy" = true ] && [ "$xt_socket" = true ] && [ "$ip_rule" = true ]; then
         supported=true
-        detail="Модули ядра xt_TPROXY и xt_socket доступны"
-    elif [ "$xt_tproxy" = false ] && [ "$xt_socket" = false ]; then
-        supported=false
-        detail="В ядре отсутствуют xt_TPROXY и xt_socket"
-    elif [ "$xt_tproxy" = false ]; then
-        supported=false
-        detail="В ядре отсутствует цель xt_TPROXY"
+        detail="Модули ядра xt_TPROXY, xt_socket и iproute2 (ip rule) доступны"
     else
         supported=false
-        detail="В ядре отсутствует модуль совпадений xt_socket"
+        missing=
+        if [ "$xt_tproxy" = false ]; then missing="xt_TPROXY"; fi
+        if [ "$xt_socket" = false ]; then
+            if [ -n "$missing" ]; then missing="$missing, xt_socket"; else missing="xt_socket"; fi
+        fi
+        if [ "$ip_rule" = false ]; then
+            if [ -n "$missing" ]; then missing="$missing, ip-full (ip rule)"; else missing="ip-full (ip rule)"; fi
+        fi
+        detail="Отсутствуют необходимые компоненты TPROXY: $missing"
     fi
-    printf '{"supported":%s,"xtTproxy":%s,"xtSocket":%s,"detail":"%s"}\n' \
-        "$supported" "$xt_tproxy" "$xt_socket" "$detail"
+    printf '{"supported":%s,"xtTproxy":%s,"xtSocket":%s,"ipRule":%s,"detail":"%s"}\n' \
+        "$supported" "$xt_tproxy" "$xt_socket" "$ip_rule" "$detail"
+}
+
+status_report() {
+    if [ ! -s "$state" ] || ! read_state || ! owner_alive; then
+        printf 'inactive\n'
+        return 0
+    fi
+    case "$phase" in
+        active)
+            if layers_base_ready && mangle_ready; then
+                printf 'active\n'
+            else
+                printf 'degraded\n'
+            fi
+            ;;
+        pending)
+            if layers_base_ready; then
+                printf 'inactive\n'
+            else
+                printf 'degraded\n'
+            fi
+            ;;
+        *)
+            printf 'inactive\n'
+            ;;
+    esac
 }
 
 action=${1:-}
@@ -132,24 +733,43 @@ if [ "$action" = probe ]; then
     probe_tproxy_kernel
     exit 0
 fi
+if [ "$action" = status ]; then
+    status_report
+    exit 0
+fi
 if [ "$action" = watch ]; then
     [ -s "$state" ] || exit 0
     gen=${2:-}
+    watch_interval=${ROUTEHUB_TRANSPARENT_WATCH_INTERVAL:-1}
     while [ -s "$state" ] && read_state && [ "${generation:-}" = "$gen" ]; do
         if ! owner_alive; then
             if "$0" stop-if "$owner" "$stamp" "$gen"; then exit 0; fi
+        else
+            if [ "$phase" = active ]; then
+                if ! layers_base_ready || ! mangle_ready; then
+                    "$0" refresh >/dev/null 2>&1 || true
+                fi
+            elif [ "$phase" = pending ] || [ "$phase" = inactive ]; then
+                if ! layers_base_ready; then
+                    "$0" refresh >/dev/null 2>&1 || true
+                fi
+            fi
         fi
-        sleep 1
+        sleep "$watch_interval"
     done
     exit 0
 fi
 
 case "$action" in
-    start|stop|stop-if|refresh) ;;
-    *) echo 'usage: routehub-transparent start INTERFACE CIDR PORT PID | stop | refresh | probe' >&2; exit 2 ;;
+    prepare|activate|deactivate|start|stop|stop-if|refresh) ;;
+    *) echo 'usage: routehub-transparent prepare INTERFACE CIDR PORT PID | activate XRAY_PID | deactivate | start INTERFACE CIDR PORT PID | stop | refresh | status | probe' >&2; exit 2 ;;
 esac
-[ "$action" = start ] || [ -s "$state" ] || exit 0
-mkdir -p /opt/var/run
+case "$action" in
+    prepare|start) ;;
+    *) [ -s "$state" ] || exit 0 ;;
+esac
+
+mkdir -p "$run"
 attempt=0
 until mkdir "$lock" 2>/dev/null; do
     attempt=$((attempt + 1))
@@ -160,42 +780,74 @@ trap 'rmdir "$lock"' EXIT
 trap 'exit 1' INT TERM
 
 case "$action" in
-    start)
+    prepare|start)
         [ "$#" -eq 5 ] && [ ! -e "$state" ]
         interface=$2 source=$3 port=$4 owner=$5
-        printf '%s\n' "$interface" | grep -Eq '^[[:alnum:]_][[:alnum:]_.-]{0,14}$'
-        printf '%s\n' "$source" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$'
-        printf '%s\n' "$port" "$owner" | awk '!/^[1-9][0-9]*$/ {exit 1}'
-        [ "$port" -le 65535 ]
+        valid_scope
         stamp=$(start_stamp "$owner")
         [ -n "$stamp" ]
-        ip -4 addr show dev "$interface" >/dev/null
-        if competing_proxy || ipt -S "$chain" >/dev/null 2>&1 ||
-            ip -4 rule show | grep -Eq "^$priority:|fwmark 0x52000|lookup $table( |$)" ||
+        if competing_proxy ||
+            ipt -S "$chain" >/dev/null 2>&1 ||
+            ipt -S "$divert" >/dev/null 2>&1 ||
+            flt -S "$guard" >/dev/null 2>&1 ||
+            ip -4 rule show 2>/dev/null | grep -Eq "^$priority:|fwmark 0x52000|lookup $table( |$)" ||
             { ip -4 route show table "$table" 2>/dev/null || true; } | grep -q .; then
             echo 'RouteHub: конфликт перехвата, таблицы или метки' >&2
             exit 1
         fi
-        umask 077
-        pending=$(mktemp /opt/var/run/.routehub-transparent.XXXXXX)
+        pending=$(mktemp "$run/.routehub-transparent.XXXXXX")
         generation=${pending##*.}
-        trap 'rm -f "$pending"; rmdir "$lock"' EXIT
-        printf '%s %s %s %s %s %s\n' "$interface" "$source" "$port" "$owner" "$stamp" "$generation" > "$pending"
-        mv -f "$pending" "$state"
-        trap '[ ! -s "$state" ] || cleanup; rmdir "$lock"' EXIT
-        ip -4 route add local 0.0.0.0/0 dev lo table "$table"
-        ip -4 rule add pref "$priority" fwmark "$mark" lookup "$table"
-        attach
+        rm -f "$pending"
+        phase=pending
+        if [ "$action" = start ]; then
+            phase=active
+        fi
+        trap 'if [ -s "$state" ]; then cleanup || true; fi; rmdir "$lock"' EXIT
+        write_extra_state
+        write_state "$phase"
+        layers_base_ensure
+        if [ "$action" = start ]; then
+            mangle_attach
+            flush_udp443_conntrack
+        fi
         "$0" watch "$generation" >/dev/null 2>&1 </dev/null 9>&- &
         trap 'rmdir "$lock"' EXIT
+        ;;
+    activate)
+        [ "$#" -eq 2 ] && printf '%s\n' "$2" | grep -Eq '^[1-9][0-9]*$'
+        [ -s "$state" ] || exit 1
+        read_state
+        { [ "$phase" = pending ] || [ "$phase" = inactive ]; } && listener_ready "$2"
+        layers_base_ensure
+        if ! mangle_attach; then
+            mangle_detach || true
+            exit 1
+        fi
+        flush_udp443_conntrack
+        if ! write_state active; then
+            mangle_detach || true
+            exit 1
+        fi
+        ;;
+    deactivate)
+        [ -s "$state" ] || exit 0
+        read_state
+        mangle_detach
+        write_state inactive
         ;;
     refresh)
         [ -s "$state" ] || exit 0
         read_state
-        if owner_alive; then
-            attach
-        else
+        if ! owner_alive; then
             cleanup
+            exit 0
+        fi
+        layers_base_ensure
+        if [ "$phase" = active ]; then
+            if ! mangle_attach; then
+                mangle_detach || true
+                exit 1
+            fi
         fi
         ;;
     stop|stop-if)

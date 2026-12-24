@@ -16,18 +16,32 @@ trial_state_file=$state_dir/trial-child
 args_file=${ROUTEHUB_ZAPRET_ARGS:-$etc_dir/zapret.args}
 queue_file=$proc_dir/net/netfilter/nfnetlink_queue
 chain=RH_ZAPRET_OUT
+in_chain=RH_ZAPRET_IN
 outbound_mark=0x51000/0xff000
+connmark_mask=0xff000
 diagnostic_mark=0x100000/0x100000
 trial_mark=0x02100000/0x02100000
 loop_mark=0x40000000
 trial_timeout=${ROUTEHUB_ZAPRET_TRIAL_TIMEOUT:-60}
 window=15
+reply_window=6
 queue_rate=512/second
 queue_burst=128
+log_max_bytes=65536
 
 fail() {
     printf '%s\n' "$*" >&2
     return 1
+}
+
+resolve_default_binary() {
+    if [ -z "$binary" ] || [ "$binary" = "/opt/usr/bin/nfqws2" ]; then
+        if [ -x "$helper_dir/zapret2/bin/nfqws2" ]; then
+            binary="$helper_dir/zapret2/bin/nfqws2"
+        else
+            binary="/opt/usr/bin/nfqws2"
+        fi
+    fi
 }
 
 load_config() {
@@ -36,25 +50,33 @@ load_config() {
     ipv6=0
     queue=314
     voice_ports=
-    binary=/opt/usr/bin/nfqws2
-    [ -f "$etc_dir/zapret.conf" ] || return 0
-    while IFS= read -r line || [ -n "$line" ]; do
-        case "$line" in
-            ''|'#'*) continue ;;
-            *=*) key=${line%%=*}; value=${line#*=} ;;
-            *) fail "Invalid zapret.conf entry" || return 1 ;;
-        esac
-        case "$key" in
-            ENABLED) enabled=$value ;;
-            IPV6) ipv6=$value ;;
-            QUEUE) queue=$value ;;
-            UDP_VOICE_PORTS) voice_ports=$value ;;
-            NFQWS) binary=$value ;;
-            *) fail "Unknown zapret.conf key: $key" || return 1 ;;
-        esac
-    done < "$etc_dir/zapret.conf"
+    reply_hook=1
+    binary=
+    if [ -f "$etc_dir/zapret.conf" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+                ''|'#'*) continue ;;
+                *=*) key=${line%%=*}; value=${line#*=} ;;
+                *) fail "Invalid zapret.conf entry" || return 1 ;;
+            esac
+            case "$key" in
+                ENABLED) enabled=$value ;;
+                IPV6) ipv6=$value ;;
+                QUEUE) queue=$value ;;
+                UDP_VOICE_PORTS) voice_ports=$value ;;
+                REPLY_HOOK) reply_hook=$value ;;
+                NFQWS) binary=$value ;;
+                *) fail "Unknown zapret.conf key: $key" || return 1 ;;
+            esac
+        done < "$etc_dir/zapret.conf"
+    fi
 
-    case "$enabled:$ipv6" in 0:0|0:1|1:0|1:1) ;; *) fail "ENABLED and IPV6 must be 0 or 1" || return 1 ;; esac
+    resolve_default_binary
+
+    case "$enabled:$ipv6:$reply_hook" in
+        0:0:0|0:0:1|0:1:0|0:1:1|1:0:0|1:0:1|1:1:0|1:1:1) ;;
+        *) fail "ENABLED, IPV6 and REPLY_HOOK must be 0 or 1" || return 1 ;;
+    esac
     case "$queue" in ''|*[!0-9]*) fail "Invalid NFQUEUE number" || return 1 ;; esac
     [ "${#queue}" -le 5 ] && [ "$queue" -le 65535 ] || { fail "Invalid NFQUEUE number"; return 1; }
     # Use decimal notation consistently in argv, rules and the /proc queue listing.
@@ -71,8 +93,53 @@ load_config() {
     fi
 }
 
+valid_csv_tokens() {
+    local csv="$1" allowed="$2"
+    printf '%s\n' "$csv" | awk -F, -v re="^($allowed)$" '
+        NF == 0 { exit 1 }
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i !~ re) exit 1
+            }
+        }'
+}
+
+valid_bounded_range() {
+    local val="$1" max_n="$2"
+    printf '%s\n' "$val" | awk -v max="$max_n" '
+        $0 == "x" { ok = 1; exit 0 }
+        /^[<-][nds][1-9][0-9]*$/ {
+            n = substr($0, 3) + 0
+            if (n >= 1 && n <= max) { ok = 1; exit 0 }
+        }
+        /^[nds][1-9][0-9]*[<-][nds][1-9][0-9]*$/ {
+            split($0, p, /[<-]/)
+            lo = substr(p[1], 2) + 0
+            hi = substr(p[2], 2) + 0
+            if (lo >= 1 && hi >= lo && hi <= max) { ok = 1; exit 0 }
+        }
+        END { exit !ok }'
+}
+
+trim_log() {
+    local log_file="$state_dir/nfqws2.log" size tmp_log
+    [ -f "$log_file" ] && [ ! -L "$log_file" ] || return 0
+    size=$(wc -c < "$log_file" 2>/dev/null | tr -d ' \t\r\n' || printf '0')
+    case "$size" in ''|*[!0-9]*) size=0 ;; esac
+    [ "$size" -gt "$log_max_bytes" ] || return 0
+    tmp_log="$state_dir/.nfqws2.log.trim.$$"
+    if tail -c "$log_max_bytes" "$log_file" > "$tmp_log" 2>/dev/null; then
+        # nfqws2 opens the log with O_APPEND (>>), so truncating in place keeps
+        # the same inode without creating sparse holes.
+        cat "$tmp_log" > "$log_file" 2>/dev/null || true
+    fi
+    rm -f "$tmp_log"
+}
+
 profile_command() {
-    local mode="$1" target_queue="${2:-$queue}" line strategy=0 hostlist=0 service_port=0 layer7=0 payload=0
+    local mode="$1" target_queue="${2:-$queue}" log_name="${3:-nfqws2.log}"
+    local line strategy=0 hostlist=0 any_hostlist=0 service_port=0 layer7=0 payload=0 voice_l7=0
+    local has_in_range=0 has_out_range=0 log_path
     set -- "--qnum=$target_queue" "--fwmark=$loop_mark"
     [ -r "$args_file" ] || { fail "Missing zapret.args"; return 1; }
     while IFS= read -r line || [ -n "$line" ]; do
@@ -81,29 +148,73 @@ profile_command() {
             --q*|--fw*|--pi*|--da*|--dry*|--int*|--vers*|--he*)
                 fail "zapret.args contains a service-managed argument"; return 1 ;;
             --lua-desync=*) strategy=1 ;;
+            --new) ;;
             --[a-z]*) ;;
             *) fail "Use one nfqws2 argument per line in zapret.args"; return 1 ;;
         esac
         if [ "$queue_mode" = userspace ]; then
             case "$line" in
                 --new)
-                    hostlist=0 service_port=0 layer7=0 payload=0 ;;
+                    hostlist=0 service_port=0 layer7=0 payload=0 voice_l7=0
+                    has_in_range=0 has_out_range=0 ;;
                 --hostlist-domains=?*)
-                    hostlist=1 ;;
-                --filter-tcp=443|--filter-udp=443)
+                    hostlist=1 any_hostlist=1 ;;
+                --blob=?*|--lua-init=?*|--filter-l3=?*|--filter-mark=?*) ;;
+                --filter-tcp=80|--filter-tcp=443|--filter-tcp=80,443|--filter-tcp=443,80|\
+                --filter-tcp=2053,2083,2087,2096,8443|--filter-tcp=443,2053,2083,2087,2096,8443|\
+                --filter-tcp=80,443,2053,2083,2087,2096,8443)
                     service_port=1 ;;
-                --filter-l7=tls|--filter-l7=quic|--filter-l7=tls,quic|--filter-l7=quic,tls)
-                    layer7=1 ;;
-                --payload=tls_client_hello|--payload=quic_initial|--payload=tls_client_hello,quic_initial|--payload=quic_initial,tls_client_hello)
-                    payload=1 ;;
+                --filter-udp=443|--filter-udp=19294-19344,50000-50100|\
+                --filter-udp=443,19294-19344,50000-50100|--filter-udp=3478|\
+                --filter-udp=3478,19294-19344,50000-50100|--filter-udp=19294-19344|\
+                --filter-udp=50000-50100)
+                    service_port=1 ;;
+                --filter-l7=?*)
+                    if valid_csv_tokens "${line#--filter-l7=}" "http|tls|quic|stun|discord"; then
+                        layer7=1
+                        case ",${line#--filter-l7=}," in
+                            *,stun,*|*,discord,*) voice_l7=1 ;;
+                        esac
+                    else
+                        fail "Unsupported rule in managed compatibility mode"; return 1
+                    fi ;;
+                --payload=?*)
+                    if valid_csv_tokens "${line#--payload=}" "http_req|tls_client_hello|quic_initial|stun|discord_ip_discovery"; then
+                        payload=1
+                    else
+                        fail "Unsupported rule in managed compatibility mode"; return 1
+                    fi ;;
+                --in-range=?*)
+                    if valid_bounded_range "${line#--in-range=}" "$window"; then
+                        has_in_range=1
+                    else
+                        fail "Unsupported in-range in managed compatibility mode"; return 1
+                    fi ;;
+                --out-range=?*)
+                    if valid_bounded_range "${line#--out-range=}" "$window"; then
+                        has_out_range=1
+                    else
+                        fail "Unsupported out-range in managed compatibility mode"; return 1
+                    fi ;;
                 --filter-tcp=*|--filter-udp=*|--filter-l7=*|--payload=*|--in-range=*|--out-range=*)
                     fail "Unsupported rule in managed compatibility mode"; return 1 ;;
                 --lua-desync=*)
-                    [ "$hostlist:$service_port:$layer7:$payload" = 1:1:1:1 ] ||
-                        { fail "Managed compatibility mode requires HTTPS/QUIC host and payload filters"; return 1; }
-                    # These counters are maintained by nfqws2, independently
-                    # of the kernel conntrack accounting sysctl.
-                    set -- "$@" "--in-range=x" "--out-range=-n$window" ;;
+                    if [ "$voice_l7" -eq 1 ]; then
+                        [ "$service_port:$layer7:$payload" = 1:1:1 ] ||
+                            { fail "Managed compatibility mode requires port, L7 and payload filters"; return 1; }
+                    else
+                        [ "$hostlist" -eq 1 ] || [ "$any_hostlist" -eq 1 ] ||
+                            { fail "Managed compatibility mode requires hostlist-domains for HTTP/TLS/QUIC blocks"; return 1; }
+                        [ "$service_port:$layer7:$payload" = 1:1:1 ] ||
+                            { fail "Managed compatibility mode requires port, L7 and payload filters"; return 1; }
+                    fi
+                    # Keep userspace packet counters bounded when kernel accounting is absent.
+                    if [ "$has_in_range" -eq 0 ]; then
+                        set -- "$@" "--in-range=x"
+                    fi
+                    if [ "$has_out_range" -eq 0 ]; then
+                        set -- "$@" "--out-range=-n$window"
+                    fi ;;
             esac
         fi
         set -- "$@" "$line"
@@ -114,8 +225,12 @@ profile_command() {
         "$binary" --dry-run "$@"
         return $?
     fi
-    rm -f "$state_dir/nfqws2.log"
-    "$binary" "$@" </dev/null >/dev/null 2>&1 9>&- &
+    log_path="$state_dir/$log_name"
+    [ ! -L "$log_path" ] || rm -f "$log_path"
+    if [ "$log_name" = "nfqws2.log" ]; then
+        trim_log
+    fi
+    "$binary" "$@" </dev/null >>"$log_path" 2>&1 9>&- &
     child_pid=$!
 }
 
@@ -164,17 +279,66 @@ read_counters_chain() {
     "$tool" -t mangle -n -v -x --line-numbers -L "$chain" 2>/dev/null
 }
 
+detach_reply_chain() {
+    local tool="$1"
+    command -v "$tool" >/dev/null 2>&1 || return 0
+    firewall "$tool" -S "$in_chain" >/dev/null 2>&1 || return 0
+    while firewall "$tool" -C INPUT -m connmark --mark "$outbound_mark" -j "$in_chain" 2>/dev/null; do
+        firewall "$tool" -D INPUT -m connmark --mark "$outbound_mark" -j "$in_chain" || return 1
+    done
+    firewall "$tool" -F "$in_chain" && firewall "$tool" -X "$in_chain"
+}
+
+attach_reply_chain() {
+    local tool="$1"
+    if [ "${reply_hook:-1}" != 1 ] || [ "$active_mode" != connbytes ]; then
+        detach_reply_chain "$tool" >/dev/null 2>&1 || true
+        return 0
+    fi
+    if ! firewall "$tool" -S "$in_chain" >/dev/null 2>&1; then
+        firewall "$tool" -N "$in_chain" 2>/dev/null || return 0
+    fi
+    if ! firewall "$tool" -C "$in_chain" -p tcp -m multiport --sports 80,443 \
+        -m connbytes --connbytes-dir reply --connbytes-mode packets --connbytes "1:$reply_window" \
+        -j NFQUEUE --queue-num "$active_queue" --queue-bypass 2>/dev/null; then
+        if ! firewall "$tool" -A "$in_chain" -p tcp -m multiport --sports 80,443 \
+            -m connbytes --connbytes-dir reply --connbytes-mode packets --connbytes "1:$reply_window" \
+            -j NFQUEUE --queue-num "$active_queue" --queue-bypass 2>/dev/null; then
+            detach_reply_chain "$tool" >/dev/null 2>&1 || true
+            return 0
+        fi
+    fi
+    if ! firewall "$tool" -C INPUT -m connmark --mark "$outbound_mark" -j "$in_chain" 2>/dev/null; then
+        if ! firewall "$tool" -A INPUT -m connmark --mark "$outbound_mark" -j "$in_chain" 2>/dev/null; then
+            detach_reply_chain "$tool" >/dev/null 2>&1 || true
+            return 0
+        fi
+    fi
+}
+
 attach() {
-    local tool="$1" protocol port
+    local tool="$1" protocol port cm_pos=1 connmark_ok=0
     if ! firewall "$tool" -S "$chain" >/dev/null 2>&1; then
         firewall "$tool" -N "$chain" || return 1
     fi
-    if [ "$tool" = iptables ] && ! diagnostic_rule -C >/dev/null 2>&1; then
-        diagnostic_rule -I 1 || return 1
+    if [ "$tool" = iptables ]; then
+        if ! diagnostic_rule -C >/dev/null 2>&1; then
+            diagnostic_rule -I 1 || return 1
+        fi
+        cm_pos=2
+    fi
+
+    # Critic H2: Save only RouteHub's 0xff000 mark bits to conntrack for bounded reply hook.
+    if [ "${reply_hook:-1}" = 1 ] && [ "$active_mode" = connbytes ]; then
+        if firewall "$tool" -C "$chain" -j CONNMARK --save-mark --nfmask "$connmark_mask" --ctmask "$connmark_mask" 2>/dev/null; then
+            connmark_ok=1
+        elif firewall "$tool" -I "$chain" "$cm_pos" -j CONNMARK --save-mark --nfmask "$connmark_mask" --ctmask "$connmark_mask" 2>/dev/null; then
+            connmark_ok=1
+        fi
     fi
 
     for protocol in tcp udp; do
-        if [ "$protocol:$active_mode" = tcp:connbytes ]; then set -- 80 443; else set -- 443; fi
+        if [ "$protocol" = tcp ]; then set -- 80 443; else set -- 443; fi
         for port; do
             add_queue_rule "$tool" "$protocol" "$port" || return 1
         done
@@ -184,7 +348,13 @@ attach() {
     fi
 
     firewall "$tool" -C OUTPUT -m mark --mark "$outbound_mark" -j "$chain" 2>/dev/null ||
-        firewall "$tool" -A OUTPUT -m mark --mark "$outbound_mark" -j "$chain"
+        firewall "$tool" -A OUTPUT -m mark --mark "$outbound_mark" -j "$chain" || return 1
+
+    if [ "$connmark_ok" -eq 1 ]; then
+        attach_reply_chain "$tool"
+    else
+        detach_reply_chain "$tool" >/dev/null 2>&1 || true
+    fi
 }
 
 diagnostic_rule() {
@@ -220,16 +390,28 @@ diagnostic_status() {
     printf 'running queue=%s packets=%s\n' "$active_queue" "$packets"
 }
 
+read_reply_chain_active() {
+    local tool="$1" out rc=0
+    out=$("$tool" -w 1 -t mangle -S "$in_chain" 2>/dev/null) && {
+        printf '%s\n' "$out" | grep -q -- "-j NFQUEUE"
+        return $?
+    }
+    rc=$?
+    [ "$rc" -eq 4 ] && return 1
+    "$tool" -t mangle -S "$in_chain" 2>/dev/null | grep -q -- "-j NFQUEUE"
+}
+
 counters_status() {
     local packets=0 bytes=0 diag_packets=0 queue_seq=0 mode=
+    local tcp_packets=0 tcp_bytes=0 udp_packets=0 udp_bytes=0 reply_hook_active=0
     local out out6 qline
     if read_active_state; then
         mode=$active_mode
         out=$(read_counters_chain iptables) || return 1
         if [ -n "$out" ]; then
-            IFS=' ' read -r diag_packets packets bytes <<EOF
+            IFS=' ' read -r diag_packets packets bytes tcp_packets tcp_bytes udp_packets udp_bytes <<EOF
 $(printf '%s\n' "$out" | awk -v diag_mark="$diagnostic_mark" '
-    BEGIN { p=0; b=0; d=0 }
+    BEGIN { p=0; b=0; d=0; tp=0; tb=0; up=0; ub=0 }
     $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $4 == "NFQUEUE" {
         diag = 0
         for (i = 5; i <= NF; i++) {
@@ -243,18 +425,20 @@ $(printf '%s\n' "$out" | awk -v diag_mark="$diagnostic_mark" '
         } else {
             p += $2
             b += $3
+            if ($5 == "tcp" || $5 == "6") { tp += $2; tb += $3 }
+            else if ($5 == "udp" || $5 == "17") { up += $2; ub += $3 }
         }
     }
-    END { printf "%.0f %.0f %.0f\n", d, p, b }
+    END { printf "%.0f %.0f %.0f %.0f %.0f %.0f %.0f\n", d, p, b, tp, tb, up, ub }
 ')
 EOF
         fi
         if [ "$active_ipv6" = 1 ]; then
             out6=$(read_counters_chain ip6tables || true)
             if [ -n "$out6" ]; then
-                IFS=' ' read -r packets bytes <<EOF
-$(printf '%s\n' "$out6" | awk -v p0="$packets" -v b0="$bytes" -v diag_mark="$diagnostic_mark" '
-    BEGIN { p=p0+0; b=b0+0 }
+                IFS=' ' read -r packets bytes tcp_packets tcp_bytes udp_packets udp_bytes <<EOF
+$(printf '%s\n' "$out6" | awk -v p0="$packets" -v b0="$bytes" -v tp0="$tcp_packets" -v tb0="$tcp_bytes" -v up0="$udp_packets" -v ub0="$udp_bytes" -v diag_mark="$diagnostic_mark" '
+    BEGIN { p=p0+0; b=b0+0; tp=tp0+0; tb=tb0+0; up=up0+0; ub=ub0+0 }
     $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $4 == "NFQUEUE" {
         diag = 0
         for (i = 5; i <= NF; i++) {
@@ -266,12 +450,19 @@ $(printf '%s\n' "$out6" | awk -v p0="$packets" -v b0="$bytes" -v diag_mark="$dia
         if (!diag) {
             p += $2
             b += $3
+            if ($5 == "tcp" || $5 == "6") { tp += $2; tb += $3 }
+            else if ($5 == "udp" || $5 == "17") { up += $2; ub += $3 }
         }
     }
-    END { printf "%.0f %.0f\n", p, b }
+    END { printf "%.0f %.0f %.0f %.0f %.0f %.0f\n", p, b, tp, tb, up, ub }
 ')
 EOF
             fi
+        fi
+        if read_reply_chain_active iptables; then
+            reply_hook_active=1
+        elif [ "$active_ipv6" = 1 ] && read_reply_chain_active ip6tables; then
+            reply_hook_active=1
         fi
         if [ -r "$queue_file" ]; then
             qline=$(awk -v q="$active_queue" 'NF >= 8 && $1 == q && $2 ~ /^[0-9]+$/ && $2 != 0 && $8 ~ /^[0-9]+$/ {print $8; exit}' "$queue_file" 2>/dev/null || true)
@@ -281,8 +472,8 @@ EOF
             esac
         fi
     fi
-    printf 'packets=%s bytes=%s queue_seq=%s diag_packets=%s mode=%s\n' \
-        "$packets" "$bytes" "$queue_seq" "$diag_packets" "$mode"
+    printf 'packets=%s bytes=%s queue_seq=%s diag_packets=%s tcp_packets=%s tcp_bytes=%s udp_packets=%s udp_bytes=%s reply_hook=%s mode=%s\n' \
+        "$packets" "$bytes" "$queue_seq" "$diag_packets" "$tcp_packets" "$tcp_bytes" "$udp_packets" "$udp_bytes" "$reply_hook_active" "$mode"
 }
 
 add_queue_rule() {
@@ -302,14 +493,17 @@ add_queue_rule() {
 }
 
 detach() {
-    local tool="$1"
+    local tool="$1" rc=0
     command -v "$tool" >/dev/null 2>&1 || return 0
+    detach_reply_chain "$tool" || rc=1
     # Absent chains and families without the mangle table are normal when inactive.
-    firewall "$tool" -S "$chain" >/dev/null 2>&1 || return 0
-    while firewall "$tool" -C OUTPUT -m mark --mark "$outbound_mark" -j "$chain" 2>/dev/null; do
-        firewall "$tool" -D OUTPUT -m mark --mark "$outbound_mark" -j "$chain" || return 1
-    done
-    firewall "$tool" -F "$chain" && firewall "$tool" -X "$chain"
+    if firewall "$tool" -S "$chain" >/dev/null 2>&1; then
+        while firewall "$tool" -C OUTPUT -m mark --mark "$outbound_mark" -j "$chain" 2>/dev/null; do
+            firewall "$tool" -D OUTPUT -m mark --mark "$outbound_mark" -j "$chain" || return 1
+        done
+        firewall "$tool" -F "$chain" && firewall "$tool" -X "$chain" || rc=1
+    fi
+    return "$rc"
 }
 
 stop_child() {
@@ -339,7 +533,7 @@ stop_trial_child() {
             kill -KILL "$trial_pid" 2>/dev/null || :
         fi
     fi
-    rm -f "$trial_state_file"
+    rm -f "$trial_state_file" "$state_dir/trial-nfqws2.log"
 }
 
 read_trial_state() {
@@ -352,12 +546,12 @@ read_trial_state() {
     [ "$(process_identity "$trial_pid")" = "$trial_identity" ]
 }
 
-trial_rule_exec() {
-    local action="$1"
-    shift
-    # Critic M1: Insert trial rule in OUTPUT BEFORE the RH_ZAPRET_OUT jump
-    # (NEVER inside RH_ZAPRET_OUT line 1, preserving diagnostic_status()).
-    set -- "$@" -p tcp --dport 443 -m mark --mark "$trial_mark" -m mark ! --mark "$loop_mark/$loop_mark"
+trial_rule_exec_proto() {
+    local action="$1" proto="$2" dport="$3"
+    shift 3
+    # Insert trial rules in OUTPUT BEFORE the RH_ZAPRET_OUT jump
+    # (never inside RH_ZAPRET_OUT line 1, preserving diagnostic_status()).
+    set -- "$@" -p "$proto" --dport "$dport" -m mark --mark "$trial_mark" -m mark ! --mark "$loop_mark/$loop_mark"
     if [ "$trial_active_mode" = connbytes ]; then
         set -- "$@" -m connbytes --connbytes-dir original --connbytes-mode packets --connbytes "1:$window"
     else
@@ -366,13 +560,28 @@ trial_rule_exec() {
     firewall iptables "$action" OUTPUT "$@" -j NFQUEUE --queue-num "$trial_active_queue"
 }
 
+trial_attach() {
+    trial_rule_exec_proto -I udp 3478 1 || return 1
+    trial_rule_exec_proto -I udp 443 1 || return 1
+    trial_rule_exec_proto -I tcp 443 1 || return 1
+}
+
 trial_detach() {
-    local rules line noglob=0 old_ifs
+    local rules line noglob=0 old_ifs sweep_q=315
     command -v iptables >/dev/null 2>&1 || return 0
     if read_trial_state 2>/dev/null; then
-        while trial_rule_exec -C 2>/dev/null; do
-            trial_rule_exec -D || return 1
+        sweep_q=$trial_active_queue
+        while trial_rule_exec_proto -C tcp 443 2>/dev/null; do
+            trial_rule_exec_proto -D tcp 443 || return 1
         done
+        while trial_rule_exec_proto -C udp 443 2>/dev/null; do
+            trial_rule_exec_proto -D udp 443 || return 1
+        done
+        while trial_rule_exec_proto -C udp 3478 2>/dev/null; do
+            trial_rule_exec_proto -D udp 3478 || return 1
+        done
+    elif [ -n "${queue:-}" ]; then
+        sweep_q=$((queue + 1))
     fi
     rules=$(firewall iptables -S OUTPUT 2>/dev/null) || return 0
     case $- in *f*) noglob=1 ;; esac
@@ -382,7 +591,9 @@ trial_detach() {
 '
     for line in $rules; do
         case "$line" in
-            "-A OUTPUT "*"0x2100000/0x2100000"*"-j NFQUEUE"*|"-A OUTPUT "*"0x02100000/0x02100000"*"-j NFQUEUE"*)
+            "-A OUTPUT "*"0x2100000/0x2100000"*"-j NFQUEUE"*|\
+            "-A OUTPUT "*"0x02100000/0x02100000"*"-j NFQUEUE"*|\
+            "-A OUTPUT "*"-j NFQUEUE"*"--queue-num $sweep_q"|"-A OUTPUT "*"-j NFQUEUE"*"--queue-num $sweep_q "*)
                 IFS=$old_ifs
                 # shellcheck disable=SC2086
                 firewall iptables -D OUTPUT ${line#-A OUTPUT } || true
@@ -414,7 +625,7 @@ start_trial() {
     queue_bound "$trial_queue" && { fail "Trial NFQUEUE $trial_queue is already in use"; return 1; }
     trial_active_queue=$trial_queue
     trial_active_mode=$queue_mode
-    profile_command start "$trial_queue" || return 1
+    profile_command start "$trial_queue" "trial-nfqws2.log" || return 1
     trial_pid=$child_pid
     trial_identity=$(process_identity "$trial_pid")
     if [ -z "$trial_identity" ]; then
@@ -430,13 +641,13 @@ start_trial() {
         sleep 1
         tries=$((tries - 1))
     done
-    if ! read_trial_state || ! queue_bound "$trial_active_queue" || ! trial_rule_exec -I 1; then
+    if ! read_trial_state || ! queue_bound "$trial_active_queue" || ! trial_attach; then
         stop_trial
         fail "trial nfqws2 did not bind queue $trial_active_queue or firewall setup failed"
         return 1
     fi
     trap - HUP INT TERM
-    # Critic M1: 60s self-cleanup watchdog in case caller crashes or hangs.
+    # Self-cleanup watchdog in case caller crashes or hangs.
     (
         sleep "$trial_timeout"
         "$0" trial-stop-if "$trial_pid" "$trial_identity"
@@ -444,20 +655,33 @@ start_trial() {
 }
 
 trial_diagnostic_status() {
-    local out packets
+    local out stats total tcp_pkts udp_pkts
     read_trial_state && queue_bound "$trial_active_queue" || return 1
     out=$(firewall iptables -n -v -x --line-numbers -L OUTPUT) || return 1
-    packets=$(printf '%s\n' "$out" | awk -v q="$trial_active_queue" '
+    stats=$(printf '%s\n' "$out" | awk -v q="$trial_active_queue" '
+        BEGIN { matched = 0; total = 0; tcp = 0; udp = 0 }
         $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $4 == "NFQUEUE" {
             has_mark = 0; has_q = 0
             for (i = 5; i <= NF; i++) {
                 if ($i == "0x2100000/0x2100000" || $i == "0x02100000/0x02100000") has_mark = 1
                 if ($i == "num" && $(i+1) == q) has_q = 1
             }
-            if (has_mark && has_q) { print $2; exit }
-        }')
-    [ -n "$packets" ] || return 1
-    printf 'running queue=%s packets=%s\n' "$trial_active_queue" "$packets"
+            if (has_mark && has_q) {
+                matched++
+                total += $2
+                if ($5 == "tcp" || $5 == "6") tcp += $2
+                else if ($5 == "udp" || $5 == "17") udp += $2
+            }
+        }
+        END {
+            if (matched == 0) exit 1
+            printf "%.0f %.0f %.0f\n", total, tcp, udp
+        }') || return 1
+    IFS=' ' read -r total tcp_pkts udp_pkts <<EOF
+$stats
+EOF
+    printf 'running queue=%s packets=%s tcp=%s udp=%s\n' \
+        "$trial_active_queue" "$total" "$tcp_pkts" "$udp_pkts"
 }
 
 stop_service() {
@@ -481,7 +705,6 @@ configured_mode() {
     if [ "$queue_mode" = userspace ]; then
         [ "${ROUTEHUB_ZAPRET_MANAGED:-0}" = 1 ] && [ -n "${ROUTEHUB_ZAPRET_ARGS:-}" ] ||
             { fail "Enable a managed YouTube or Discord strategy when kernel accounting is unavailable"; return 1; }
-        voice_ports=
     fi
 }
 
@@ -523,7 +746,7 @@ start_service() {
     active_ipv6=$ipv6
     active_mode=$queue_mode
     active_voice_ports=$voice_ports
-    profile_command start || return 1
+    profile_command start "$active_queue" "nfqws2.log" || return 1
     child_identity=$(process_identity "$child_pid")
     if [ -z "$child_identity" ]; then
         fail "nfqws2 exited during startup"
@@ -611,6 +834,13 @@ case "${1:-}" in
         fi
         ;;
     trial-diagnostic) trial_diagnostic_status ;;
+    log-trim)
+        [ -d "$state_dir" ] || exit 0
+        if command -v flock >/dev/null 2>&1; then
+            lock_state || exit 1
+        fi
+        trim_log
+        ;;
     refresh)
         case "${2:-}" in iptables|ip6tables) ;; *) exit 0 ;; esac
         [ -f "$state_file" ] || exit 0
@@ -641,5 +871,5 @@ case "${1:-}" in
     counters) counters_status ;;
     capability) capability ;;
     engine-version) engine_version ;;
-    *) fail 'Usage: routehub-zapret {check|start|stop|status|refresh|diagnostic|counters|capability|engine-version|trial-check|trial-start|trial-stop|trial-diagnostic}' ;;
+    *) fail 'Usage: routehub-zapret {check|start|stop|status|refresh|diagnostic|counters|capability|engine-version|log-trim|trial-check|trial-start|trial-stop|trial-diagnostic}' ;;
 esac

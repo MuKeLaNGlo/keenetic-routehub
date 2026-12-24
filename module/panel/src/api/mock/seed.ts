@@ -14,6 +14,7 @@ import type {
   GeoSource,
   HitLogEntry,
   JournalEvent,
+  LanModeState,
   Revision,
   RouterResources,
   Rule,
@@ -28,6 +29,7 @@ import type {
   VpnHistoryResponse,
   VpnPingSample,
   ZapretStrategy,
+  ZapretStrategyInfo,
 } from '../contract'
 
 export const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString()
@@ -48,7 +50,7 @@ export function seedCapabilities(): Capabilities {
   return {
     access: 'write',
     device: { model: 'Keenetic Hopper KN‑3811', name: 'Hopper‑Дом', firmware: 'KeeneticOS 5.0.4', arch: 'aarch64', entware: 'Entware 2026.09' },
-    routehub: { version: '0.1.0-alpha.9', build: 'b1187' },
+    routehub: { version: '0.1.0-alpha.10', build: 'b1210' },
     interception: {
       mode: 'transparent-v4-tcp',
       label: 'Прозрачный перехват IPv4 TCP',
@@ -94,12 +96,14 @@ export function seedCapabilities(): Capabilities {
     features: {
       hitLog: { available: true },
       zapretZeroDowntime: { available: true },
+      zapretPro: { available: true },
       profilePause: { available: true },
       awgTuning: { available: true },
       dnsViaVpn: { available: true },
       dnsCustomBlacklist: { available: true },
       multiSegmentLan: { available: true },
       tproxyProbe: { available: true },
+      lanModeSwitch: { available: true },
     },
   }
 }
@@ -344,8 +348,8 @@ export function seedConfig(): Config {
       },
     ],
     zapret: [
-      { id: 'youtube', enabled: true, segmentIds: ['Bridge0'], strategyId: 'zs-yt-fake', failAction: { kind: 'inherit' } },
-      { id: 'discord', enabled: true, segmentIds: [], strategyId: 'zs-dc-split', failAction: NL_EE },
+      { id: 'youtube', enabled: true, segmentIds: ['Bridge0'], strategyId: 'youtube-2026-multisplit', failAction: { kind: 'inherit' } },
+      { id: 'discord', enabled: true, segmentIds: [], strategyId: 'discord-2026-tls-stun', failAction: NL_EE },
     ],
     games: [
       {
@@ -412,7 +416,7 @@ export function seedRuntime(): Runtime {
     networkChecks: { passed: 4, failed: 0, untested: 1, at: ago(12) },
     services: {
       core: { state: 'running', label: 'Xray 25.9.11 + sing-box 1.13.2', detail: 'Конфигурация r148 загружена' },
-      zapret: { state: 'running', label: 'Zapret nfqws', detail: 'Очередь 200, пакеты обрабатываются' },
+      zapret: { state: 'running', label: 'Zapret 2', detail: 'nfqws2 v1.0.9' },
       dns: { state: 'running', label: 'DoH через «Нидерланды / Эстония»' },
       collector: { state: 'running', label: 'Сбор телеметрии', detail: 'Каждые 5 с, в памяти' },
     },
@@ -459,16 +463,25 @@ export function seedRuntime(): Runtime {
     },
     zapret: {
       youtube: {
-        engine: 'running', packetsSeen: true, payloadCheck: 'ok', effective: 'Zapret · стратегия «fake + split2»',
-        packets: 1428, bytes: 1_840_320, queueSeq: 1428, mode: 'connbytes', udpReachable: false, lanMode: 'redirect-tcp',
+        engine: 'running', packetsSeen: true, payloadCheck: 'ok', effective: 'Zapret · стратегия «YouTube 2026 · Multisplit + Fake TLS»',
+        packets: 1428, bytes: 1_840_320, queueSeq: 200, mode: 'connbytes', udpReachable: false, lanMode: 'redirect-tcp',
+        nfqws2Version: '1.0.9', bundledVersion: '1.0.9', luaBundleVersion: '2026.11', blobCount: 14, usingBundledBinary: true,
+        pid: 4128, rssKb: 3840, uptimeSec: 18_420, trialActive: false, trialQueue: 315, replyHookActive: true,
+        tcpPackets: 1428, tcpBytes: 1_840_320, udpPackets: 612, udpBytes: 428_960,
       },
       discord: {
-        engine: 'running', packetsSeen: true, payloadCheck: 'ok', effective: 'Zapret · стратегия «disorder + fake TLS»',
-        packets: 1428, bytes: 1_840_320, queueSeq: 1428, mode: 'connbytes', udpReachable: false, lanMode: 'redirect-tcp',
+        engine: 'running', packetsSeen: true, payloadCheck: 'ok', effective: 'Zapret · стратегия «Discord 2026 · TLS + STUN UDP»',
+        packets: 1428, bytes: 1_840_320, queueSeq: 200, mode: 'connbytes', udpReachable: false, lanMode: 'redirect-tcp',
+        nfqws2Version: '1.0.9', bundledVersion: '1.0.9', luaBundleVersion: '2026.11', blobCount: 14, usingBundledBinary: true,
+        pid: 4128, rssKb: 3840, uptimeSec: 18_420, trialActive: false, trialQueue: 315, replyHookActive: true,
+        tcpPackets: 1428, tcpBytes: 1_840_320, udpPackets: 612, udpBytes: 428_960,
       },
     },
     zapretTelemetry: {
-      packets: 1428, bytes: 1_840_320, queueSeq: 1428, packetsSeen: true, mode: 'connbytes', udpReachable: false, lanMode: 'redirect-tcp',
+      packets: 2040, bytes: 2_269_280, queueSeq: 200, packetsSeen: true, mode: 'connbytes', udpReachable: false, lanMode: 'redirect-tcp',
+      nfqws2Version: '1.0.9', bundledVersion: '1.0.9', luaBundleVersion: '2026.11', blobCount: 14, usingBundledBinary: true,
+      pid: 4128, rssKb: 3840, uptimeSec: 18_420, trialActive: false, trialQueue: 315, replyHookActive: true,
+      tcpPackets: 1428, tcpBytes: 1_840_320, udpPackets: 612, udpBytes: 428_960,
     },
     engines: seedEngines(),
     trial: null,
@@ -477,14 +490,136 @@ export function seedRuntime(): Runtime {
 
 /* ───────────────────────────── catalogues ───────────────────────────── */
 
-export function seedStrategies(): ZapretStrategy[] {
+export function seedZapretStrategyCatalog(): ZapretStrategyInfo[] {
   return [
-    { id: 'zs-yt-fake', name: 'fake + split2', service: 'youtube', protos: ['tcp'], readiness: 'ready', kernelDependency: 'nfnetlink_queue', queueOwner: 'nfqws (очередь 200)' },
-    { id: 'zs-yt-quic', name: 'fake QUIC + disorder', service: 'youtube', protos: ['tcp', 'udp'], readiness: 'experimental', kernelDependency: 'nfnetlink_queue, xt_connbytes', queueOwner: 'nfqws (очередь 200)' },
-    { id: 'zs-yt-multisplit', name: 'multisplit SNI', service: 'youtube', protos: ['tcp'], readiness: 'ready', kernelDependency: 'nfnetlink_queue', queueOwner: 'nfqws (очередь 200)' },
-    { id: 'zs-dc-split', name: 'disorder + fake TLS', service: 'discord', protos: ['tcp'], readiness: 'ready', kernelDependency: 'nfnetlink_queue', queueOwner: 'nfqws (очередь 201)' },
-    { id: 'zs-dc-tcp-reserve', name: 'Резервный TCP', service: 'discord', protos: ['tcp'], readiness: 'ready', kernelDependency: 'Совместимо в макете', queueOwner: 'Демонстрационная очередь' },
-    { id: 'zs-dc-voice', name: 'fake UDP (голос)', service: 'discord', protos: ['udp'], readiness: 'needs-kernel-module', kernelDependency: 'xt_u32 — модуль отсутствует в ядре KeeneticOS 5.0.4', queueOwner: 'nfqws (очередь 201)' },
+    {
+      id: 'youtube-2026-multisplit',
+      name: 'YouTube 2026 · Multisplit + Fake TLS',
+      description: 'Разделение ClientHello по SNI + фейковый TLS 1.3 с автоподбором TTL и обходом 16 КБ ТСПУ.',
+      builtIn: true,
+      editable: false,
+      services: ['youtube'],
+      protos: ['tcp', 'udp'],
+      requiresConnbytes: true,
+      args: '--filter-tcp=443 --lua-desync=fake:blob=fake_default_tls:tcp_md5:repeats=6 --lua-desync=multisplit:pos=1,sniext+1:seqovl=681:seqovl_pattern=tls_google --new --filter-udp=443 --lua-desync=fake:blob=quic_initial_google:repeats=4',
+      updatedAt: atSeed(60 * 24 * 2),
+    },
+    {
+      id: 'youtube-2026-fakedsplit',
+      name: 'YouTube 2026 · Fakedsplit TCP',
+      description: 'Комбинированный fakedsplit для провайдеров с агрессивным DPI на googlevideo.com.',
+      builtIn: true,
+      editable: false,
+      services: ['youtube'],
+      protos: ['tcp'],
+      requiresConnbytes: true,
+      args: '--filter-tcp=443 --lua-desync=fakedsplit:blob=fake_default_tls:pos=midsld:badsum --lua-desync=multidisorder:pos=1,midsld',
+      updatedAt: atSeed(60 * 24 * 2),
+    },
+    {
+      id: 'youtube-2026-quic-google',
+      name: 'YouTube 2026 · QUIC + Disorder',
+      description: 'Усиленный обход HTTP/3 QUIC (UDP 443) + TCP disorder для 4K-потоков YouTube.',
+      builtIn: true,
+      editable: false,
+      services: ['youtube'],
+      protos: ['tcp', 'udp'],
+      requiresConnbytes: true,
+      args: '--filter-tcp=443 --lua-desync=multidisorder:pos=1,sniext+1 --new --filter-udp=443 --lua-desync=fake:blob=quic_initial_google:repeats=6:ip_autottl=-2,3-20',
+      updatedAt: atSeed(60 * 24 * 2),
+    },
+    {
+      id: 'discord-2026-tls-stun',
+      name: 'Discord 2026 · TLS + STUN UDP',
+      description: 'Обход блокировки веб-клиента, Gateway WSS и голосовых каналов STUN/WebRTC UDP 50000-65535.',
+      builtIn: true,
+      editable: false,
+      services: ['discord'],
+      protos: ['tcp', 'udp'],
+      requiresConnbytes: true,
+      args: '--filter-tcp=443 --lua-desync=fake:blob=fake_default_tls:tcp_ts_up:repeats=4 --lua-desync=multisplit:pos=midsld --new --filter-udp=50000-65535 --lua-desync=fake:blob=stun_discord:repeats=6',
+      updatedAt: atSeed(60 * 24 * 2),
+    },
+    {
+      id: 'discord-2026-fake-syndata',
+      name: 'Discord 2026 · Fake Syndata + Disorder',
+      description: 'Резервная стратегия Discord для сетей с жёсткой фильтрацией TCP-рукопожатий.',
+      builtIn: true,
+      editable: false,
+      services: ['discord'],
+      protos: ['tcp', 'udp'],
+      requiresConnbytes: true,
+      args: '--filter-tcp=443 --lua-desync=syndata:blob=tls_clienthello_www_google_com --lua-desync=multidisorder:pos=1,midsld --new --filter-udp=443,50000-65535 --lua-desync=fake:repeats=4',
+      updatedAt: atSeed(60 * 24 * 2),
+    },
+    {
+      id: 'cloudflare-16kb-2026',
+      name: 'Cloudflare 16KB · Анти-ТСПУ 2026',
+      description: 'Снимает зависание HTTPS-потоков на 16–20 КБ за Cloudflare/CDN (seqovl + reply-hook autottl).',
+      builtIn: true,
+      editable: false,
+      services: ['youtube', 'discord'],
+      protos: ['tcp'],
+      requiresConnbytes: true,
+      args: '--filter-tcp=443 --lua-desync=multisplit:pos=1,2,midsld:seqovl=652:seqovl_pattern=tls_clienthello_max_ru --lua-desync=fake:blob=fake_default_tls:ip_autottl=-1,3-20:badseq',
+      updatedAt: atSeed(60 * 24 * 2),
+    },
+    {
+      id: 'universal-ru-2026',
+      name: 'Universal RU 2026 · Баланс',
+      description: 'Универсальный профиль 2026 для большинства российских ISP: TLS 1.3 multisplit + QUIC fake.',
+      builtIn: true,
+      editable: false,
+      services: ['youtube', 'discord'],
+      protos: ['tcp', 'udp'],
+      requiresConnbytes: true,
+      args: '--filter-tcp=80,443 --lua-desync=fake:blob=fake_default_tls:badseq:repeats=4 --lua-desync=multisplit:pos=1,midsld --new --filter-udp=443 --lua-desync=fake:blob=quic_initial_google:repeats=4',
+      updatedAt: atSeed(60 * 24 * 2),
+    },
+    {
+      id: 'custom-rostelecom-2026',
+      name: 'Мой профиль · Ростелеком дом',
+      description: 'Пользовательская стратегия с мягким autottl=-2 и защитой от обрыва 16 КБ.',
+      builtIn: false,
+      editable: true,
+      services: ['youtube', 'discord'],
+      protos: ['tcp', 'udp'],
+      requiresConnbytes: true,
+      args: '--filter-tcp=443 --lua-desync=multisplit:pos=1,sniext+1:seqovl=512 --lua-desync=fake:blob=fake_default_tls:ip_autottl=-2,4-18 --new --filter-udp=443 --lua-desync=fake:blob=quic_initial_google:repeats=3',
+      updatedAt: atSeed(60 * 4),
+    },
+  ]
+}
+
+export function seedStrategies(): ZapretStrategy[] {
+  return seedZapretStrategyCatalog().flatMap((item) =>
+    item.services
+      .filter((s): s is 'youtube' | 'discord' => s === 'youtube' || s === 'discord')
+      .map((service): ZapretStrategy => ({
+        id: item.id,
+        name: item.name,
+        service,
+        protos: item.protos.filter((p): p is 'tcp' | 'udp' => p === 'tcp' || p === 'udp'),
+        readiness: 'ready',
+        kernelDependency: item.requiresConnbytes ? 'nfnetlink_queue, xt_connbytes' : 'nfnetlink_queue',
+        queueOwner: 'nfqws2 (очередь 314)',
+      })),
+  )
+}
+
+export function seedZapretLogs(): string[] {
+  return [
+    '2026-11-19T08:52:04Z [INFO]  nfqws2 v1.0.9 (bundled aarch64) starting pid=4128 qnum=200',
+    '2026-11-19T08:52:04Z [INFO]  lua: loaded bundle zapret-lib v2026.11 (14 binary blobs: fake_default_tls, quic_initial_google, stun_discord, ...)',
+    '2026-11-19T08:52:04Z [INFO]  iptables: chain RH_ZAPRET_OUT attached (TCP 80,443 + UDP 443,50000-65535)',
+    '2026-11-19T08:52:04Z [INFO]  iptables: chain RH_ZAPRET_IN reply-hook active (autottl SYN-ACK tracking enabled)',
+    '2026-11-19T08:52:05Z [INFO]  profile youtube=youtube-2026-multisplit (2 blocks) discord=discord-2026-tls-stun (2 blocks)',
+    '2026-11-19T08:53:12Z [INFO]  desync tcp 192.168.1.55:51420 -> rr3---sn-jvhnu5g-n8vs.googlevideo.com:443 [multisplit+fake_tls, autottl=7]',
+    '2026-11-19T08:54:01Z [INFO]  desync tcp 192.168.1.20:49218 -> www.youtube.com:443 [seqovl=681, reply-hook ttl=57]',
+    '2026-11-19T08:55:27Z [INFO]  desync udp 192.168.1.10:53104 -> gateway.discord.gg:50008 [stun_discord x6]',
+    '2026-11-19T08:56:44Z [WARN]  conntrack: 16KB stall guard triggered on 104.18.32.7:443 — switched to seqovl_pattern=tls_clienthello_max_ru',
+    '2026-11-19T08:58:19Z [INFO]  trial-queue 315 ready (zero-downtime probe isolation verified)',
+    '2026-11-19T08:59:42Z [INFO]  stats: RH_ZAPRET_OUT tcp=1428 pkts (1.84 MB) udp=612 pkts (429 KB) rss=3840 KB',
   ]
 }
 
@@ -580,7 +715,7 @@ export function seedUpdates(): UpdateInfo[] {
 
 export function seedSystemUpdate(): SystemUpdateStatus {
   return {
-    currentVersion: '0.1.0-alpha.9',
+    currentVersion: '0.1.0-alpha.10',
     arch: 'aarch64-3.10',
     channel: 'prerelease',
     installMode: 'entware',
@@ -590,13 +725,21 @@ export function seedSystemUpdate(): SystemUpdateStatus {
     state: 'available',
     checkedAt: ago(18),
     available: {
-      version: '0.1.0-alpha.3',
-      tag: 'v0.1.0-alpha.3',
+      version: '0.1.0-alpha.11',
+      tag: 'v0.1.0-alpha.11',
       channel: 'prerelease',
       publishedAt: ago(120),
-      notes: '• Исправлена проверка TLS при переключении профиля.\n• Уменьшено потребление памяти коллектором.\n• Улучшена диагностика Zapret 2.',
-      filename: 'routehub-0.1.0-alpha.3-aarch64-3.10.ipk',
-      url: 'https://github.com/MuKeLaNGlo/keenetic-routehub/releases/download/v0.1.0-alpha.3/routehub-0.1.0-alpha.3-aarch64-3.10.ipk',
+      notes: [
+        '## Что нового',
+        '- **Группы выходов на главном экране** — отображается активная группа, рабочий профиль и живая задержка без «Не проверен».',
+        '- **Обновления и хранилище** — список изменений перенесён в компактный блок «Что нового», а очистка диска выделена в отдельную вкладку.',
+        '- **Ускорение переключения резервного VPN** — снижена задержка при переходе между AmneziaWG и VLESS.',
+        '- **Снижено потребление RAM** коллектором телеметрии и кэшем DNS.',
+        '- **Улучшена диагностика Zapret 2** и проверка стратегий для YouTube и Discord.',
+        '- **Исправлены подсказки и курсоры** на всех интерактивных элементах панели.',
+      ].join('\n'),
+      filename: 'routehub-0.1.0-alpha.11-aarch64-3.10.ipk',
+      url: 'https://github.com/MuKeLaNGlo/keenetic-routehub/releases/download/v0.1.0-alpha.11/routehub-0.1.0-alpha.11-aarch64-3.10.ipk',
       sha256: '4f9c2e8a71b03d5f1c9a0e6b4d2f8a1c3e5b7d9f0a2c4e6b8d0f1a3c5e7b9d01',
       size: 12_845_056,
       binarySha256: '8b1d4f6a9c2e0b3d5f7a9c1e3b5d7f9a0c2e4b6d8f0a1c3e5b7d9f1a3c5e7b9d',
@@ -764,25 +907,25 @@ export function seedDnsLog(): DnsLogEntry[] {
 export function seedSystemLogs(source: SystemLogSource): string[] {
   if (source === 'update-helper') {
     return [
-      '2026-11-19T06:00:01Z INFO  update-helper: started (pid=4812, target=0.1.0-alpha.9, install_root=/opt)',
-      '2026-11-19T06:00:02Z INFO  update-helper: verifying sha256 for routehub-0.1.0-alpha.9-aarch64-3.10.ipk',
+      '2026-11-19T06:00:01Z INFO  update-helper: started (pid=4812, target=0.1.0-alpha.10, install_root=/opt)',
+      '2026-11-19T06:00:02Z INFO  update-helper: verifying sha256 for routehub-0.1.0-alpha.10-aarch64-3.10.ipk',
       '2026-11-19T06:00:04Z INFO  update-helper: checksum OK (4f9c2e8a…7b9d01)',
       '2026-11-19T06:00:05Z INFO  update-helper: backing up current binary to /opt/var/lib/routehub/rollback/routehub',
       '2026-11-19T06:00:07Z INFO  update-helper: staging new binary into /opt/sbin/routehub.new',
       '2026-11-19T06:00:08Z INFO  update-helper: atomic rename /opt/sbin/routehub.new -> /opt/sbin/routehub',
       '2026-11-19T06:00:08Z INFO  update-helper: sending SIGUSR2 to active daemon (pid=2104)',
-      '2026-11-19T06:00:11Z INFO  update-helper: health check /api/status OK (version=0.1.0-alpha.9, uptime=2s)',
+      '2026-11-19T06:00:11Z INFO  update-helper: health check /api/status OK (version=0.1.0-alpha.10, uptime=2s)',
       '2026-11-19T06:00:11Z INFO  update-helper: upgrade completed cleanly',
     ]
   }
   return [
-    '2026-11-19T08:52:01Z INFO  routehub: starting RouteHub 0.1.0-alpha.9 (aarch64-3.10, entware=/opt)',
+    '2026-11-19T08:52:01Z INFO  routehub: starting RouteHub 0.1.0-alpha.10 (aarch64-3.10, entware=/opt)',
     '2026-11-19T08:52:01Z INFO  config: loaded revision r148 (policies=9, profiles=9, devices=6)',
     '2026-11-19T08:52:02Z INFO  xray: system xray v26.11.9 detected at /opt/sbin/xray (managed archive redundant: 13.5 MiB)',
     '2026-11-19T08:52:02Z INFO  xray: started transparent proxy listener on 127.0.0.1:10808 (active=p-nl-ams)',
     '2026-11-19T08:52:03Z INFO  dns: local resolver bound to 127.0.0.1:18955 (protocol=doh, cache=on, rewrites=2)',
     '2026-11-19T08:52:04Z INFO  dns: loaded HaGeZi blocklist (177587 entries, 3.26 MiB)',
-    '2026-11-19T08:52:04Z INFO  zapret: nfqws2 queue 200 active (youtube=zs-yt-fake, discord=zs-dc-split)',
+    '2026-11-19T08:52:04Z INFO  zapret: nfqws2 v1.0.9 queue 200 active (youtube=youtube-2026-multisplit, discord=discord-2026-tls-stun)',
     '2026-11-19T08:53:10Z WARN  probe: profile p-nl-rtm degraded (median=212ms, loss=20%, 4/5 ok)',
     '2026-11-19T08:55:00Z INFO  dns: query proxmox.lan (A) from 192.168.1.20 -> rewrite 192.168.1.100 (0ms)',
     '2026-11-19T08:56:12Z INFO  dns: query ads.youtube.com (A) from 192.168.1.55 -> blocked HaGeZi (1ms)',
@@ -1050,7 +1193,18 @@ export function seedTproxyProbe(): TproxyProbe {
     supported: true,
     xtTproxy: true,
     xtSocket: true,
-    detail: 'Модули ядра xt_TPROXY и xt_socket загружены (KeeneticOS 5.0.4, IPv4 TCP+UDP).',
+    ipRule: true,
+    detail: 'Модули ядра xt_TPROXY, xt_socket и политика ip rule готовы (KeeneticOS 5.0.4, IPv4 TCP+UDP).',
     checkedAt: ago(4),
+  }
+}
+
+export function seedLanModeState(): LanModeState {
+  return {
+    captureActive: true,
+    mode: 'redirect-tcp',
+    configuredMode: 'redirect-tcp',
+    tproxy: seedTproxyProbe(),
+    trial: null,
   }
 }

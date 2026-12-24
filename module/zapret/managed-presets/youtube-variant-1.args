@@ -1,10 +1,12 @@
-# YouTube TLS and QUIC, variant 1. RouteHub restricts the hostlist.
---lua-init=@/opt/lib/routehub/zapret2/lua/zapret-lib.lua
---lua-init=@/opt/lib/routehub/zapret2/lua/zapret-antidpi.lua
+# YouTube TLS and QUIC, variant 1 (2026 multisplit + seqovl). RouteHub restricts the hostlist.
+--lua-init=@/opt/lib/routehub/zapret2/lua/zapret-lib.lua.gz
+--lua-init=@/opt/lib/routehub/zapret2/lua/zapret-antidpi.lua.gz
+--blob=tls_google:@/opt/lib/routehub/zapret2/fake/tls_clienthello_www_google_com.bin
+--blob=quic_google:@/opt/lib/routehub/zapret2/fake/quic_initial_www_google_com.bin
 --filter-tcp=443
 --filter-udp=443
 --filter-l7=tls,quic
 --payload=tls_client_hello
---lua-desync=multisplit:pos=midsld
+--lua-desync=multisplit:pos=1,midsld:seqovl=1:seqovl_pattern=tls_google
 --payload=quic_initial
---lua-desync=fake:blob=fake_default_quic:repeats=1
+--lua-desync=fake:blob=quic_google:repeats=4

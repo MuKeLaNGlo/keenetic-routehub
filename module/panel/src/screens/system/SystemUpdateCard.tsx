@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Download,
+  ExternalLink,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -27,6 +29,46 @@ import { Button } from '@/components/ui/button'
 import { bytes, count, dateTime } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { publishSystemUpdate, useSystemUpdate } from '@/state/resource'
+import { href } from '@/state/router'
+
+const GITHUB_RELEASES_BASE = 'https://github.com/MuKeLaNGlo/keenetic-routehub/releases/tag/'
+const MAX_VISIBLE_NOTES = 5
+
+function parseReleaseNotes(raw: string): string[] {
+  const items: string[] = []
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    if (/^#+\s*/.test(line)) continue
+    if (/^[-*_]{3,}$/.test(line)) continue
+    const cleaned = line.replace(/^[-*•–—]\s+/, '').trim()
+    if (cleaned) items.push(cleaned)
+  }
+  return items
+}
+
+function renderInlineBold(text: string): ReactNode {
+  const parts: ReactNode[] = []
+  const pattern = /\*\*([^*]+)\*\*/g
+  let lastIndex = 0
+  let match: RegExpExecArray | null
+  let key = 0
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(text.slice(lastIndex, match.index))
+    }
+    parts.push(
+      <strong key={`b-${key++}`} className="font-medium text-foreground">
+        {match[1]}
+      </strong>,
+    )
+    lastIndex = pattern.lastIndex
+  }
+  if (lastIndex < text.length) {
+    parts.push(text.slice(lastIndex))
+  }
+  return parts.length === 1 ? parts[0] : parts
+}
 
 const ACTIVE_STATES = new Set<SystemUpdateState>([
   'checking',
@@ -118,6 +160,7 @@ function SystemUpdatePanel({
   refetch: () => Promise<void>
 }) {
   const [channelOverride, setChannelOverride] = useState<SystemUpdateChannel | null>(null)
+  const [notesExpanded, setNotesExpanded] = useState(false)
   const [confirmAction, setConfirmAction] = useState<'apply' | 'rollback' | null>(null)
   const [submitting, setSubmitting] = useState<'check' | 'apply' | 'rollback' | null>(null)
   const [reconnecting, setReconnecting] = useState<{
@@ -422,28 +465,86 @@ function SystemUpdatePanel({
         </div>
       )}
 
-      {available && (
-        <div className="space-y-2.5 rounded-lg border border-border bg-muted/25 p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <Mono className="text-[13px] font-semibold">{available.tag}</Mono>
-              <span className="text-[12px] text-muted-foreground">{dateTime(available.publishedAt)}</span>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-muted-foreground">
-              <span className="tabular-nums">{bytes(available.size)}</span>
-              <span className="inline-flex items-center gap-1 text-ok" title={`SHA-256: ${available.sha256}`}>
-                <ShieldCheck className="size-3.5" aria-hidden="true" />
-                <Mono className="text-[11px]">{available.sha256.slice(0, 12)}…</Mono>
-              </span>
-            </div>
-          </div>
-          {available.notes && (
-            <p className="whitespace-pre-line text-[12.5px] leading-relaxed text-muted-foreground">
-              {available.notes}
-            </p>
-          )}
+      {data.spaceWarning && data.spaceWarning.availableBytes < data.spaceWarning.requiredBytes && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-[12px]"
+        >
+          <span className="flex min-w-0 items-center gap-2 text-foreground">
+            <AlertTriangle className="size-3.5 shrink-0 text-warn" aria-hidden="true" />
+            <span className="min-w-0">
+              Недостаточно места на <Mono className="text-[11.5px]">{data.spaceWarning.mount}</Mono>: свободно{' '}
+              <span className="tabular font-medium">{bytes(data.spaceWarning.availableBytes)}</span>, нужно{' '}
+              <span className="tabular font-medium">{bytes(data.spaceWarning.requiredBytes)}</span>.
+            </span>
+          </span>
+          <a
+            href={href(compact ? '/system-preview' : '/system', { tab: 'storage' })}
+            className="shrink-0 font-medium text-foreground underline underline-offset-4 hover:text-primary"
+          >
+            Освободить место →
+          </a>
         </div>
       )}
+
+      {available && (() => {
+        const noteItems = available.notes ? parseReleaseNotes(available.notes) : []
+        const hasMoreNotes = noteItems.length > MAX_VISIBLE_NOTES
+        const visibleNotes = notesExpanded ? noteItems : noteItems.slice(0, MAX_VISIBLE_NOTES)
+        const releaseUrl = `${GITHUB_RELEASES_BASE}${encodeURIComponent(available.tag)}`
+        return (
+          <div className="space-y-2.5 rounded-lg border border-border bg-muted/25 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Mono className="text-[13px] font-semibold">{available.tag}</Mono>
+                <span className="text-[12px] text-muted-foreground">{dateTime(available.publishedAt)}</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-muted-foreground">
+                <span className="tabular-nums">{bytes(available.size)}</span>
+                <span className="inline-flex items-center gap-1 text-ok" title={`SHA-256: ${available.sha256}`}>
+                  <ShieldCheck className="size-3.5" aria-hidden="true" />
+                  <Mono className="text-[11px]">{available.sha256.slice(0, 12)}…</Mono>
+                </span>
+              </div>
+            </div>
+            {noteItems.length > 0 && (
+              <div className="space-y-1.5 border-t border-border/70 pt-2">
+                <h3 className="text-[12px] font-semibold text-foreground">Что нового</h3>
+                <ul className="space-y-1 text-[12.5px] leading-relaxed text-muted-foreground">
+                  {visibleNotes.map((item, idx) => (
+                    <li key={idx} className="flex items-start gap-2">
+                      <span aria-hidden="true" className="mt-2 size-1 shrink-0 rounded-full bg-muted-foreground/70" />
+                      <span className="min-w-0 [overflow-wrap:anywhere]">{renderInlineBold(item)}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[12px]">
+              {hasMoreNotes ? (
+                <button
+                  type="button"
+                  onClick={() => setNotesExpanded((v) => !v)}
+                  className="cursor-pointer font-medium text-foreground underline-offset-4 hover:underline"
+                >
+                  {notesExpanded ? 'Свернуть' : `Показать полностью (ещё ${noteItems.length - MAX_VISIBLE_NOTES})`}
+                </button>
+              ) : (
+                <span />
+              )}
+              <a
+                href={releaseUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+              >
+                Подробнее на GitHub
+                <ExternalLink className="size-3" aria-hidden="true" />
+              </a>
+            </div>
+          </div>
+        )
+      })()}
 
       <div className="flex flex-wrap items-center gap-2">
         <WriteButton

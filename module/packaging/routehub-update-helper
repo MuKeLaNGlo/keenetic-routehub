@@ -451,7 +451,7 @@ create_backup() {
     link_or_copy "$INSTALL_ROOT/sbin/routehub" "$BACKUP_TMP/sbin/routehub" 0755 || return 1
     record_manifest_file "sbin/routehub" "$cb_list"
 
-    backup_tree_into "$INSTALL_ROOT" "$BACKUP_TMP" "lib/routehub" 0755 "$cb_list" || return 1
+    backup_tree_into "$INSTALL_ROOT" "$BACKUP_TMP" "lib/routehub" preserve "$cb_list" || return 1
     backup_tree_into "$INSTALL_ROOT" "$BACKUP_TMP" "share/routehub" preserve "$cb_list" || return 1
     if [ -d "$INSTALL_ROOT/etc/routehub/zapret-strategies" ]; then
         for cb_arg in "$INSTALL_ROOT/etc/routehub/zapret-strategies"/*.args; do
@@ -498,8 +498,18 @@ mirror_live_files() {
             for ml_f in "$INSTALL_ROOT/lib/routehub"/*; do
                 [ -f "$ml_f" ] || continue
                 ml_name=$(basename "$ml_f")
-                atomic_copy "$ml_f" "$LIVE_DIR/helpers/$ml_name" 0755 || return 1
+                if [ -x "$ml_f" ]; then
+                    ml_mode=0755
+                else
+                    ml_mode=0644
+                fi
+                atomic_copy "$ml_f" "$LIVE_DIR/helpers/$ml_name" "$ml_mode" || return 1
             done
+            if [ -d "$INSTALL_ROOT/lib/routehub/zapret2" ]; then
+                copy_tree_into "$INSTALL_ROOT/lib/routehub" "$LIVE_DIR/helpers" "zapret2" preserve || return 1
+            else
+                rm -rf "$LIVE_DIR/helpers/zapret2"
+            fi
         fi
     fi
 }
@@ -513,13 +523,25 @@ install_from_tree() {
     # immune to ENOSPC); across filesystems (e.g. /tmp -> flash), falls back to
     # atomic_copy writing a fresh inode so the backup hard-link stays intact.
     link_or_copy "$ift_src/sbin/routehub" "$INSTALL_ROOT/sbin/routehub" 0755 || return 1
-    copy_tree_into "$ift_src" "$INSTALL_ROOT" "lib/routehub" 0755 || return 1
+    copy_tree_into "$ift_src" "$INSTALL_ROOT" "lib/routehub" preserve || return 1
+    if [ ! -d "$ift_src/lib/routehub/zapret2" ]; then
+        rm -rf "$INSTALL_ROOT/lib/routehub/zapret2" "$LIVE_DIR/helpers/zapret2"
+    fi
     copy_tree_into "$ift_src" "$INSTALL_ROOT" "share/routehub" preserve || return 1
     if [ -d "$ift_src/etc/routehub/zapret-strategies" ]; then
         for ift_arg in "$ift_src/etc/routehub/zapret-strategies"/*.args; do
             [ -f "$ift_arg" ] || continue
             ift_name=$(basename "$ift_arg")
             atomic_copy "$ift_arg" "$INSTALL_ROOT/etc/routehub/zapret-strategies/$ift_name" 0600 || return 1
+        done
+    fi
+    if [ -d "$INSTALL_ROOT/etc/routehub/zapret-strategies" ]; then
+        for ift_old in "$INSTALL_ROOT/etc/routehub/zapret-strategies"/*.args; do
+            [ -f "$ift_old" ] || continue
+            ift_old_name=$(basename "$ift_old")
+            if [ ! -f "$ift_src/etc/routehub/zapret-strategies/$ift_old_name" ]; then
+                rm -f "$ift_old"
+            fi
         done
     fi
     if [ "$INSTALL_MODE" = "entware" ]; then

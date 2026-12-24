@@ -243,6 +243,33 @@ fn ipv6_label(address: Ipv6Addr) -> u8 {
     }
 }
 
+#[cfg(target_os = "linux")]
+const TPROXY_OUTBOUND_MARK: u32 = 0x53000;
+
+#[cfg(target_os = "linux")]
+fn set_outbound_mark(socket: &UdpSocket) {
+    use std::os::fd::AsRawFd;
+    let mark: libc::c_uint = TPROXY_OUTBOUND_MARK;
+    // Best-effort SO_MARK = 0x53000 so outer AmneziaWG packets bypass TPROXY/redirect loops.
+    // EPERM (unprivileged tests/containers) and unsupported kernels are non-fatal.
+    // SAFETY: mark is a live u32 and fd belongs to the live UdpSocket.
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            (&mark as *const libc::c_uint).cast(),
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EPERM) {
+            let _ = err;
+        }
+    }
+}
+
 async fn open_endpoint(endpoint: &str) -> io::Result<UdpSocket> {
     let mut peers = tokio::net::lookup_host(endpoint).await?.collect::<Vec<_>>();
     // Match the Go adapter on dual-stack hostnames. UDP connect cannot tell us
@@ -262,6 +289,8 @@ async fn open_endpoint(endpoint: &str) -> io::Result<UdpSocket> {
                 continue;
             }
         };
+        #[cfg(target_os = "linux")]
+        set_outbound_mark(&socket);
         match socket.connect(peer).await {
             Ok(()) => return Ok(socket),
             Err(error) => last_error = error,

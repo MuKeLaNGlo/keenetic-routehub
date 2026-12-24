@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Clock, HardDrive, Loader2, RefreshCw, Sparkles, Trash2 } from 'lucide-react'
+import { ChevronDown, HardDrive, Loader2, RefreshCw, Sparkles, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/api'
 import type {
@@ -46,7 +46,7 @@ interface StackedSegment {
 }
 
 const INTERVAL_OPTIONS = [
-  { value: '6', label: 'Каждые 6 ч' },
+  { value: '6', label: '6 ч' },
   { value: '12', label: '12 ч' },
   { value: '24', label: '24 ч' },
 ]
@@ -146,6 +146,8 @@ function StoragePanel({
   const [savingAuto, setSavingAuto] = useState(false)
 
   const installMount = data.mounts.find((m) => m.id === 'install') ?? data.mounts[0]
+  const tmpMount = data.mounts.find((m) => m.id === 'tmp')
+  const extraMounts = data.mounts.filter((m) => m !== installMount && m !== tmpMount)
   const backupsBytes = data.breakdown.backupsBytes ?? 0
   const knownFlashBytes =
     data.breakdown.xrayCoreBytes
@@ -315,14 +317,6 @@ function StoragePanel({
   const rollbackDisabled = busy || disabledByUpdate || !data.rollbackAvailable
   const safeDisabled = busy || disabledByUpdate || safeReclaimable <= 0
 
-  const rollbackReason = disabledByUpdate
-    ? 'Очистка недоступна во время обновления RouteHub'
-    : !data.rollbackAvailable
-      ? 'Копия для отката отсутствует'
-      : busy
-        ? 'Выполняется очистка'
-        : undefined
-
   const safeReason = disabledByUpdate
     ? 'Очистка недоступна во время обновления RouteHub'
     : safeReclaimable <= 0
@@ -378,295 +372,169 @@ function StoragePanel({
     ? [...INTERVAL_OPTIONS, { value: intervalValue, label: `${auto.intervalHours} ч` }]
     : INTERVAL_OPTIONS
 
+  const visibleRows = rows.filter((row) => row.bytes > 0 || row.reclaimable > 0)
+  const installPct = installMount ? mountPercent(installMount) : null
+  const installTone = installPct == null ? 'muted' : installPct >= 90 ? 'bad' : installPct >= 75 ? 'warn' : 'ok'
+  const installBarTone = installPct == null ? 'bg-info' : installPct >= 90 ? 'bg-bad' : installPct >= 75 ? 'bg-warn' : 'bg-info'
+  const tmpPct = tmpMount ? mountPercent(tmpMount) : null
+  const tmpHigh = tmpPct != null && tmpPct >= 75
+
   return (
     <Panel className={cn('space-y-4', compact ? 'p-3.5 sm:p-4' : 'p-4')}>
-      {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
-        <div className="min-w-0 space-y-0.5">
+      {/* Row 1: Header + primary mount progress bar + slim /tmp note */}
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <HardDrive className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
             <h2 className="text-[15px] font-semibold">Хранилище</h2>
-            {data.reclaimableBytes > 0 && (
-              <StatusBadge tone="muted">можно освободить {bytes(data.reclaimableBytes)}</StatusBadge>
+            {installPct != null && (
+              <StatusBadge tone={installTone} className="tabular">{installPct}% занято</StatusBadge>
             )}
           </div>
-          <p className="text-[12px] text-muted-foreground">
-            Разделы установки и временной памяти, детальная разбивка файлов и управление очисткой.
-          </p>
-        </div>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          disabled={refreshing || busy}
-          onClick={() => void onRefresh()}
-          aria-label="Обновить сведения о хранилище"
-        >
-          <RefreshCw className={cn('size-3.5', refreshing && 'animate-spin')} aria-hidden="true" />
-          Обновить
-        </Button>
-      </div>
-
-      {/* Top primary action bar */}
-      {api.cleanupSystemStorage && (
-        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border/80 bg-muted/30 px-3 py-2.5">
-          <WriteButton
-            variant="default"
+          <Button
+            type="button"
+            variant="ghost"
             size="sm"
-            disabled={safeDisabled}
-            reason={safeReason}
-            onClick={() =>
-              void runCleanup(
-                'allSafe',
-                data.reclaimableByCategory !== undefined
-                  ? { allSafe: true }
-                  : { pruneRevisions: true, cleanLogs: true, cleanTemp: true },
-              )
-            }
+            disabled={refreshing || busy}
+            onClick={() => void onRefresh()}
+            aria-label="Обновить сведения о хранилище"
           >
-            {cleaning === 'allSafe'
-              ? <Loader2 className="animate-spin" aria-hidden="true" />
-              : <Sparkles aria-hidden="true" />}
-            <span>
-              Очистить весь мусор
-              {safeReclaimable > 0 && (
-                <span className="ml-1 tabular opacity-85">· {bytes(safeReclaimable)}</span>
-              )}
-            </span>
-          </WriteButton>
-          {data.rollbackAvailable && (
-            <WriteButton
-              variant="outline"
-              size="sm"
-              disabled={rollbackDisabled}
-              reason={rollbackReason}
-              onClick={() => setConfirmRollback(true)}
+            <RefreshCw className={cn('size-3.5', refreshing && 'animate-spin')} aria-hidden="true" />
+            Обновить
+          </Button>
+        </div>
+
+        {installMount && installPct != null && (
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-[12px]">
+              <span className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                <span className="[overflow-wrap:anywhere]">{installMount.label}</span>
+                <Mono className="text-[11px] font-normal text-muted-foreground">{installMount.path}</Mono>
+              </span>
+              <span className="tabular text-muted-foreground">
+                Занято {bytes(installMount.usedBytes)} из {bytes(installMount.totalBytes)} · свободно {bytes(installMount.availableBytes)}
+              </span>
+            </div>
+            <div
+              className="h-2 w-full overflow-hidden rounded-full bg-muted"
+              role="progressbar"
+              aria-valuenow={installPct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-label={`${installMount.label} (${installMount.path})`}
             >
-              {cleaning === 'rollback'
-                ? <Loader2 className="animate-spin" aria-hidden="true" />
-                : <Trash2 aria-hidden="true" />}
-              <span>
-                Удалить копию отката
-                {data.breakdown.rollbackBytes > 0 && (
-                  <span className="ml-1 tabular text-muted-foreground">· {bytes(data.breakdown.rollbackBytes)}</span>
-                )}
-              </span>
-            </WriteButton>
-          )}
-          {safeReclaimable <= 0 && !disabledByUpdate && (
-            <span className="text-[12px] text-muted-foreground">
-              Безопасного мусора нет
-            </span>
-          )}
-        </div>
-      )}
+              <div className={cn('h-full rounded-full transition-all', installBarTone)} style={{ width: `${installPct}%` }} />
+            </div>
+          </div>
+        )}
 
-      {disabledByUpdate && (
-        <Notice tone="info" title="Идёт обновление RouteHub">
-          Очистка хранилища временно заблокирована до завершения операции обновления.
-        </Notice>
-      )}
-
-      {/* Mount bars */}
-      {data.mounts.length > 0 && (
-        <div className="grid gap-3 sm:grid-cols-2">
-          {data.mounts.map((mount) => {
-            const pct = mountPercent(mount)
-            const barTone = pct >= 90 ? 'bg-bad' : pct >= 75 ? 'bg-warn' : 'bg-info'
-            return (
-              <div key={mount.id} className="space-y-1.5 rounded-lg bg-muted/45 px-3 py-2.5">
-                <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
-                  <div className="min-w-0 flex items-center gap-1.5">
-                    <span className="text-[12.5px] font-medium [overflow-wrap:anywhere]">{mount.label}</span>
-                    <Mono className="text-[11px] text-muted-foreground">{mount.path}</Mono>
-                  </div>
-                  <span className="tabular text-[11.5px] font-medium text-muted-foreground">{pct}%</span>
-                </div>
-                <div
-                  className="h-2 w-full overflow-hidden rounded-full bg-muted"
-                  role="progressbar"
-                  aria-valuenow={pct}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-label={`${mount.label} (${mount.path})`}
-                >
-                  <div className={cn('h-full rounded-full transition-all', barTone)} style={{ width: `${pct}%` }} />
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-x-2 text-[11.5px] text-muted-foreground tabular">
-                  <span>Занято {bytes(mount.usedBytes)} из {bytes(mount.totalBytes)}</span>
-                  <span>Свободно {bytes(mount.availableBytes)}</span>
-                </div>
+        {tmpMount && tmpPct != null && (
+          tmpHigh ? (
+            <div className="space-y-1.5 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2">
+              <div className="flex flex-wrap items-baseline justify-between gap-2 text-[12px]">
+                <span className="font-medium text-foreground">
+                  {tmpMount.label} <Mono className="text-[11px] font-normal text-muted-foreground">{tmpMount.path}</Mono>
+                </span>
+                <span className={cn('tabular font-medium', tmpPct >= 90 ? 'text-bad' : 'text-warn')}>
+                  {tmpPct}% · свободно {bytes(tmpMount.availableBytes)}
+                </span>
               </div>
-            )
-          })}
-        </div>
-      )}
-
-      {/* Multi-segment stacked breakdown bar for install mount */}
-      {stackedTotal > 0 && (
-        <div className="space-y-2 rounded-lg border border-border/80 bg-muted/20 px-3 py-2.5">
-          <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
-            <span className="text-[12px] font-medium text-foreground">
-              Что занимает место{installMount ? ` (${installMount.path})` : ''}
-            </span>
-            <span className="tabular text-[11.5px] text-muted-foreground">
-              Всего учтено {bytes(stackedTotal)}
-            </span>
-          </div>
-          <div
-            className="flex h-3 w-full gap-0.5 overflow-hidden rounded-full bg-muted p-0.5"
-            role="img"
-            aria-label="Диаграмма занятого места по категориям"
-          >
-            {visibleSegments.map((seg) => {
-              const pct = (seg.bytes / stackedTotal) * 100
-              return (
-                <Tooltip key={seg.id}>
-                  <TooltipTrigger
-                    render={
-                      <span
-                        className={cn(
-                          'h-full min-w-[3px] first:rounded-l-full last:rounded-r-full transition-all',
-                          seg.colorClass,
-                        )}
-                        style={{ width: `${pct}%` }}
-                      />
-                    }
-                  />
-                  <TooltipContent>
-                    <span className="font-medium">{seg.label}</span>
-                    <span className="ml-1.5 tabular">
-                      {bytes(seg.bytes)} ({formatShare(seg.bytes, stackedTotal)})
-                    </span>
-                  </TooltipContent>
-                </Tooltip>
-              )
-            })}
-          </div>
-          <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-            {visibleSegments.map((seg) => (
-              <span key={seg.id} className="inline-flex items-center gap-1.5">
-                <span className={cn('size-2 shrink-0 rounded-full', seg.colorClass)} aria-hidden="true" />
-                <span>{seg.label}</span>
-                <span className="tabular text-foreground/80">{formatShare(seg.bytes, stackedTotal)}</span>
-              </span>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Detailed component list */}
-      <div className="space-y-1.5">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <span className="text-[12px] font-medium text-muted-foreground">
-            Детальная разбивка по компонентам
-          </span>
-          <span className="text-[11px] text-muted-foreground">Размер · доля</span>
-        </div>
-        <ul className="divide-y divide-border/80 overflow-hidden rounded-lg border border-border/80 bg-card">
-          {rows.map((row) => {
-            const share = formatShare(row.bytes, stackedTotal)
-            const canCleanRow = Boolean(api.cleanupSystemStorage && row.cleanupKey && row.reclaimable > 0)
-            const isRowCleaning = cleaning === row.cleanupKey
-            const rowDisabled = busy || disabledByUpdate
-            const rowReason = disabledByUpdate
-              ? 'Очистка недоступна во время обновления RouteHub'
-              : busy
-                ? 'Выполняется очистка'
-                : undefined
-            return (
-              <li
-                key={row.id}
-                className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3 py-2 text-[12.5px]"
+              <div
+                className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
+                role="progressbar"
+                aria-valuenow={tmpPct}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-label={`${tmpMount.label} (${tmpMount.path})`}
               >
-                <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                  <span className={cn('size-2.5 shrink-0 rounded-full', row.dotClass)} aria-hidden="true" />
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-medium text-foreground">{row.label}</span>
-                      {row.reclaimable > 0 && (
-                        <StatusBadge
-                          tone={row.confirmKind ? 'warn' : 'muted'}
-                          className="h-4.5 px-1.5 text-[10.5px]"
-                        >
-                          {row.reclaimLabel ?? 'мусор'}: {bytes(row.reclaimable)}
-                        </StatusBadge>
-                      )}
-                      {row.extraBadge && (
-                        <StatusBadge
-                          tone={row.extraBadge.tone}
-                          className="h-4.5 px-1.5 text-[10.5px]"
-                        >
-                          {row.extraBadge.label}
-                        </StatusBadge>
-                      )}
-                    </div>
-                    {row.description !== row.label && (
-                      <div className="text-[11.5px] text-muted-foreground">{row.description}</div>
-                    )}
-                    {row.hint && (
-                      <div className={cn('text-[11.5px]', row.hintTone === 'warn' ? 'text-warn' : 'text-muted-foreground')}>
-                        {row.hint}
-                      </div>
-                    )}
-                  </div>
-                </div>
-                <div className="flex shrink-0 items-center gap-2.5">
-                  <div className="text-right tabular">
-                    <span className="font-medium text-foreground">{bytes(row.bytes)}</span>
-                    <span className="ml-1.5 text-[11.5px] text-muted-foreground">{share}</span>
-                  </div>
-                  {canCleanRow && row.cleanupKey && row.cleanupReq && (
-                    <WriteButton
-                      variant="outline"
-                      size="xs"
-                      disabled={rowDisabled}
-                      reason={rowReason}
-                      onClick={() => {
-                        if (row.confirmKind === 'rollback') {
-                          setConfirmRollback(true)
-                        } else if (row.confirmKind === 'managedXray') {
-                          setConfirmManagedXray(true)
-                        } else {
-                          void runCleanup(row.cleanupKey!, row.cleanupReq!)
-                        }
-                      }}
-                    >
-                      {isRowCleaning
-                        ? <Loader2 className="animate-spin" aria-hidden="true" />
-                        : <Trash2 aria-hidden="true" />}
-                      {row.actionLabel ?? 'Очистить'}
-                    </WriteButton>
-                  )}
-                </div>
-              </li>
-            )
-          })}
-        </ul>
+                <div className={cn('h-full rounded-full transition-all', tmpPct >= 90 ? 'bg-bad' : 'bg-warn')} style={{ width: `${tmpPct}%` }} />
+              </div>
+            </div>
+          ) : (
+            <p className="tabular text-[12px] text-muted-foreground">
+              {tmpMount.label} (<Mono className="text-[11.5px]">{tmpMount.path}</Mono>): занято {bytes(tmpMount.usedBytes)} из {bytes(tmpMount.totalBytes)} ({tmpPct}%)
+            </p>
+          )
+        )}
+
+        {extraMounts.map((mount) => {
+          const pct = mountPercent(mount)
+          return (
+            <p key={mount.id} className="tabular text-[12px] text-muted-foreground">
+              {mount.label} (<Mono className="text-[11.5px]">{mount.path}</Mono>): занято {bytes(mount.usedBytes)} из {bytes(mount.totalBytes)} ({pct}%)
+            </p>
+          )
+        })}
+
+        {disabledByUpdate && (
+          <Notice tone="info" title="Идёт обновление RouteHub">
+            Очистка хранилища временно заблокирована до завершения операции обновления.
+          </Notice>
+        )}
       </div>
 
-      {/* Automatic Cleanup panel */}
-      {auto && (
-        <div className="space-y-2.5 rounded-lg border border-border/80 bg-muted/25 p-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5">
-            <div className="min-w-0 space-y-0.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <Clock className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                <span className="text-[13px] font-medium">Автоматическая очистка мусора</span>
-                <StatusBadge tone={auto.enabled ? 'ok' : 'muted'}>
-                  {auto.enabled ? 'Включена' : 'Выключена'}
-                </StatusBadge>
-                {savingAuto && <Loader2 className="size-3.5 animate-spin text-muted-foreground" aria-hidden="true" />}
-              </div>
-              <p className="text-[11.5px] leading-relaxed text-muted-foreground">
-                Автоочистка безопасно удаляет старые ревизии, ротированные логи, осиротевшие временные файлы и бэкапы. Активная копия отката не удаляется автоматически.
-              </p>
-            </div>
+      {/* Row 2: Single action strip (1-click cleanup + inline Auto-cleanup switch & interval) */}
+      {(api.cleanupSystemStorage || auto) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/80 bg-muted/25 px-3.5 py-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            {api.cleanupSystemStorage && (
+              safeReclaimable > 0 ? (
+                <WriteButton
+                  variant="default"
+                  size="sm"
+                  disabled={safeDisabled}
+                  reason={safeReason}
+                  onClick={() =>
+                    void runCleanup(
+                      'allSafe',
+                      data.reclaimableByCategory !== undefined
+                        ? { allSafe: true }
+                        : { pruneRevisions: true, cleanLogs: true, cleanTemp: true },
+                    )
+                  }
+                >
+                  {cleaning === 'allSafe'
+                    ? <Loader2 className="animate-spin" aria-hidden="true" />
+                    : <Sparkles aria-hidden="true" />}
+                  <span>
+                    Очистить мусор · <span className="tabular">{bytes(safeReclaimable)}</span>
+                  </span>
+                </WriteButton>
+              ) : (
+                <StatusBadge tone="ok">Мусора нет</StatusBadge>
+              )
+            )}
+          </div>
 
+          {auto && (
             <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex items-center gap-2">
+                <span className="text-[12.5px] font-medium text-foreground">Автоочистка</span>
+                {savingAuto && <Loader2 className="size-3.5 animate-spin text-muted-foreground" aria-hidden="true" />}
+                {(() => {
+                  const switchDisabled = !canWrite || savingAuto || !api.updateStorageSettings
+                  const toggle = (
+                    <Switch
+                      checked={auto.enabled}
+                      disabled={switchDisabled}
+                      aria-label="Автоочистка мусора"
+                      onCheckedChange={(checked) => void updateAutoCleanup(checked, auto.intervalHours)}
+                    />
+                  )
+                  if (!canWrite) {
+                    return (
+                      <Tooltip>
+                        <TooltipTrigger render={<span className="inline-flex" tabIndex={0} />}>{toggle}</TooltipTrigger>
+                        <TooltipContent className="max-w-64">{READ_ONLY_REASON}</TooltipContent>
+                      </Tooltip>
+                    )
+                  }
+                  return toggle
+                })()}
+              </div>
               <Segmented
                 size="sm"
-                aria-label="Интервал автоматической очистки"
+                aria-label="Интервал автоочистки"
                 value={intervalValue}
                 onChange={(v) => {
                   const hours = Number(v)
@@ -684,65 +552,199 @@ function StoragePanel({
                       : undefined,
                 }))}
               />
-
-              {(() => {
-                const switchDisabled = !canWrite || savingAuto || !api.updateStorageSettings
-                const toggle = (
-                  <Switch
-                    checked={auto.enabled}
-                    disabled={switchDisabled}
-                    aria-label="Автоматическая очистка мусора"
-                    onCheckedChange={(checked) => void updateAutoCleanup(checked, auto.intervalHours)}
-                  />
-                )
-                if (!canWrite) {
-                  return (
-                    <Tooltip>
-                      <TooltipTrigger render={<span className="inline-flex" tabIndex={0} />}>{toggle}</TooltipTrigger>
-                      <TooltipContent className="max-w-64">{READ_ONLY_REASON}</TooltipContent>
-                    </Tooltip>
-                  )
-                }
-                return toggle
-              })()}
             </div>
-          </div>
-
-          {auto.enabled && (
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-border/70 pt-2 text-[11.5px] text-muted-foreground">
-              <span>
-                Последняя проверка:{' '}
-                <span className="text-foreground/90">
-                  {auto.lastRunAt ? <TimeAgo at={auto.lastRunAt} /> : 'ещё не запускалась'}
-                </span>
-              </span>
-              {auto.nextRunAt && (
-                <span>
-                  Следующая:{' '}
-                  <span className="text-foreground/90">
-                    <TimeAgo at={auto.nextRunAt} />
-                  </span>
-                </span>
-              )}
-              <span className="tabular">
-                Освобождено всего:{' '}
-                <span className="font-medium text-foreground/90">{bytes(auto.totalFreedBytes)}</span>
-                {auto.lastFreedBytes > 0 && (
-                  <span className="ml-1 text-muted-foreground">
-                    (последний раз {bytes(auto.lastFreedBytes)})
-                  </span>
-                )}
-              </span>
-            </div>
-          )}
-
-          {auto.lastError && (
-            <Notice tone="warn" title="Ошибка последней автоочистки">
-              {auto.lastError}
-            </Notice>
           )}
         </div>
       )}
+
+      {auto?.lastError && (
+        <Notice tone="warn" title="Ошибка последней автоочистки">
+          {auto.lastError}
+        </Notice>
+      )}
+
+      {/* Row 3: Single collapsible details (closed by default) */}
+      <details className="group rounded-xl border border-border/80 bg-card">
+        <summary className="flex min-h-10 cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2 text-[13px] font-medium text-foreground hover:bg-surface-2 [&::-webkit-details-marker]:hidden">
+          <span>Подробная разбивка и файлы</span>
+          <span className="flex items-center gap-2 text-[12px] font-normal text-muted-foreground">
+            {data.rollbackAvailable && data.breakdown.rollbackBytes > 0 && (
+              <span className="hidden sm:inline">Копия отката {bytes(data.breakdown.rollbackBytes)}</span>
+            )}
+            <ChevronDown className="size-4 shrink-0 transition-transform group-open:rotate-180" aria-hidden="true" />
+          </span>
+        </summary>
+
+        <div className="space-y-4 border-t border-border/80 p-3.5">
+          {stackedTotal > 0 && (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-[12px]">
+                <span className="font-medium text-foreground">
+                  Занято по категориям{installMount ? ` (${installMount.path})` : ''}
+                </span>
+                <span className="tabular text-[11.5px] text-muted-foreground">
+                  Учтено {bytes(stackedTotal)}
+                </span>
+              </div>
+              <div
+                className="flex h-2.5 w-full gap-0.5 overflow-hidden rounded-full bg-muted p-0.5"
+                role="img"
+                aria-label="Диаграмма занятого места по категориям"
+              >
+                {visibleSegments.map((seg) => {
+                  const pct = (seg.bytes / stackedTotal) * 100
+                  return (
+                    <Tooltip key={seg.id}>
+                      <TooltipTrigger
+                        render={
+                          <span
+                            className={cn(
+                              'h-full min-w-[3px] first:rounded-l-full last:rounded-r-full transition-all',
+                              seg.colorClass,
+                            )}
+                            style={{ width: `${pct}%` }}
+                          />
+                        }
+                      />
+                      <TooltipContent>
+                        <span className="font-medium">{seg.label}</span>
+                        <span className="ml-1.5 tabular">
+                          {bytes(seg.bytes)} ({formatShare(seg.bytes, stackedTotal)})
+                        </span>
+                      </TooltipContent>
+                    </Tooltip>
+                  )
+                })}
+              </div>
+              <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                {visibleSegments.map((seg) => (
+                  <span key={seg.id} className="inline-flex items-center gap-1.5">
+                    <span className={cn('size-2 shrink-0 rounded-full', seg.colorClass)} aria-hidden="true" />
+                    <span>{seg.label}</span>
+                    <span className="tabular text-foreground/80">{formatShare(seg.bytes, stackedTotal)}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {visibleRows.length > 0 && (
+            <ul className="divide-y divide-border/80 overflow-hidden rounded-lg border border-border/80 bg-background">
+              {visibleRows.map((row) => {
+                const share = formatShare(row.bytes, stackedTotal)
+                const canCleanRow = Boolean(api.cleanupSystemStorage && row.cleanupKey && row.reclaimable > 0)
+                const isRowCleaning = cleaning === row.cleanupKey
+                const rowDisabled = busy || disabledByUpdate
+                const rowReason = disabledByUpdate
+                  ? 'Очистка недоступна во время обновления RouteHub'
+                  : busy
+                    ? 'Выполняется очистка'
+                    : undefined
+                return (
+                  <li
+                    key={row.id}
+                    className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3 py-2 text-[12.5px]"
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                      <span className={cn('size-2.5 shrink-0 rounded-full', row.dotClass)} aria-hidden="true" />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-foreground">{row.label}</span>
+                          {row.reclaimable > 0 && (
+                            <StatusBadge
+                              tone={row.confirmKind ? 'warn' : 'muted'}
+                              className="h-4.5 px-1.5 text-[10.5px]"
+                            >
+                              {row.reclaimLabel ?? 'мусор'}: {bytes(row.reclaimable)}
+                            </StatusBadge>
+                          )}
+                          {row.extraBadge && (
+                            <StatusBadge
+                              tone={row.extraBadge.tone}
+                              className="h-4.5 px-1.5 text-[10.5px]"
+                            >
+                              {row.extraBadge.label}
+                            </StatusBadge>
+                          )}
+                        </div>
+                        {row.description !== row.label && (
+                          <div className="text-[11.5px] text-muted-foreground">{row.description}</div>
+                        )}
+                        {row.hint && (
+                          <div className={cn('text-[11.5px]', row.hintTone === 'warn' ? 'text-warn' : 'text-muted-foreground')}>
+                            {row.hint}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2.5">
+                      <div className="text-right tabular">
+                        <span className="font-medium text-foreground">{bytes(row.bytes)}</span>
+                        <span className="ml-1.5 text-[11.5px] text-muted-foreground">{share}</span>
+                      </div>
+                      {canCleanRow && row.cleanupKey && row.cleanupReq && (
+                        <WriteButton
+                          variant="outline"
+                          size="xs"
+                          disabled={rowDisabled}
+                          reason={rowReason}
+                          onClick={() => {
+                            if (row.confirmKind === 'rollback') {
+                              setConfirmRollback(true)
+                            } else if (row.confirmKind === 'managedXray') {
+                              setConfirmManagedXray(true)
+                            } else {
+                              void runCleanup(row.cleanupKey!, row.cleanupReq!)
+                            }
+                          }}
+                        >
+                          {isRowCleaning
+                            ? <Loader2 className="animate-spin" aria-hidden="true" />
+                            : <Trash2 aria-hidden="true" />}
+                          {row.actionLabel ?? 'Очистить'}
+                        </WriteButton>
+                      )}
+                    </div>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+
+          {auto && (
+            <div className="space-y-1 border-t border-border/70 pt-2.5 text-[11.5px] text-muted-foreground">
+              <p>
+                Автоочистка безопасно удаляет старые ревизии, ротированные логи, осиротевшие временные файлы и бэкапы. Активная копия отката не удаляется автоматически.
+              </p>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                <span>
+                  Последняя проверка:{' '}
+                  <span className="text-foreground/90">
+                    {auto.lastRunAt ? <TimeAgo at={auto.lastRunAt} /> : 'ещё не запускалась'}
+                  </span>
+                </span>
+                {auto.enabled && auto.nextRunAt && (
+                  <span>
+                    Следующая:{' '}
+                    <span className="text-foreground/90">
+                      <TimeAgo at={auto.nextRunAt} />
+                    </span>
+                  </span>
+                )}
+                <span className="tabular">
+                  Освобождено всего:{' '}
+                  <span className="font-medium text-foreground/90">{bytes(auto.totalFreedBytes)}</span>
+                  {auto.lastFreedBytes > 0 && (
+                    <span className="ml-1 text-muted-foreground">
+                      (последний раз {bytes(auto.lastFreedBytes)})
+                    </span>
+                  )}
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+      </details>
 
       {/* Rollback delete confirmation modal */}
       <Modal

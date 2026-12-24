@@ -1,7 +1,7 @@
 import { useEffect, useId, useState, type ReactNode } from 'react'
-import { Activity, Check, ChevronRight, Loader2, RefreshCw, Search, Upload } from 'lucide-react'
+import { Activity, Check, ChevronRight, Layers, Loader2, RefreshCw, Search, Upload } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import type { Profile, Subscription, SubscriptionPreview, SubscriptionStatus } from '@/api/contract'
+import type { ExitGroup, Profile, Runtime, Subscription, SubscriptionPreview, SubscriptionStatus } from '@/api/contract'
 import { TimeAgo, WriteButton } from '@/components/rh/controls'
 import { Notice } from '@/components/rh/layout'
 import { DetailSheet, Modal } from '@/components/rh/sheet'
@@ -24,16 +24,55 @@ import { useVpnProfiles } from './useVpnProfiles'
 type Catalog = ReturnType<typeof useVpnProfiles>
 const pickerParam = 'vpnProfiles'
 const profileCount = (length: number) => count(length, ['профиль', 'профиля', 'профилей'])
+const groupCount = (length: number) => count(length, ['группа', 'группы', 'групп'])
+
+function resolveGroupStatus(group: ExitGroup, profiles: Profile[], runtime?: Runtime) {
+  const grt = runtime?.groups[group.id]
+  const failed = grt?.state === 'failed'
+  const activeMember = !failed && grt?.selectedProfileId
+    ? profiles.find((p) => p.id === grt.selectedProfileId)
+    : !grt
+      ? group.memberIds.map((id) => profiles.find((p) => p.id === id)).find(Boolean)
+      : undefined
+  const onBackup = Boolean(
+    activeMember
+    && group.mode === 'failover'
+    && !group.pin
+    && group.memberIds[0]
+    && activeMember.id !== group.memberIds[0],
+  )
+  const badge: { tone: Tone; label: string } = failed
+    ? { tone: 'bad', label: 'Отказ' }
+    : grt?.state === 'degraded'
+      ? { tone: 'warn', label: 'Переключается' }
+      : onBackup
+        ? { tone: 'warn', label: 'Резерв' }
+        : group.mode === 'failover'
+          ? { tone: 'ok', label: 'Авторезерв' }
+          : group.mode === 'best'
+            ? { tone: 'ok', label: 'Лучший' }
+            : { tone: 'muted', label: 'Вручную' }
+  return { grt, failed, activeMember, onBackup, badge }
+}
+
 export function VpnProfilePicker() {
   const route = useRoute()
   const open = route.query.get(pickerParam) === '1'
   const catalog = useVpnProfiles()
-  const { activeId, profiles, preview, previewBusyId, closeSubscriptionPreview, profileSwitch } = catalog
+  const { activeId, profiles, exitGroups, preview, previewBusyId, closeSubscriptionPreview, profileSwitch } = catalog
   const probes = useSubscriptionPreviewProbes(preview?.result)
   const [showSwitch, setShowSwitch] = useState(false)
   const switchOpen = open && (showSwitch || profileSwitch.busy) && !!profileSwitch.state
-  const primary = profiles.find((profile) => profile.id === activeId)
-  const label = primary ? profileLabel(primary) : catalog.loading ? 'Загрузка…' : 'Выбрать профиль'
+  const activeGroup = exitGroups.find((group) => group.id === activeId)
+  const groupState = activeGroup ? resolveGroupStatus(activeGroup, profiles, catalog.runtime) : null
+  const primary = activeGroup ? undefined : profiles.find((profile) => profile.id === activeId)
+  const label = activeGroup
+    ? `Группа · ${activeGroup.name}`
+    : primary
+      ? profileLabel(primary)
+      : catalog.loading
+        ? 'Загрузка…'
+        : 'Выбрать профиль'
   const refreshing = preview ? catalog.isRefreshing(preview.subscription.id) : false
 
   useEffect(() => {
@@ -48,8 +87,8 @@ export function VpnProfilePicker() {
     closeQuery(pickerParam)
   }
 
-  function select(profile: Profile) {
-    if (profileSwitch.start(profile)) setShowSwitch(true)
+  function select(item: Profile | ExitGroup) {
+    if (profileSwitch.start(item)) setShowSwitch(true)
   }
 
   function reviewDraft() {
@@ -68,15 +107,36 @@ export function VpnProfilePicker() {
           setShowSwitch(profileSwitch.busy)
           setQuery({ [pickerParam]: '1' })
         }}
-        className="relative mx-auto flex min-h-14 w-full max-w-[450px] cursor-pointer flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-border bg-card py-2 pr-8 pl-3 text-left hover:bg-surface-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+        className="relative flex min-h-14 w-full cursor-pointer flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-border bg-card py-2 pr-8 pl-3 text-left hover:bg-surface-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
       >
         <span className="min-w-[min(100%,7rem)] flex-1">
-          <span className="block text-[11.5px] leading-snug text-muted-foreground">Основной профиль VPN</span>
+          <span className="block text-[11.5px] leading-snug text-muted-foreground">
+            {activeGroup ? 'Основной выход VPN' : 'Основной профиль VPN'}
+          </span>
           <span className="mt-0.5 block truncate text-[13.5px] leading-snug font-semibold" title={label}>{label}</span>
-          {primary && <span className="mt-0.5 block text-[11.5px] leading-snug break-words text-muted-foreground">{profileFormatSummary(primary)}</span>}
+          {activeGroup && groupState ? (
+            <span className="mt-0.5 block text-[11.5px] leading-snug break-words text-muted-foreground">
+              {groupState.failed
+                ? (groupState.grt?.fallback?.description ?? 'Все профили группы недоступны')
+                : groupState.activeMember
+                  ? `Активен: ${profileLabel(groupState.activeMember)} · ${profileFormatSummary(groupState.activeMember)}`
+                  : 'Выбор активного профиля…'}
+            </span>
+          ) : (
+            primary && <span className="mt-0.5 block text-[11.5px] leading-snug break-words text-muted-foreground">{profileFormatSummary(primary)}</span>
+          )}
         </span>
         <span className="flex shrink-0 flex-col items-end gap-1 text-[12.5px]">
-          {primary && <ProbeBadge probe={effectiveProbe(primary, catalog.runtime)} compact />}
+          {activeGroup && groupState ? (
+            <>
+              {groupState.activeMember && !groupState.failed && (
+                <ProbeBadge probe={effectiveProbe(groupState.activeMember, catalog.runtime)} compact />
+              )}
+              <StatusBadge tone={groupState.badge.tone}>{groupState.badge.label}</StatusBadge>
+            </>
+          ) : (
+            primary && <ProbeBadge probe={effectiveProbe(primary, catalog.runtime)} compact />
+          )}
           {profileSwitch.busy && <StatusBadge tone="info" icon={<Loader2 className="motion-safe:animate-spin" />}>Переключаем…</StatusBadge>}
         </span>
         <ChevronRight className="absolute top-1/2 right-2.5 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
@@ -197,22 +257,33 @@ function ProfileSwitchModal({ open, state, busy, outdated, onClose, onBack, onRe
   )
 }
 
-function ProfileCatalog({ catalog, onSelect }: { catalog: Catalog; onSelect: (profile: Profile) => void }) {
-  const { profiles, subscriptions, subscriptionStatuses, loading, error } = catalog
+function ProfileCatalog({ catalog, onSelect }: { catalog: Catalog; onSelect: (item: Profile | ExitGroup) => void }) {
+  const { profiles, exitGroups, subscriptions, subscriptionStatuses, loading, error } = catalog
   const { data: server, error: serverError } = useServerConfig()
   const { data: runtime, error: runtimeError } = useRuntime()
   const [query, setQuery] = useState('')
   const visibleProfiles = profiles.filter(isVisibleProfile)
-  const active = server?.profiles.find((profile) => profile.id === catalog.activeId)
+  const activeGroup = server?.exitGroups.find((group) => group.id === catalog.activeId)
+  const active = activeGroup ? undefined : server?.profiles.find((profile) => profile.id === catalog.activeId)
   const loaded = !!runtime && !!server && !serverError && !runtimeError && runtime.loadedRevision === server.revision
-  const activeTitle = loaded && active ? 'Действующий профиль' : 'Сохранённый профиль'
+  const activeTitle = activeGroup
+    ? (loaded ? 'Действующая группа выходов' : 'Сохранённая группа выходов')
+    : (loaded && active ? 'Действующий профиль' : 'Сохранённый профиль')
+  const otherGroups = exitGroups.filter((group) => group.id !== catalog.activeId)
   const other = visibleProfiles.filter((profile) => profile.id !== catalog.activeId)
   const manual = other.filter(({ origin }) => origin.type !== 'subscription')
   const subscriptionIds = new Set(subscriptions.map(({ id }) => id))
   const unknownSource = other.filter(({ origin }) => origin.type === 'subscription' && !subscriptionIds.has(origin.subscriptionId))
-  const emptyCatalog = visibleProfiles.length === 0 && subscriptions.length === 0
+  const emptyCatalog = visibleProfiles.length === 0 && subscriptions.length === 0 && exitGroups.length === 0
   const batchTask = catalog.batchTask()
   const needle = query.trim().toLocaleLowerCase('ru')
+  const matchedGroups = needle ? otherGroups.filter((group) => {
+    const memberNames = group.memberIds
+      .map((id) => profiles.find((p) => p.id === id))
+      .filter((p): p is Profile => !!p)
+      .map((p) => profileLabel(p))
+    return [group.name, ...memberNames].some((term) => term.toLocaleLowerCase('ru').includes(needle))
+  }) : []
   const results = needle ? other.filter((profile) => {
     const origin = profile.origin
     const source = origin.type === 'subscription' ? subscriptions.find(({ id }) => id === origin.subscriptionId)?.name : undefined
@@ -223,7 +294,11 @@ function ProfileCatalog({ catalog, onSelect }: { catalog: Catalog; onSelect: (pr
     <div className="space-y-3">
       <section className="rounded-xl border border-border bg-card px-3 py-2.5" aria-label={activeTitle}>
         <h3 className="text-[11.5px] font-medium text-muted-foreground">{activeTitle}</h3>
-        {active ? (
+        {activeGroup ? (
+          <ul className="mt-0.5">
+            <ExitGroupRow group={activeGroup} catalog={catalog} onSelect={onSelect} current />
+          </ul>
+        ) : active ? (
           <ul className="mt-0.5">
             <ProfileRow profile={active} catalog={catalog} onSelect={onSelect} current />
           </ul>
@@ -233,7 +308,7 @@ function ProfileCatalog({ catalog, onSelect }: { catalog: Catalog; onSelect: (pr
         {active?.lifecycle === 'missing-upstream' && (
           <p className="mt-1 text-[11.5px] text-warn">Профиль исчез из подписки. Выберите другой профиль ниже.</p>
         )}
-        {active && !loaded && (
+        {(active || activeGroup) && !loaded && (
           <p className="mt-1 text-[11.5px] text-warn">Сейчас на роутере не подтверждён</p>
         )}
       </section>
@@ -241,20 +316,50 @@ function ProfileCatalog({ catalog, onSelect }: { catalog: Catalog; onSelect: (pr
       {error && <Notice tone="warn" title="Часть данных недоступна">Не удалось обновить каталог или состояние проверок.</Notice>}
       {batchTask && <ProbeProgressStrip task={batchTask} />}
 
-      {(other.length > 0 || query) && (
+      {(other.length > 0 || otherGroups.length > 0 || query) && (
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
-          <Input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Имя или протокол" aria-label="Найти VPN-профиль" className="h-9 pl-8" />
+          <Input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Имя, группа или протокол" aria-label="Найти VPN-профиль или группу" className="h-9 pl-8" />
         </div>
       )}
 
       {needle ? (
-        <div className="rounded-xl border border-border bg-card">
-          <ProfileList profiles={results} catalog={catalog} onSelect={onSelect} empty="Нет других профилей по этому запросу" />
+        <div className="divide-y divide-border rounded-xl border border-border bg-card">
+          {matchedGroups.length > 0 && (
+            <section aria-label="Группы выходов">
+              <h3 className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 border-b border-border px-3 py-2 text-[13px]">
+                <span className="font-semibold">Группы выходов</span>
+                <span className="text-[11.5px] text-muted-foreground">{groupCount(matchedGroups.length)}</span>
+              </h3>
+              <ul className="divide-y divide-border">
+                {matchedGroups.map((group) => (
+                  <ExitGroupRow key={group.id} group={group} catalog={catalog} onSelect={onSelect} />
+                ))}
+              </ul>
+            </section>
+          )}
+          {results.length > 0 ? (
+            <ProfileList profiles={results} catalog={catalog} onSelect={onSelect} />
+          ) : matchedGroups.length === 0 ? (
+            <p className="px-3 py-2.5 text-[12px] text-muted-foreground">Нет других профилей и групп по этому запросу</p>
+          ) : null}
         </div>
       ) : (
         (!emptyCatalog || (!error && !loading)) && (
           <div className="divide-y divide-border rounded-xl border border-border bg-card">
+            {otherGroups.length > 0 && (
+              <section aria-label="Группы выходов">
+                <h3 className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 border-b border-border px-3 py-2 text-[13px]">
+                  <span className="font-semibold">Группы выходов</span>
+                  <span className="text-[11.5px] text-muted-foreground">{groupCount(otherGroups.length)}</span>
+                </h3>
+                <ul className="divide-y divide-border">
+                  {otherGroups.map((group) => (
+                    <ExitGroupRow key={group.id} group={group} catalog={catalog} onSelect={onSelect} />
+                  ))}
+                </ul>
+              </section>
+            )}
             <section aria-label="Вручную и из файлов">
               <h3 className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 border-b border-border px-3 py-2 text-[13px]">
                 <span className="font-semibold">Вручную и из файлов</span>
@@ -282,6 +387,57 @@ function ProfileCatalog({ catalog, onSelect }: { catalog: Catalog; onSelect: (pr
         )
       )}
     </div>
+  )
+}
+
+function ExitGroupRow({ group, catalog, onSelect, current = false }: { group: ExitGroup; catalog: Catalog; onSelect: (item: Profile | ExitGroup) => void; current?: boolean }) {
+  const { grt, failed, activeMember, badge } = resolveGroupStatus(group, catalog.profiles, catalog.runtime)
+  const memberProbe = activeMember && !failed ? effectiveProbe(activeMember, catalog.runtime) : undefined
+  const unavailable = catalog.profileSwitch.busy
+    ? 'Основной выход уже переключается'
+    : !group.memberIds.length
+      ? 'В группе нет профилей'
+      : undefined
+  return (
+    <li className={current ? 'py-1' : 'px-3 py-2'}>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+        <div className="flex min-w-[min(100%,9rem)] flex-1 items-start gap-2">
+          <Layers className="mt-1 size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <div className="min-w-0 [overflow-wrap:anywhere]">
+            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+              <span className={cn('leading-snug', current ? 'text-[14px] font-semibold' : 'text-[13px] font-medium')}>
+                Группа · {group.name}
+              </span>
+              <StatusBadge tone={badge.tone}>{badge.label}</StatusBadge>
+            </div>
+            <p className="mt-0.5 text-[11.5px] text-muted-foreground">
+              {failed
+                ? (grt?.fallback?.description ?? 'Все профили группы недоступны')
+                : activeMember
+                  ? `Активен: ${profileLabel(activeMember)} · ${profileFormatSummary(activeMember)}`
+                  : `${count(group.memberIds.length, ['кандидат', 'кандидата', 'кандидатов'])}`}
+            </p>
+          </div>
+        </div>
+        <div className="ml-auto flex flex-wrap items-center gap-1.5 text-[12px]">
+          {memberProbe && <ProbeBadge probe={memberProbe} compact />}
+          {current && memberProbe?.measuredAt && <TimeAgo at={memberProbe.measuredAt} className="text-[11.5px] text-muted-foreground" />}
+          {group.id !== catalog.activeId && (
+            <WriteButton
+              size="sm"
+              variant="outline"
+              className="min-h-8 text-[12px]"
+              aria-label={`Выбрать группу «${group.name}» основным выходом`}
+              disabled={!!unavailable || !catalog.canWrite}
+              reason={unavailable}
+              onClick={() => onSelect(group)}
+            >
+              Выбрать
+            </WriteButton>
+          )}
+        </div>
+      </div>
+    </li>
   )
 }
 

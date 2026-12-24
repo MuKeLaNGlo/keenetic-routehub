@@ -1,10 +1,14 @@
-import { ChevronDown, ChevronRight, Route } from 'lucide-react'
-import type { Config, Runtime, SubscriptionStatus, SystemUpdateStatus, Topology, UpdateInfo } from '@/api/contract'
+import { useState } from 'react'
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Loader2, RotateCcw, Route } from 'lucide-react'
+import { toast } from 'sonner'
+import { api } from '@/api'
+import type { Config, LanModeState, Runtime, SubscriptionStatus, SystemUpdateStatus, Topology, UpdateInfo } from '@/api/contract'
+import { useCountdown, WriteButton } from '@/components/rh/controls'
 import { Page, Panel } from '@/components/rh/layout'
-import { StatusDot } from '@/components/rh/status'
+import { StatusBadge, StatusDot } from '@/components/rh/status'
 import { count } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { useCaps, useRuntime, useServerConfig, useSubscriptionStatus, useSystemUpdate, useTopology, useUpdates } from '@/state/resource'
+import { publishLanMode, useCaps, useLanMode, useRuntime, useServerConfig, useSubscriptionStatus, useSystemUpdate, useTopology, useUpdates } from '@/state/resource'
 import { href } from '@/state/router'
 import { ServicesWidget } from './ServicesWidget'
 import { RouterResourcesWidget } from './RouterResourcesWidget'
@@ -206,6 +210,74 @@ function Attention({
   )
 }
 
+function LanTrialStrip({ lanMode }: { lanMode: LanModeState }) {
+  const trial = lanMode.trial
+  const countdown = useCountdown(trial?.expiresAt)
+  const remaining = trial ? (trial.expiresAt ? countdown : Math.max(0, trial.remainingSec)) : 0
+  const [busy, setBusy] = useState<'confirm' | 'rollback' | null>(null)
+  if (!trial?.pending) return null
+
+  const urgent = remaining <= 15
+  const handleConfirm = async () => {
+    if (!api.confirmLanMode || busy) return
+    setBusy('confirm')
+    try {
+      const next = await api.confirmLanMode()
+      publishLanMode(next)
+      toast.success('Полный TPROXY подтверждён и сохранён')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Не удалось подтвердить TPROXY.')
+    } finally {
+      setBusy(null)
+    }
+  }
+  const handleRollback = async () => {
+    if (!api.rollbackLanMode || busy) return
+    setBusy('rollback')
+    try {
+      const next = await api.rollbackLanMode()
+      publishLanMode(next)
+      toast.success('Выполнен откат на TCP REDIRECT')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Не удалось откатить TPROXY.')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <div
+      role="alert"
+      className={cn(
+        'mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3',
+        urgent ? 'border-bad/45 bg-bad/10' : 'border-warn/45 bg-warn/10',
+      )}
+    >
+      <div className="flex min-w-0 flex-1 items-start gap-2.5">
+        <AlertTriangle className={cn('mt-0.5 size-4 shrink-0', urgent ? 'text-bad' : 'text-warn')} aria-hidden="true" />
+        <div className="min-w-0 text-[13px] leading-snug">
+          <span className="font-semibold">
+            Пробный режим TPROXY — осталось <span className={cn('tabular', urgent && 'text-bad')}>{remaining} с</span>.
+          </span>{' '}
+          <span className="text-muted-foreground">
+            Проверьте интернет и подтвердите переключение, иначе роутер откатится на TCP REDIRECT.
+          </span>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <WriteButton type="button" size="sm" disabled={busy !== null} onClick={() => void handleConfirm()}>
+          {busy === 'confirm' ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <CheckCircle2 className="size-3.5" aria-hidden="true" />}
+          Подтвердить TPROXY
+        </WriteButton>
+        <WriteButton type="button" size="sm" variant="outline" disabled={busy !== null} onClick={() => void handleRollback()}>
+          {busy === 'rollback' ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <RotateCcw className="size-3.5" aria-hidden="true" />}
+          Откатить на TCP REDIRECT
+        </WriteButton>
+      </div>
+    </div>
+  )
+}
+
 export default function OverviewPreview() {
   const caps = useCaps()
   const runtime = useRuntime()
@@ -214,9 +286,12 @@ export default function OverviewPreview() {
   const subscriptions = useSubscriptionStatus()
   const updates = useUpdates()
   const systemUpdate = useSystemUpdate()
+  const lanMode = useLanMode()
   const resources = [runtime, config, topology, subscriptions, updates]
   const error = resources.find((resource) => resource.error)?.error ?? null
   const data = runtime.error ? undefined : runtime.data
+  const activeLanMode = lanMode.error ? undefined : lanMode.data
+  const isTproxy = activeLanMode ? activeLanMode.mode === 'tproxy' : caps.data?.interception.mode === 'tproxy'
   const notices = getNotices({
     runtime: data,
     config: config.error ? undefined : config.data,
@@ -233,7 +308,16 @@ export default function OverviewPreview() {
           <h1 className="overview-preview__title">Обзор</h1>
           {caps.data && <p className="mt-1 text-[13px] text-muted-foreground">{caps.data.device.name} <span className="mx-0.5" aria-hidden="true">·</span> {caps.data.device.model}</p>}
         </div>
+        {(activeLanMode || caps.data) && (
+          <a href={href('/networks-preview')} className={cn('rounded-full', linkFocus)}>
+            <StatusBadge tone={activeLanMode?.trial?.pending ? 'warn' : isTproxy ? 'ok' : 'info'}>
+              {isTproxy ? 'TPROXY TCP+UDP' : 'TCP REDIRECT'}
+            </StatusBadge>
+          </a>
+        )}
       </header>
+
+      {activeLanMode?.trial?.pending && <LanTrialStrip lanMode={activeLanMode} />}
 
       <div className="overview-preview__primary">
         <div className="min-w-0"><VpnControl /></div>
@@ -250,7 +334,7 @@ export default function OverviewPreview() {
 
       <div className="overview-preview__secondary">
         <div className="overview-preview__services-slot">
-          <ServicesWidget runtime={data} unavailable={runtime.error !== null} />
+          <ServicesWidget runtime={data} lanMode={activeLanMode} unavailable={runtime.error !== null} />
         </div>
         <TrafficWidget />
       </div>

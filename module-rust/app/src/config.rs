@@ -477,15 +477,12 @@ impl Plan {
         geo.apply_options(&mut options);
         if let Some(capture) = self.transparent.as_ref().filter(|_| lan) {
             options.lan = capture.source.parse::<IpNet>().ok();
-            options.extra_lans = if capture.mode == "redirect-tcp" {
-                self.extra_segments
-                    .iter()
-                    .filter(|seg| seg.enabled)
-                    .filter_map(|seg| seg.cidr.parse::<IpNet>().ok())
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            options.extra_lans = self
+                .extra_segments
+                .iter()
+                .filter(|seg| seg.enabled)
+                .filter_map(|seg| seg.cidr.parse::<IpNet>().ok())
+                .collect();
             options.router_ip = self.panel_host.parse().ok();
             options.game_routes = self.game_routes()?;
         }
@@ -699,5 +696,45 @@ mod tests {
             })
             .collect();
         assert!(validate_extra_segments(&too_many, Some("br0"), Some("192.168.1.0/24")).is_err());
+    }
+
+    #[test]
+    fn policy_populates_extra_lans_in_tproxy_mode() {
+        let mut plan = Plan {
+            panel_host: "192.168.1.1".into(),
+            panel_network: "192.168.1.0/24".into(),
+            default_target: "vpn-1".into(),
+            profiles: vec![Profile {
+                id: "vpn-1".into(),
+                protocol: "vless".into(),
+                uri: "vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443".into(),
+                ..Default::default()
+            }],
+            transparent: Some(Transparent {
+                interface: "br0".into(),
+                source: "192.168.1.0/24".into(),
+                port: 18954,
+                mode: "tproxy".into(),
+            }),
+            extra_segments: vec![ExtraLanSegment {
+                iface: "br2".into(),
+                cidr: "192.168.2.0/24".into(),
+                router_ip: "192.168.2.1".into(),
+                enabled: true,
+            }],
+            ..Plan::default()
+        };
+        let geo = GeoCache::default();
+        plan.normalize(&geo).unwrap();
+        let compiled = plan.policy(true, None, &geo).unwrap();
+        let decision = compiled
+            .evaluate(&routehub_policy::Destination {
+                host: "192.168.2.42".into(),
+                network: "tcp".into(),
+                port: 443,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(decision.target, "direct");
     }
 }

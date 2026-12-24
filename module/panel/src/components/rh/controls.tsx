@@ -46,7 +46,7 @@ export function Segmented<T extends string>({
             disabled={o.disabled}
             onClick={() => onChange(o.value)}
             className={cn(
-              'pressable relative inline-flex items-center justify-center gap-1.5 rounded-md font-medium whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-40 [&_svg]:size-3.5',
+              'pressable relative inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-md font-medium whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-40 [&_svg]:size-3.5',
               size === 'sm' ? 'h-6 px-2 text-[12px]' : 'h-7 px-3 text-[13px]',
               active ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
             )}

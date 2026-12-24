@@ -258,6 +258,27 @@ function failActionLabel(a: ExitGroup['failAction'], config: Config, caps: Capab
   return `перейти в группу «${config.exitGroups.find((g) => g.id === a.groupId)?.name ?? a.groupId}»`
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function formatGroupReason(reason: string | undefined, config: Config): string {
+  if (!reason) return ''
+  let out = reason
+  const entries = [
+    ...config.profiles.map((p) => ({ id: p.id, label: profileLabel(p) })),
+    ...config.exitGroups.map((g) => ({ id: g.id, label: g.name })),
+  ]
+    .filter((entry) => entry.id && entry.label && entry.id !== entry.label)
+    .sort((a, b) => b.id.length - a.id.length)
+  for (const { id, label } of entries) {
+    if (!out.includes(id)) continue
+    const re = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(id)}(?![A-Za-z0-9_-])`, 'g')
+    out = out.replace(re, label)
+  }
+  return out
+}
+
 /* ═══════════════════════ карточка группы ═══════════════════════ */
 
 function GroupCard({ group: g, runtime, config, onOpen, compact }: { group: ExitGroup; runtime: ExitGroupRuntime | undefined; config: Config; onOpen: () => void; compact: boolean }) {
@@ -295,7 +316,7 @@ function GroupCard({ group: g, runtime, config, onOpen, compact }: { group: Exit
           {g.revertToPreferred.enabled ? ' · автовозврат' : ''}
         </span>
         {runtime?.reason && (
-          <span className="block truncate text-[11px] text-muted-foreground/90">{runtime.reason}</span>
+          <span className="block truncate text-[11px] text-muted-foreground/90">{formatGroupReason(runtime.reason, config)}</span>
         )}
       </span>
       <span className="flex shrink-0 flex-col items-end gap-1 text-xs">
@@ -356,10 +377,10 @@ function GroupCard({ group: g, runtime, config, onOpen, compact }: { group: Exit
           <div className="mt-1.5 border-t pt-2 text-[12px] leading-relaxed text-muted-foreground">
             {selected ? (
               <>
-                <span className="font-medium text-foreground">{profileLabel(selected)}</span> · {runtime.reason} · <TimeAgo at={runtime.since} />
+                <span className="font-medium text-foreground">{profileLabel(selected)}</span> · {formatGroupReason(runtime.reason, config)} · <TimeAgo at={runtime.since} />
               </>
             ) : (
-              <>Никто не выбран · {runtime.reason}</>
+              <>Никто не выбран · {formatGroupReason(runtime.reason, config)}</>
             )}
           </div>
         )}
@@ -389,7 +410,7 @@ function FallbackNotice({ group: g, runtime, config }: { group: ExitGroup; runti
   return (
     <Notice tone="bad" title={`Группа недоступна — ${fallback.description}`}>
       <p>
-        {fallback.reason}. С <TimeAgo at={fallback.since} />.
+        {formatGroupReason(fallback.reason, config)}. С <TimeAgo at={fallback.since} />.
       </p>
       {g.failAction.kind === 'suspend' ? (
         <p className="mt-1">
@@ -428,17 +449,18 @@ function GroupSheet({ groupId, compact }: { groupId: string | null; compact: boo
 }
 
 function GroupLadder({ group: g, runtime }: { group: ExitGroup; runtime: ExitGroupRuntime | undefined }) {
-  const { server } = useDraft()
+  const { config, server } = useDraft()
   const { data: rt } = useRuntime()
   const change = useDrafted('exitGroups', g.id)
   const verified: 'ok' | 'fail' | 'partial' | 'untested' | 'na' = !runtime ? 'untested' : runtime.state === 'ok' ? 'ok' : runtime.state === 'degraded' ? 'partial' : 'fail'
+  const reason = runtime ? (config ? formatGroupReason(runtime.reason, config) : runtime.reason) : undefined
   return (
     <TruthLadder
       draft={!!change}
       savedRevision={server?.revision ?? null}
       active={rt ? rt.loadedRevision === server?.revision : false}
       verified={verified}
-      notes={{ verified: runtime ? `Последний выбор: ${runtime.reason}` : 'Группа ещё не выбирала профиль' }}
+      notes={{ verified: reason ? `Последний выбор: ${reason}` : 'Группа ещё не выбирала профиль' }}
     />
   )
 }
@@ -521,10 +543,10 @@ function GroupDetail({ group: g, compact }: { group: ExitGroup; compact: boolean
                   <ProbeBadge probe={effectiveProbe(selected, rt)} />
                 </span>
               ) : (
-                <span className="text-warn">никто — {runtime?.reason ?? 'нет данных'}</span>
+                <span className="text-warn">никто — {runtime ? formatGroupReason(runtime.reason, config) : 'нет данных'}</span>
               ),
             ],
-            ['Почему', runtime?.reason ?? '—'],
+            ['Почему', runtime ? formatGroupReason(runtime.reason, config) : '—'],
             ['С какого времени', runtime ? <TimeAgo at={runtime.since} /> : '—'],
             [
               'Состояние',
@@ -890,7 +912,7 @@ function GroupDetail({ group: g, compact }: { group: ExitGroup; compact: boolean
           )}
           {selected && runtime?.state !== 'failed' && <ProbeBadge probe={effectiveProbe(selected, rt)} />}
         </div>
-        {runtime && <p className="text-xs text-muted-foreground">{runtime.reason} · <TimeAgo at={runtime.since} /></p>}
+        {runtime && <p className="text-xs text-muted-foreground">{formatGroupReason(runtime.reason, config)} · <TimeAgo at={runtime.since} /></p>}
         {onBackup && g.revertToPreferred.enabled && (
           <p className="text-xs text-warn">
             Работает резервный профиль. Автовозврат к основному через {g.revertToPreferred.delaySec} с после {count(g.revertToPreferred.successStreak, ['успешной пробы', 'успешных проб', 'успешных проб'])}.

@@ -1,18 +1,30 @@
-# Варианты Zapret для YouTube и Discord
+# Встроенные стратегии Zapret2 (2026)
 
-IPK устанавливает файлы стратегий в `/opt/etc/routehub/zapret-strategies/` с правами `0600`. Все варианты ограничены доменами выбранного сервиса и исходящими TLS и QUIC-соединениями на порту 443. Варианты различаются способом обработки TLS и числом пробных пакетов QUIC. Они не охватывают голосовой UDP Discord без распознаваемого имени хоста.
+IPK устанавливает файлы стратегий в `/opt/etc/routehub/zapret-strategies/` с правами `0644` (они **не** входят в `conffiles`, поэтому `opkg upgrade` и self-update обновляют их без конфликтов, сохраняя пользовательские `config.json`, `zapret.conf` и `zapret.args`).
 
-Для этих файлов нужны ARM64 `nfqws2` v1.0.7 (Lua compat 6) и два Lua-файла из того же релиза. Поместите `zapret-lib.lua` и `zapret-antidpi.lua` в `/opt/lib/routehub/zapret2/lua/`. Укажите проверенный путь к исполняемому файлу в параметре `NFQWS` файла `/opt/etc/routehub/zapret.conf`. Пакет RouteHub не запускает установщик Zapret2. [Официальный релиз v1.0.7](https://github.com/bol-van/zapret2/releases/tag/v1.0.7), [документация nfqws2 этого релиза](https://github.com/bol-van/zapret2/blob/038c97e5819df10f8e8c22a2f1fffe57f2f7379b/docs/manual.md).
+В пакет RouteHub встроены проверенные артефакты официального релиза [bol-van/zapret2 v1.0.9](https://github.com/bol-van/zapret2/releases/tag/v1.0.9) (Lua compat 6) в `/opt/lib/routehub/zapret2/`:
 
-Помогут сверить файлы из релиза следующие SHA-256.
+| Артефакт | Путь в IPK | SHA-256 |
+| --- | --- | --- |
+| `zapret2-v1.0.9-openwrt-embedded.tar.gz` | исходный архив сборки | `7a4e11eba9ba0927581db591b5055e56bbca8376f43e7bd2b6a9fa696b753be0` |
+| `binaries/linux-arm64/nfqws2` | `/opt/lib/routehub/zapret2/bin/nfqws2` (`0755`) | `adfab62bed1d16c8994968413efbfabef399eca09f6f542466d44857eb2f0484` |
+| `lua/*.lua.gz` (`zapret-lib`, `zapret-antidpi`, `zapret-auto`, `zapret-obfs`) | `/opt/lib/routehub/zapret2/lua/*.lua.gz` (`0644`) | проверяется при сборке |
+| 10 fake-блобов (`.bin`) | `/opt/lib/routehub/zapret2/fake/*.bin` (`0644`) | проверяется при сборке |
 
-| Файл | SHA-256 |
-| --- | --- |
-| `zapret2-v1.0.7.tar.gz` | `547a5dce3f4820721a425680ea3f7f3971b7e9c772b8c795dd2d623148da0928` |
-| `binaries/linux-arm64/nfqws2` | `ca522241267acc290259bce7ef8c99a2f37c5665d63c9f37226f9d14b9805243` |
-| `lua/zapret-lib.lua` | `6bf528fef1f0fc3c65e189216fc8a06bb873f6e25d1c29d2bfa4695a09b73440` |
-| `lua/zapret-antidpi.lua` | `6d1fa9168e5de1682fef91fd174f68b58c50f6739ef00f42ca7db2b940b6246d` |
+## Доступные пресеты
 
-Для запуска нужны `ENABLED=1` в `zapret.conf`, `zapret: true` в плане RouteHub, доступная очередь NFQUEUE и `flock` из Entware. `nfqws2` запускает Lua с ограниченными правами. У каталогов на пути к Lua-файлам должно быть право прохода, у самих файлов — право чтения. Для режима `connbytes` ядру нужен `net.netfilter.nf_conntrack_acct=1`. На Keenetic без этого параметра RouteHub ограничивает TCP и UDP 443 по метке и частоте пакетов. Для IPv6 нужен `ip6tables`. [Документация Linux](https://docs.kernel.org/networking/nf_conntrack-sysctl.html).
+Совместимые базовые пресеты:
+- `youtube-variant-1.args`, `youtube-variant-2.args`, `youtube-variant-3.args`
+- `discord-variant-1.args`, `discord-variant-2.args`, `discord-variant-3.args`
 
-Официальный ARM64 `nfqws2` принял все шесть вариантов, девять пар активных стратегий и шесть диагностических комбинаций при `--dry-run` в изолированном Linux. На KN‑3811 третья стратегия прошла HTTPS-проверки через собственную очередь RouteHub для YouTube и Discord.
+Расширенные многоблочные (`--new`) пресеты 2026:
+- `youtube-2026-multisplit.args` — TLS `multisplit` + `seqovl` + QUIC fake
+- `youtube-2026-hostfakesplit.args` — TLS `hostfakesplit` + QUIC fake
+- `youtube-2026-multidisorder.args` — fake TLS (`tcp_md5`) + `multidisorder` + QUIC fake
+- `youtube-2026-autottl.args` — TLS `ip_autottl` (с использованием ограниченного ответного хука `RH_ZAPRET_IN`) + `multisplit` + QUIC fake
+- `discord-2026-tcp-udp.args` — TLS `multisplit` + QUIC + UDP Voice (`19294-19344,50000-50100`, STUN / Discord IP discovery)
+- `discord-2026-disorder-voice.args` — fake TLS Kyber + `multidisorder` + QUIC + UDP Voice STUN / Discord IP discovery
+- `cloudflare-16kb-2026.args` — TLS `fakedsplit` для порта 443 и альт-портов Cloudflare (`2053,2083,2087,2096,8443`) + QUIC fake
+- `universal-ru-2026.args` — комбинированный многоблочный профиль HTTP + TLS (`autottl` + `multisplit`) + QUIC + UDP Voice
+
+Если в `/opt/etc/routehub/zapret.conf` параметр `NFQWS` не задан или равен устаревшему значению по умолчанию `/opt/usr/bin/nfqws2`, `routehub-zapret` автоматически выбирает встроенный `/opt/lib/routehub/zapret2/bin/nfqws2` (с откатом на `/opt/usr/bin/nfqws2`), сохраняя поддержку явных пользовательских путей `NFQWS`.

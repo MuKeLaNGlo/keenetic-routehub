@@ -1,0 +1,18 @@
+# Cloudflare 16KB / alt-TLS 2026: fakedsplit + IANA fake TLS across 443 and CF alt ports + QUIC fake.
+--lua-init=@/opt/lib/routehub/zapret2/lua/zapret-lib.lua.gz
+--lua-init=@/opt/lib/routehub/zapret2/lua/zapret-antidpi.lua.gz
+--blob=tls_iana:@/opt/lib/routehub/zapret2/fake/tls_clienthello_iana_org.bin
+--blob=zero256:@/opt/lib/routehub/zapret2/fake/zero_256.bin
+--blob=quic_google:@/opt/lib/routehub/zapret2/fake/quic_initial_www_google_com.bin
+--filter-tcp=443,2053,2083,2087,2096,8443
+--filter-l7=tls
+--payload=tls_client_hello
+--out-range=-d1
+--lua-desync=fake:blob=tls_iana:tcp_md5:repeats=1
+--lua-desync=fakedsplit:pos=midsld:seqovl=2:seqovl_pattern=zero256:tcp_md5
+--new
+--filter-udp=443
+--filter-l7=quic
+--payload=quic_initial
+--out-range=-n6
+--lua-desync=fake:blob=quic_google:repeats=4

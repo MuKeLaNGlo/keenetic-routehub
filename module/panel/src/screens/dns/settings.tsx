@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { Mono, SimpleSelect, TimeAgo, WriteButton } from '@/components/rh/controls'
 import { Notice, Rows } from '@/components/rh/layout'
+import { Modal } from '@/components/rh/sheet'
 import { StatusBadge } from '@/components/rh/status'
 import { isValidDomain, isValidIpAddress } from '@/lib/dnsAddress'
 import { bytes, plural } from '@/lib/format'
@@ -237,7 +238,7 @@ function RewritesEditor({
   return (
     <div className={cn('space-y-2.5 bg-card', compact ? 'px-3.5 py-2.5' : 'px-4 py-3')}>
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <span className="text-[13px] font-medium">Локальные DNS-записи (Rewrites)</span>
+        <span className="text-[13px] font-medium">Локальные DNS-записи</span>
         <span className="tabular text-[11.5px] text-muted-foreground">
           {items.length ? `${items.length} ${plural(items.length, ['запись', 'записи', 'записей'])}` : 'список пуст'}
         </span>
@@ -266,7 +267,7 @@ function RewritesEditor({
                     {item.match === 'suffix' ? '*.поддомены' : 'Точно'}
                   </StatusBadge>
                   <ArrowRight className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-                  <Mono className="text-[12px] text-muted-foreground">{item.ip}</Mono>
+                  <Mono className="min-w-0 text-[12px] text-muted-foreground [overflow-wrap:anywhere]">{item.ip}</Mono>
                 </div>
                 <button
                   type="button"
@@ -347,14 +348,14 @@ function RewritesEditor({
 }
 
 const IPV6_GUARD_OPTIONS: { value: Ipv6GuardMode; label: string; hint: string }[] = [
-  { value: 'off', label: 'Выключена', hint: 'AAAA-записи возвращаются без изменений.' },
-  { value: 'vpn-only', label: 'Для VPN-доменов (рекомендуется)', hint: 'Скрывает AAAA для доменов, идущих через VPN, чтобы трафик не утекал по IPv6 провайдера.' },
-  { value: 'all-external', label: 'Для всех внешних', hint: 'Скрывает AAAA для всех внешних доменов, оставляя локальные и Rewrites.' },
+  { value: 'off', label: 'Выключена', hint: 'IPv6-записи (AAAA) возвращаются без изменений.' },
+  { value: 'vpn-only', label: 'Для VPN-доменов (рекомендуется)', hint: 'Скрывает IPv6-адреса (AAAA) для доменов, идущих через VPN, чтобы трафик не утекал через IPv6 провайдера.' },
+  { value: 'all-external', label: 'Для всех внешних', hint: 'Скрывает IPv6-адреса (AAAA) для всех внешних доменов, оставляя локальные записи.' },
 ]
 
 const IPV6_DNS_MODE_META: Record<Ipv6DnsMode, { label: string; tone: 'ok' | 'warn' | 'muted' }> = {
-  nat6: { label: 'IPv6 DNS: перехват (NAT6)', tone: 'ok' },
-  reject6: { label: 'IPv6 DNS: блокировка (REJECT6)', tone: 'warn' },
+  nat6: { label: 'IPv6 DNS: перехват активен', tone: 'ok' },
+  reject6: { label: 'IPv6 DNS: прямые запросы заблокированы', tone: 'warn' },
   unavailable: { label: 'IPv6 DNS: недоступен', tone: 'muted' },
 }
 
@@ -383,6 +384,7 @@ function CustomBlacklistEditor({
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [expanded, setExpanded] = useState(false)
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false)
 
   const handleAdd = async () => {
     if (saving || disabled) return
@@ -448,7 +450,8 @@ function CustomBlacklistEditor({
     setSaving(true)
     setError(null)
     try {
-      await onSave([], 'очищен пользовательский чёрный список')
+      const ok = await onSave([], 'очищен пользовательский чёрный список')
+      if (ok) setConfirmClearOpen(false)
     } finally {
       setSaving(false)
     }
@@ -468,7 +471,7 @@ function CustomBlacklistEditor({
             <button
               type="button"
               disabled={disabled || saving}
-              onClick={() => void handleClear()}
+              onClick={() => setConfirmClearOpen(true)}
               className="inline-flex items-center gap-1 text-[11.5px] text-muted-foreground hover:text-foreground disabled:opacity-40"
             >
               <Trash2 className="size-3" aria-hidden="true" />
@@ -483,7 +486,7 @@ function CustomBlacklistEditor({
 
       {items.length > 0 && (
         <div className="space-y-1.5">
-          <ul className="flex flex-wrap gap-1.5">
+          <ul className="flex max-h-56 flex-wrap gap-1.5 overflow-y-auto pr-1">
             {visibleItems.map((domain) => (
               <li key={domain} className={compact ? 'min-w-0 max-w-full' : undefined}>
                 <span className={cn('inline-flex items-center gap-1 rounded-full bg-bad/10 pr-1 pl-3 ring-1 ring-bad/20 ring-inset', compact ? 'min-h-7 max-w-full' : 'h-7')}>
@@ -547,6 +550,41 @@ function CustomBlacklistEditor({
           {error && <p role="alert" className="text-[12px] text-bad">{error}</p>}
         </div>
       </form>
+
+      <Modal
+        open={confirmClearOpen}
+        onClose={() => setConfirmClearOpen(false)}
+        dismissible={!saving}
+        size="sm"
+        title="Очистить чёрный список?"
+        description={`Все ${items.length} ${plural(items.length, ['домен', 'домена', 'доменов'])} будут удалены из пользовательского чёрного списка.`}
+        footer={
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={saving}
+              onClick={() => setConfirmClearOpen(false)}
+            >
+              Отмена
+            </Button>
+            <WriteButton
+              type="button"
+              variant="destructive"
+              size="sm"
+              disabled={disabled || saving || !items.length}
+              onClick={() => void handleClear()}
+            >
+              {saving ? 'Очищаем…' : 'Очистить список'}
+            </WriteButton>
+          </div>
+        }
+      >
+        <p className="text-[13px] leading-relaxed text-muted-foreground">
+          Блокировка указанных доменов прекратится после сохранения настроек. Общие списки фильтрации останутся без изменений.
+        </p>
+      </Modal>
     </div>
   )
 }
@@ -607,7 +645,7 @@ export function PolicySettings({ policy, compact = false, disabled = false }: { 
           <ToggleRow
             compact={compact}
             label="DNS через VPN"
-            hint="Направляет запросы к upstream DNS через активный VPN-туннель. Для надёжного bootstrap без циклического разрешения используйте IP-адрес или встроенный провайдер (Quad9, Cloudflare, Google, AdGuard, Yandex DoT)."
+            hint="Направляет DNS-запросы к внешнему серверу через активный VPN-туннель. Чтобы избежать сбоя при подключении к самому VPN, укажите IP-адрес DNS-сервера или выберите встроенного провайдера (Quad9, Cloudflare, Google, AdGuard, Yandex DoT)."
             disabled={!editable}
             checked={viaVpnChecked}
             onChange={(on) => mutate(on ? 'DNS через VPN включён' : 'DNS через VPN выключен', (target) => {
@@ -615,21 +653,22 @@ export function PolicySettings({ policy, compact = false, disabled = false }: { 
               if (target.fallbackDirect === undefined) target.fallbackDirect = true
             })}
           />
-          <ToggleRow
-            compact={compact}
-            label="Откат на прямой канал при сбое VPN"
-            hint="Если VPN-туннель недоступен, временно отправляет DNS-запросы напрямую через WAN, чтобы устройства не теряли разрешение имён."
-            disabled={!editable || !viaVpnChecked}
-            disabledReason={!viaVpnChecked ? 'Включите «DNS через VPN» выше, чтобы управлять откатом.' : undefined}
-            checked={fallbackDirectChecked}
-            onChange={(on) => mutate(on ? 'разрешён откат DNS на прямой канал' : 'откат DNS на прямой канал запрещён', (target) => {
-              target.fallbackDirect = on
-            })}
-          />
+          {viaVpnChecked && (
+            <ToggleRow
+              compact={compact}
+              label="Откат на прямой канал при сбое VPN"
+              hint="Если VPN-туннель недоступен, временно отправляет DNS-запросы напрямую через провайдера, чтобы сайты продолжали открываться."
+              disabled={!editable}
+              checked={fallbackDirectChecked}
+              onChange={(on) => mutate(on ? 'разрешён откат DNS на прямой канал' : 'откат DNS на прямой канал запрещён', (target) => {
+                target.fallbackDirect = on
+              })}
+            />
+          )}
           {vpnFallbackCount > 0 && (
             <div className={cn('flex flex-wrap items-center gap-2 bg-card', compact ? 'px-3.5 py-2' : 'px-4 py-2.5')}>
               <StatusBadge tone="warn">
-                Откатов на прямой WAN: {vpnFallbackCount.toLocaleString('ru-RU')}
+                Откатов на прямой канал: {vpnFallbackCount.toLocaleString('ru-RU')}
               </StatusBadge>
               <span className="text-[12px] text-muted-foreground">
                 Часть DNS-запросов отправлялась напрямую из-за недоступности VPN-туннеля.
@@ -657,7 +696,7 @@ export function PolicySettings({ policy, compact = false, disabled = false }: { 
       />
       <div className={cn('space-y-2 bg-card', compact ? 'px-3.5 py-2.5' : 'px-4 py-3')}>
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-[13px] font-medium">Защита от утечек IPv6 (Leak Guard)</div>
+          <div className="text-[13px] font-medium">Защита от утечек IPv6</div>
           <div className="flex flex-wrap items-center gap-1.5">
             {ipv6DnsMode && (
               <StatusBadge tone={IPV6_DNS_MODE_META[ipv6DnsMode].tone} className="h-5 px-2 text-[10.5px]">
@@ -671,7 +710,7 @@ export function PolicySettings({ policy, compact = false, disabled = false }: { 
           {IPV6_GUARD_OPTIONS.find((opt) => opt.value === ipv6Guard)?.hint}
         </p>
         <SimpleSelect
-          aria-label="Защита от утечек IPv6 (Leak Guard)"
+          aria-label="Защита от утечек IPv6"
           value={ipv6Guard}
           disabled={!editable || savingIpv6Guard}
           className="w-full"

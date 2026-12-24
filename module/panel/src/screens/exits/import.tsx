@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { AlertTriangle, Ban, CheckCircle2, Download, HelpCircle, Link2, RefreshCw, Trash2 } from 'lucide-react'
+import { AlertTriangle, Ban, CheckCircle2, Download, HelpCircle, Link2, Loader2, RefreshCw, Trash2 } from 'lucide-react'
 import type { EngineId, EngineInfo, ProbeResult, Profile, ProfileImportCandidate, VpnProtocol } from '@/api/contract'
 import { api } from '@/api'
 import { useDraft } from '@/state/draft'
@@ -71,6 +71,7 @@ export default function ImportModal({ open, onClose }: { open: boolean; onClose:
   const [selected, setSelected] = useState<Record<string, boolean>>({})
   const [generations, setGenerations] = useState<Record<string, Generation>>({})
   const [phase, setPhase] = useState<'preview' | 'saving' | null>(null)
+  const [previewError, setPreviewError] = useState<string | null>(null)
   const [probing, setProbing] = useState<string>()
   const [probes, setProbes] = useState<Record<string, ProbeResult>>({})
   const requestId = useRef(0)
@@ -87,6 +88,7 @@ export default function ImportModal({ open, onClose }: { open: boolean; onClose:
     setSelected({})
     setGenerations({})
     setPhase(null)
+    setPreviewError(null)
     setProbing(undefined)
     setProbes({})
   }, [open])
@@ -94,31 +96,45 @@ export default function ImportModal({ open, onClose }: { open: boolean; onClose:
   const changeText = (value: string) => {
     setText(value)
     setCandidates(null)
+    setPreviewError(null)
   }
 
-  const runPreview = async (manual?: ReturnType<typeof readConnection>) => {
-    if ((!manual && !file && !text.trim()) || phase || probing) return
-    if (!manual && file && file.size > 512 * 1024) {
-      toast.error('Размер файла профиля превышает 512 КиБ')
+  const runPreview = async (
+    manual?: ReturnType<typeof readConnection>,
+    override?: { file?: File; awgVersion?: string; interfaceName?: string },
+  ) => {
+    const activeFile = override && 'file' in override ? override.file : file
+    const activeAwgVersion = override?.awgVersion ?? awgVersion
+    const activeInterface = override?.interfaceName ?? interfaceName
+    if ((!manual && !activeFile && !text.trim()) || phase === 'saving' || probing) return
+    if (!manual && activeFile && activeFile.size > 512 * 1024) {
+      const msg = 'Размер файла профиля превышает 512 КиБ'
+      setPreviewError(msg)
+      toast.error(msg)
       return
     }
     const request = ++requestId.current
     setPhase('preview')
+    setPreviewError(null)
     setCandidates(null)
     setProbes({})
     try {
-      const list = await api.previewProfileImport(manual?.text ?? (file ? '' : text), {
-        file: manual ? undefined : file,
-        fileName: manual ? undefined : file?.name,
-        awgVersion: manual?.interface ? undefined : awgVersion || undefined,
-        interface: manual ? manual.interface : interfaceName.trim() || undefined,
+      const list = await api.previewProfileImport(manual?.text ?? (activeFile ? '' : text), {
+        file: manual ? undefined : activeFile,
+        fileName: manual ? undefined : activeFile?.name,
+        awgVersion: manual?.interface ? undefined : activeAwgVersion || undefined,
+        interface: manual ? manual.interface : activeInterface.trim() || undefined,
       })
       if (request !== requestId.current) return
       setCandidates(list)
       setSelected(Object.fromEntries(list.filter((c) => c.status === 'ok').map((c) => [c.key, true])))
       setGenerations({})
     } catch (e) {
-      if (request === requestId.current) toast.error(e instanceof Error ? e.message : String(e))
+      if (request === requestId.current) {
+        const msg = e instanceof Error ? e.message : String(e)
+        setPreviewError(msg)
+        toast.error(msg)
+      }
     } finally {
       if (request === requestId.current) setPhase(null)
     }
@@ -235,9 +251,31 @@ export default function ImportModal({ open, onClose }: { open: boolean; onClose:
           label="Выбрать файл профиля"
           accept=".json,.conf,.txt,.uri,.url,.wg,.awg,.yaml,.yml"
           files={file ? [file] : []}
-          disabled={!!phase}
-          onChange={(files) => { setFile(files[0]); setCandidates(null) }}
+          disabled={saving}
+          onChange={(files) => {
+            const nextFile = files[0]
+            setFile(nextFile)
+            setCandidates(null)
+            setPreviewError(null)
+            if (nextFile) {
+              void runPreview(undefined, { file: nextFile })
+            } else {
+              requestId.current += 1
+              setPhase(null)
+            }
+          }}
         />
+        {phase === 'preview' && (
+          <div role="status" className="flex items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-[12.5px] text-muted-foreground">
+            <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+            <span>{file ? `Проверяем файл «${file.name}»…` : 'Проверяем конфигурацию…'}</span>
+          </div>
+        )}
+        {previewError && (
+          <Notice tone="bad" title="Не удалось разобрать конфигурацию профиля">
+            {previewError}
+          </Notice>
+        )}
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label htmlFor="import-text" className="text-[13px] font-medium">
@@ -277,7 +315,13 @@ export default function ImportModal({ open, onClose }: { open: boolean; onClose:
               value={awgVersion || 'auto'}
               disabled={!!phase}
               options={[{ value: 'auto', label: 'Определить поколение' }, { value: '2.0', label: 'AWG 2.0' }, { value: '3.1', label: 'AWG 3.1' }]}
-              onChange={(version) => { setAwgVersion(version === 'auto' ? '' : version); setCandidates(null) }}
+              onChange={(version) => {
+                const nextVersion = version === 'auto' ? '' : version
+                setAwgVersion(nextVersion)
+                setCandidates(null)
+                setPreviewError(null)
+                if (file) void runPreview(undefined, { file, awgVersion: nextVersion })
+              }}
             />
             <Input
               aria-label="Интерфейс WireGuard ASC"
@@ -285,7 +329,7 @@ export default function ImportModal({ open, onClose }: { open: boolean; onClose:
               maxLength={15}
               disabled={!!phase}
               value={interfaceName}
-              onChange={(event) => { setInterfaceName(event.target.value); setCandidates(null) }}
+              onChange={(event) => { setInterfaceName(event.target.value); setCandidates(null); setPreviewError(null) }}
             />
           </div>
         </details>

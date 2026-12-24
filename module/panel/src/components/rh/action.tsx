@@ -72,7 +72,7 @@ export function ActionPicker({
     keenetic: { kind: 'keenetic' },
     direct: { kind: 'direct', uplinkId: caps?.ispUplinks[0]?.id ?? 'isp-main' },
     vpn: { kind: 'vpn', target: config.exitGroups[0] ? { type: 'group', groupId: config.exitGroups[0].id } : { type: 'primary' } },
-    zapret: { kind: 'zapret', strategyId: isDemo ? strategies?.[0]?.id ?? 'zs-yt-fake' : '', exit: 'direct' },
+    zapret: { kind: 'zapret', strategyId: isDemo ? strategies?.[0]?.id ?? 'youtube-2026-multisplit' : '', exit: 'direct' },
     block: { kind: 'block' },
     inherit: { kind: 'inherit' },
   }

@@ -169,6 +169,130 @@ pub fn compile_runtime(
     Ok(RuntimeConfig { json, names })
 }
 
+const TPROXY_OUTBOUND_MARK: u32 = 0x53000;
+
+fn is_loopback_socks(outbound: &Value) -> bool {
+    outbound.get("protocol").and_then(Value::as_str) == Some("socks")
+        && outbound
+            .get("settings")
+            .and_then(|s| s.get("servers"))
+            .and_then(Value::as_array)
+            .is_some_and(|servers| {
+                !servers.is_empty()
+                    && servers.iter().all(|srv| {
+                        srv.get("address")
+                            .and_then(Value::as_str)
+                            .and_then(|addr| addr.parse::<std::net::IpAddr>().ok())
+                            .is_some_and(|ip| ip.is_loopback())
+                    })
+            })
+}
+
+fn merge_outbound_sockopt_mark(outbound: &mut Value, mark: u32) {
+    let tag = outbound
+        .get("tag")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let protocol = outbound
+        .get("protocol")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if tag == "zapret" || tag == "@block" || protocol == "blackhole" || is_loopback_socks(outbound)
+    {
+        return;
+    }
+    let Some(obj) = outbound.as_object_mut() else {
+        return;
+    };
+    let stream = obj.entry("streamSettings").or_insert_with(|| json!({}));
+    if !stream.is_object() {
+        *stream = json!({});
+    }
+    let sockopt = stream
+        .as_object_mut()
+        .expect("streamSettings object")
+        .entry("sockopt")
+        .or_insert_with(|| json!({}));
+    if !sockopt.is_object() {
+        *sockopt = json!({});
+    }
+    sockopt
+        .as_object_mut()
+        .expect("sockopt object")
+        .insert("mark".into(), json!(mark));
+}
+
+fn domain_is_discord(raw: &str) -> bool {
+    let domain = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+    if domain.is_empty() {
+        return false;
+    }
+    crate::zapret::DISCORD_DOMAINS
+        .split(',')
+        .any(|d| domain == d || domain.ends_with(&format!(".{d}")))
+}
+
+fn discord_routed_to_vpn(plan: &Plan) -> bool {
+    let is_vpn_target = |t: &str| !matches!(t, "" | "direct" | "zapret" | "@block");
+    for rule in plan.rules.iter().filter(|r| !r.disabled) {
+        if !is_vpn_target(&rule.target) {
+            continue;
+        }
+        if domain_is_discord(&rule.domain) || rule.geo_site.to_ascii_lowercase().contains("discord")
+        {
+            return true;
+        }
+        if !rule.named_set.is_empty()
+            && plan
+                .named_sets
+                .iter()
+                .find(|s| s.id == rule.named_set && s.kind == "domains")
+                .is_some_and(|s| s.entries.iter().any(|e| domain_is_discord(e)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_global_default_fallback_rule(rule: &Value) -> bool {
+    let Some(obj) = rule.as_object() else {
+        return false;
+    };
+    obj.get("type").and_then(Value::as_str) == Some("field")
+        && obj.get("network").and_then(Value::as_str) == Some("tcp,udp")
+        && obj.get("domain").is_none()
+        && obj.get("ip").is_none()
+        && obj.get("sourceIP").is_none()
+        && obj.get("inboundTag").is_none()
+        && obj.get("port").is_none()
+        && (obj.get("outboundTag").is_some() || obj.get("balancerTag").is_some())
+}
+
+fn append_discord_voice_udp_rule(plan: &Plan, lan: bool, rules: &mut Vec<Value>) {
+    let is_tproxy = lan
+        && plan
+            .transparent
+            .as_ref()
+            .is_some_and(|c| c.mode != "redirect-tcp");
+    let discord_zapret_enabled = plan.zapret_services.as_ref().is_some_and(|s| s.discord);
+    if !(is_tproxy && plan.zapret && discord_zapret_enabled && !discord_routed_to_vpn(plan)) {
+        return;
+    }
+    let voice_rule = json!({
+        "type": "field",
+        "inboundTag": ["lan-transparent"],
+        "network": "udp",
+        "port": "19294-19344,50000-50100",
+        "outboundTag": "zapret",
+    });
+    if let Some(pos) = rules.iter().rposition(is_global_default_fallback_rule) {
+        rules.insert(pos, voice_rule);
+    } else {
+        rules.push(voice_rule);
+    }
+}
+
 fn compile_with_assets(
     plan: &Plan,
     lan: bool,
@@ -272,6 +396,16 @@ fn compile_with_assets(
             }
         }
     }
+    let tproxy_mode = lan
+        && plan
+            .transparent
+            .as_ref()
+            .is_some_and(|c| c.mode != "redirect-tcp");
+    if tproxy_mode {
+        for out in &mut outbounds {
+            merge_outbound_sockopt_mark(out, TPROXY_OUTBOUND_MARK);
+        }
+    }
     let emitted_outbounds: HashSet<String> = outbounds
         .iter()
         .filter_map(|o| o.get("tag").and_then(Value::as_str).map(str::to_owned))
@@ -296,6 +430,7 @@ fn compile_with_assets(
             }
         }
     }
+    append_discord_voice_udp_rule(plan, lan, &mut rules);
     let mut result = json!({"log":{"loglevel":"warning"},"inbounds":inbounds,"outbounds":outbounds,
         "routing":{"domainStrategy":"AsIs","rules":compact(rules)}});
     if !balancers.is_empty() {
@@ -1157,5 +1292,219 @@ mod tests {
         set_access_log(&mut rt.json, &dir.path().join("xray-access.log"));
         let with_log = rt.write(dir.path(), &geo, None).unwrap();
         assert!(with_log.has_access_log());
+    }
+
+    #[test]
+    fn tproxy_merges_0x53000_mark_without_clobbering_sockopt_and_skips_zapret_block_loopback_socks()
+    {
+        use crate::config::{Transparent, ZapretServices};
+
+        let mut plan = Plan {
+            panel_host: "192.168.1.1".into(),
+            panel_network: "192.168.1.0/24".into(),
+            zapret: true,
+            zapret_services: Some(ZapretServices {
+                youtube: true,
+                discord: false,
+            }),
+            transparent: Some(Transparent {
+                interface: "br0".into(),
+                source: "192.168.1.0/24".into(),
+                port: 18954,
+                mode: "tproxy".into(),
+            }),
+            default_target: "vless-1".into(),
+            profiles: vec![
+                Profile {
+                    id: "vless-1".into(),
+                    protocol: "vless".into(),
+                    outbound: Some(json!({
+                        "protocol": "vless",
+                        "settings": {"vnext": [{"address": "203.0.113.10", "port": 443, "users": [{"id": "11111111-1111-1111-1111-111111111111", "encryption": "none"}]}]},
+                        "streamSettings": {
+                            "network": "tcp",
+                            "security": "reality",
+                            "sockopt": {"tcpFastOpen": true}
+                        }
+                    })),
+                    ..Default::default()
+                },
+                Profile {
+                    id: "awg-iface".into(),
+                    protocol: "amneziawg".into(),
+                    interface: "nwg2".into(),
+                    ..Default::default()
+                },
+                Profile {
+                    id: "awg-managed".into(),
+                    protocol: "amneziawg".into(),
+                    awg_config: format!(
+                        "[Interface]\nPrivateKey={}\nAddress=10.8.0.2/32\n[Peer]\nPublicKey={}\nEndpoint=203.0.113.11:51820\nAllowedIPs=0.0.0.0/0\n",
+                        base64::Engine::encode(
+                            &base64::engine::general_purpose::STANDARD,
+                            [1u8; 32]
+                        ),
+                        base64::Engine::encode(
+                            &base64::engine::general_purpose::STANDARD,
+                            [2u8; 32]
+                        ),
+                    ),
+                    awg_version: "2.0".into(),
+                    ..Default::default()
+                },
+            ],
+            rules: vec![
+                routehub_policy::Rule {
+                    name: "AWG iface".into(),
+                    domain: "iface.example".into(),
+                    target: "awg-iface".into(),
+                    ..Default::default()
+                },
+                routehub_policy::Rule {
+                    name: "AWG managed".into(),
+                    domain: "managed.example".into(),
+                    target: "awg-managed".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Plan::default()
+        };
+        let geo = GeoCache::default();
+        plan.normalize(&geo).unwrap();
+        let managed = HashMap::from([("awg-managed".to_owned(), 19123u16)]);
+        let policy = plan.policy(true, None, &geo).unwrap();
+        let cfg = compile(&plan, true, &policy, &managed).unwrap();
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+
+        let find = |tag: &str| outbounds.iter().find(|o| o["tag"] == tag).unwrap();
+        assert_eq!(find("direct")["streamSettings"]["sockopt"]["mark"], 0x53000);
+        assert_eq!(find("zapret")["streamSettings"]["sockopt"]["mark"], 0x51000);
+        assert!(find("@block").get("streamSettings").is_none());
+        assert!(find("awg-managed").get("streamSettings").is_none());
+
+        // Existing sockopt fields MUST NOT be clobbered!
+        let vless = find("vless-1");
+        assert_eq!(vless["streamSettings"]["security"], "reality");
+        assert_eq!(vless["streamSettings"]["sockopt"]["tcpFastOpen"], true);
+        assert_eq!(vless["streamSettings"]["sockopt"]["mark"], 0x53000);
+
+        let awg = find("awg-iface");
+        assert_eq!(awg["streamSettings"]["sockopt"]["interface"], "nwg2");
+        assert_eq!(awg["streamSettings"]["sockopt"]["mark"], 0x53000);
+
+        // redirect-tcp MUST NOT inject 0x53000
+        plan.transparent.as_mut().unwrap().mode = "redirect-tcp".into();
+        let policy_rd = plan.policy(true, None, &geo).unwrap();
+        let cfg_rd = compile(&plan, true, &policy_rd, &managed).unwrap();
+        let direct_rd = cfg_rd["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "direct")
+            .unwrap();
+        assert!(direct_rd.get("streamSettings").is_none());
+    }
+
+    #[test]
+    fn discord_voice_udp_rule_ordering_and_conditions() {
+        use crate::config::{ExtraLanSegment, Transparent, ZapretServices};
+
+        let make_plan = |mode: &str, discord_zapret: bool, discord_vpn_rule: bool| {
+            let mut rules = vec![routehub_policy::Rule {
+                name: "User rule".into(),
+                domain: "custom.example".into(),
+                target: "vpn-1".into(),
+                ..Default::default()
+            }];
+            if discord_vpn_rule {
+                rules.push(routehub_policy::Rule {
+                    name: "Discord via VPN".into(),
+                    domain: "discord.com".into(),
+                    target: "vpn-1".into(),
+                    ..Default::default()
+                });
+            }
+            let mut plan = Plan {
+                panel_host: "192.168.1.1".into(),
+                panel_network: "192.168.1.0/24".into(),
+                zapret: true,
+                zapret_services: Some(ZapretServices {
+                    youtube: false,
+                    discord: discord_zapret,
+                }),
+                transparent: Some(Transparent {
+                    interface: "br0".into(),
+                    source: "192.168.1.0/24".into(),
+                    port: 18954,
+                    mode: mode.into(),
+                }),
+                extra_segments: vec![ExtraLanSegment {
+                    iface: "br2".into(),
+                    cidr: "192.168.2.0/24".into(),
+                    router_ip: "192.168.2.1".into(),
+                    enabled: true,
+                }],
+                default_target: "vpn-1".into(),
+                profiles: vec![Profile {
+                    id: "vpn-1".into(),
+                    protocol: "vless".into(),
+                    uri: "vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443".into(),
+                    ..Default::default()
+                }],
+                rules,
+                ..Plan::default()
+            };
+            let geo = GeoCache::default();
+            plan.normalize(&geo).unwrap();
+            let policy = plan.policy(true, None, &geo).unwrap();
+            compile(&plan, true, &policy, &HashMap::new()).unwrap()
+        };
+
+        // 1. TPROXY + Discord Zapret + not routed to VPN -> emitted right before global defaultTarget!
+        let cfg = make_plan("tproxy", true, false);
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        let voice_pos = rules
+            .iter()
+            .position(|r| {
+                r["network"] == "udp"
+                    && r["port"] == "19294-19344,50000-50100"
+                    && r["outboundTag"] == "zapret"
+                    && r["inboundTag"] == json!(["lan-transparent"])
+            })
+            .expect("discord voice UDP rule must be emitted");
+        let user_pos = rules
+            .iter()
+            .position(|r| r["domain"] == json!(["domain:custom.example"]))
+            .unwrap();
+        assert!(
+            voice_pos > user_pos,
+            "voice rule must come AFTER user rules"
+        );
+        assert_eq!(
+            voice_pos + 1,
+            rules.len() - 1,
+            "voice rule must come right BEFORE global defaultTarget"
+        );
+        assert_eq!(rules.last().unwrap()["outboundTag"], "vpn-1");
+
+        // 2. redirect-tcp -> NOT emitted
+        let cfg_rd = make_plan("redirect-tcp", true, false);
+        assert!(
+            !cfg_rd["routing"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["port"] == "19294-19344,50000-50100")
+        );
+
+        // 3. Discord explicitly routed to VPN -> NOT emitted
+        let cfg_vpn = make_plan("tproxy", true, true);
+        assert!(
+            !cfg_vpn["routing"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["port"] == "19294-19344,50000-50100")
+        );
     }
 }

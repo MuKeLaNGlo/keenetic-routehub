@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { Download, Eye, EyeOff, FileJson, FileUp, KeyRound, Lock, ShieldAlert, ShieldCheck, Upload, X } from 'lucide-react'
+import { ChevronDown, Download, Eye, EyeOff, FileJson, FileUp, KeyRound, Lock, ShieldAlert, ShieldCheck, Upload, X } from 'lucide-react'
 import { api, type Config, type EncryptedBackupRestoreResult } from '@/api'
 import { saveConfigChange } from '@/state/live-config'
 import { useCanWrite, useRuntime, useServerConfig, useTopology } from '@/state/resource'
@@ -427,13 +427,20 @@ function EncryptedExportModal({
       footer={
         <div className="flex justify-end gap-2">
           <Button variant="outline" disabled={busy} onClick={resetAndClose}>Отмена</Button>
-          <WriteButton disabled={!canWrite || !valid || busy} onClick={() => void handleExport()}>
+          <WriteButton type="submit" form="encrypted-export-form" disabled={!canWrite || !valid || busy}>
             <Download aria-hidden="true" /> {busy ? 'Шифруем…' : 'Скачать .rhbackup'}
           </WriteButton>
         </div>
       }
     >
-      <div className="space-y-4">
+      <form
+        id="encrypted-export-form"
+        onSubmit={(event) => {
+          event.preventDefault()
+          void handleExport()
+        }}
+        className="space-y-4"
+      >
         <Notice tone="info" icon={<KeyRound />} title="Что входит в копию">
           Полная конфигурация маршрутизации и ключи VPN-профилей, а также выбранные ниже разделы. Пароль и административный ключ веб-панели в файл не включаются.
         </Notice>
@@ -467,7 +474,7 @@ function EncryptedExportModal({
           </label>
           <label className="flex cursor-pointer items-center gap-2.5 text-[13px]">
             <Checkbox checked={includeRuntime} onCheckedChange={(v) => setIncludeRuntime(Boolean(v))} disabled={busy} />
-            <span>Параметры запуска (VPN, Zapret, автозапуск)</span>
+            <span>Автозапуск и сервисы (VPN, Zapret, автозапуск)</span>
           </label>
           <label className="flex cursor-pointer items-center gap-2.5 text-[13px]">
             <Checkbox checked={includeAlerts} onCheckedChange={(v) => setIncludeAlerts(Boolean(v))} disabled={busy} />
@@ -476,7 +483,7 @@ function EncryptedExportModal({
         </div>
 
         {error && <Notice tone="bad" title="Ошибка экспорта">{error}</Notice>}
-      </div>
+      </form>
     </Modal>
   )
 }
@@ -579,7 +586,7 @@ function EncryptedRestoreModal({
       diffLines.push(`Подписки: ${d.subscriptions.before} → ${d.subscriptions.after}`)
     }
     if (d.dnsChanged) diffLines.push('Настройки DNS будут обновлены')
-    if (d.runtimeChanged) diffLines.push('Параметры запуска (Runtime) будут обновлены')
+    if (d.runtimeChanged) diffLines.push('Автозапуск и сервисы будут обновлены')
     if (d.alertsChanged) diffLines.push('Настройки уведомлений будут обновлены')
     if (d.networkPreserved) diffLines.push('Сетевые настройки роутера сохранены')
   }
@@ -599,7 +606,7 @@ function EncryptedRestoreModal({
         <div className="flex flex-wrap items-center justify-end gap-2">
           <Button variant="outline" disabled={checking || restoring} onClick={onClose}>Отмена</Button>
           {!preview || stale ? (
-            <Button disabled={!password || checking || restoring} onClick={() => void runDryRun()}>
+            <Button type="submit" form="encrypted-restore-form" disabled={!password || checking || restoring}>
               <KeyRound aria-hidden="true" /> {checking ? 'Расшифровываем…' : 'Проверить и расшифровать'}
             </Button>
           ) : (
@@ -608,13 +615,20 @@ function EncryptedRestoreModal({
               reason={blocked ? 'Есть ошибки проверки резервной копии' : undefined}
               onClick={() => void runRestore()}
             >
-              <Upload aria-hidden="true" /> {restoring ? 'Восстанавливаем…' : 'Восстановить атомарно'}
+              <Upload aria-hidden="true" /> {restoring ? 'Восстанавливаем…' : 'Восстановить настройки'}
             </WriteButton>
           )}
         </div>
       }
     >
-      <div className="space-y-4">
+      <form
+        id="encrypted-restore-form"
+        onSubmit={(event) => {
+          event.preventDefault()
+          if (!preview || stale) void runDryRun()
+        }}
+        className="space-y-4"
+      >
         <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted-foreground">
           <StatusBadge tone="info">AES-256-GCM (.rhbackup)</StatusBadge>
           {candidate.meta.formatVersion != null && <span>Формат v{candidate.meta.formatVersion}</span>}
@@ -668,7 +682,7 @@ function EncryptedRestoreModal({
               <div className="flex flex-wrap gap-1.5">
                 {preview.included?.config !== false && <StatusBadge tone="ok">Конфигурация</StatusBadge>}
                 {preview.included?.dns && <StatusBadge tone="info">DNS</StatusBadge>}
-                {preview.included?.runtime && <StatusBadge tone="info">Runtime</StatusBadge>}
+                {preview.included?.runtime && <StatusBadge tone="info">Автозапуск и сервисы</StatusBadge>}
                 {preview.included?.alerts && <StatusBadge tone="info">Уведомления</StatusBadge>}
               </div>
             </div>
@@ -720,7 +734,7 @@ function EncryptedRestoreModal({
             )}
           </div>
         )}
-      </div>
+      </form>
     </Modal>
   )
 }
@@ -759,19 +773,24 @@ function RouterBackup({ config, exportBackup, canWrite }: {
   }
 
   return (
-    <Panel className="space-y-3 p-3.5">
-      <h2 className="text-sm font-semibold">Экспорт с роутера</h2>
-      <div className="flex flex-wrap items-center gap-2">
-        <SimpleSelect
-          className="w-full min-w-36 sm:w-auto"
-          aria-label="Область экспорта правил"
-          value={activeDevice}
-          options={[{ value: '', label: 'Общие правила' }, ...choices]}
-          onChange={setDevice}
-          disabled={busy}
-        />
-        <WriteButton variant="outline" disabled={!canWrite || busy} onClick={() => void download('rules')}><Download /> Скачать правила</WriteButton>
-        <WriteButton variant="outline" disabled={!canWrite || busy} onClick={() => setConfirm(true)}><Lock /> Скачать конфигурацию с ключами</WriteButton>
+    <details className="group rounded-xl border border-border bg-card">
+      <summary className="flex min-h-10 cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2 text-[13px] font-medium text-foreground hover:bg-surface-2 [&::-webkit-details-marker]:hidden">
+        <span>Дополнительный экспорт (правила / открытый JSON)</span>
+        <ChevronDown className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-180" aria-hidden="true" />
+      </summary>
+      <div className="space-y-3 border-t border-border p-3.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <SimpleSelect
+            className="w-full min-w-36 sm:w-auto"
+            aria-label="Область экспорта правил"
+            value={activeDevice}
+            options={[{ value: '', label: 'Общие правила' }, ...choices]}
+            onChange={setDevice}
+            disabled={busy}
+          />
+          <WriteButton variant="outline" disabled={!canWrite || busy} onClick={() => void download('rules')}><Download /> Скачать правила</WriteButton>
+          <WriteButton variant="outline" disabled={!canWrite || busy} onClick={() => setConfirm(true)}><Lock /> Скачать конфигурацию с ключами</WriteButton>
+        </div>
       </div>
       <Modal
         open={confirm}
@@ -786,7 +805,7 @@ function RouterBackup({ config, exportBackup, canWrite }: {
           </div>
         }
       >{null}</Modal>
-    </Panel>
+    </details>
   )
 }
 

@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button'
 import { CHECK_STATE, isSettled } from '@/screens/zapret/result'
 import { useTasks } from '@/state/resource'
 import { waitForTask } from '@/state/wait-for-task'
+import { ZapretScorecard } from './ZapretScorecard'
 
 type CheckKind = 'selected' | 'auto'
 type Run = {
@@ -91,7 +92,7 @@ export function useStrategyChecks(
   return { state, start, tasksError: tasks.error }
 }
 
-export function StrategyChecks({ service, strategies, run, task, busy, disabled, editable, zeroDowntime = false, error, start }: {
+export function StrategyChecks({ service, strategies, run, task, busy, disabled, editable, zeroDowntime = false, error, start, onApplyStrategy }: {
   service: ZapretService
   strategies: ZapretStrategy[]
   run?: Run
@@ -102,29 +103,46 @@ export function StrategyChecks({ service, strategies, run, task, busy, disabled,
   zeroDowntime?: boolean
   error: string | null
   start: (kind: CheckKind) => void
+  onApplyStrategy?: (strategyId: string) => Promise<boolean>
 }) {
+  const [applyingId, setApplyingId] = useState<string | null>(null)
   const available = strategies.filter((strategy) => strategy.service === service.id && strategy.readiness !== 'needs-kernel-module')
   const selected = available.find((strategy) => strategy.id === service.strategyId)
   const automatic = run?.kind === 'auto'
   const autoResult = automatic ? task?.result as ZapretAutoSelectResult | undefined : undefined
   const singleResult = run?.kind === 'selected' ? task?.result as ZapretCheckResult | undefined : undefined
   const items = autoResult?.items ?? singleResult?.items
+  const scores = autoResult?.scores ?? []
   const candidateName = (id: string | null | undefined) => strategies.find((strategy) => strategy.id === id)?.name ?? id
   const required = items?.filter((item) => item.proto.includes('TCP'))
-  const allRequiredPass = !!required?.length && required.every((item) => item.state === 'ok')
+  const allRequiredPass = scores.length > 0
+    ? Boolean(autoResult?.strategyId)
+    : !!required?.length && required.every((item) => item.state === 'ok')
   const title = automatic
     ? autoResult?.strategyId
       ? `Найдена стратегия «${candidateName(autoResult.strategyId)}»`
       : 'Рабочая стратегия не найдена'
     : allRequiredPass ? 'Обязательные проверки TCP пройдены' : 'Обязательные проверки TCP не пройдены'
 
+  const handleApply = async (strategyId: string) => {
+    if (!onApplyStrategy || applyingId) return
+    setApplyingId(strategyId)
+    try {
+      await onApplyStrategy(strategyId)
+    } finally {
+      setApplyingId(null)
+    }
+  }
+
   return (
     <div className="min-w-0 space-y-3">
       {zeroDowntime && (
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-ok/25 bg-ok/6 px-3 py-2 text-[12px]">
-          <StatusBadge tone="ok">Очередь 315 · Без обрыва активных соединений</StatusBadge>
+          <span title="Стратегии проверяются в параллельной пробной очереди NFQUEUE 315 без прерывания текущих сессий">
+            <StatusBadge tone="ok">Безобрывный автоподбор</StatusBadge>
+          </span>
           <span className="text-muted-foreground">
-            Автоподбор тестирует стратегии в параллельной пробной очереди NFQUEUE 315 без прерывания текущих сессий.
+            Стратегии проверяются в параллельной пробной очереди NFQUEUE 315 без прерывания текущих сессий.
           </span>
         </div>
       )}
@@ -174,7 +192,15 @@ export function StrategyChecks({ service, strategies, run, task, busy, disabled,
             {automatic && autoResult && !autoResult.strategyId && run?.enable && <p>Обработка остаётся выключенной.</p>}
             {!automatic && singleResult && <p>Стратегия «{candidateName(singleResult.strategyId)}».</p>}
           </Notice>
-          {items.length > 0 && (
+          {scores.length > 0 ? (
+            <ZapretScorecard
+              scores={scores}
+              recommendedId={autoResult?.strategyId ?? undefined}
+              applyingId={applyingId}
+              onApply={onApplyStrategy ? (id) => void handleApply(id) : undefined}
+              applyLabel="Применить лучшую"
+            />
+          ) : items.length > 0 && (
             <div className="overflow-hidden rounded-xl border border-border">
               <h3 className="border-b border-border bg-muted/40 px-3 py-2 text-[12px] font-medium">
                 {automatic && !autoResult?.strategyId ? `Последняя попытка · ${candidateName(autoResult?.lastCandidateId) ?? '—'}` : 'Результаты по функциям'}

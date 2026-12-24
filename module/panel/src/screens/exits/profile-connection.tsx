@@ -6,6 +6,7 @@ import type { Profile } from '@/api/contract'
 import { ImportFiles } from '@/components/rh/import-files'
 import { WriteButton } from '@/components/rh/controls'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { publishServerConfig, useServerConfig } from '@/state/resource'
@@ -52,8 +53,15 @@ export function ProfileConnection({ profile }: { profile: Profile }) {
   return (
     <form onSubmit={(event) => void update(event)} className="space-y-3">
       <p className="text-xs text-muted-foreground">Новая конфигурация заменит параметры профиля. Правила маршрутизации сохранят ссылки на этот профиль.</p>
-      <label className="flex items-center gap-2 text-xs font-medium">
-        <input type="checkbox" checked={manual} disabled={working} onChange={(event) => { setManual(event.target.checked); setError(undefined) }} />
+      <label className="flex cursor-pointer items-center gap-2 text-xs font-medium">
+        <Checkbox
+          checked={manual}
+          disabled={working}
+          onCheckedChange={(checked) => {
+            setManual(Boolean(checked))
+            setError(undefined)
+          }}
+        />
         Ввести параметры вручную
       </label>
       {manual ? <ConnectionFields protocol={profile.protocol} prefix="replace" disabled={working} /> : <>

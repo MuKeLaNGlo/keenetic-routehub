@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
-import { Boxes, ChevronRight, Cpu, Globe, Waves, Wifi, type LucideIcon } from 'lucide-react'
-import type { Runtime } from '@/api/contract'
+import { Boxes, ChevronRight, Cpu, Globe, Radio, Waves, Wifi, type LucideIcon } from 'lucide-react'
+import type { LanModeState, Runtime } from '@/api/contract'
 import { Mono } from '@/components/rh/controls'
 import { SERVICE, StatusDot, type Tone } from '@/components/rh/status'
 import { cn } from '@/lib/utils'
@@ -24,9 +24,21 @@ interface ServiceRow {
   to?: string
 }
 
-export function ServicesWidget({ runtime, unavailable }: { runtime?: Runtime; unavailable: boolean }) {
+export function ServicesWidget({ runtime, lanMode, unavailable }: { runtime?: Runtime; lanMode?: LanModeState; unavailable: boolean }) {
   const data = unavailable ? undefined : runtime
   const unknown = { tone: 'muted', label: unavailable ? 'Нет данных' : 'Загрузка…' } as const
+  const lanModeRow: ServiceRow[] = lanMode ? [{
+    id: 'lan-mode',
+    label: 'Перехват LAN',
+    icon: Radio,
+    to: href('/networks-preview'),
+    detail: lanMode.mode === 'tproxy' ? 'TPROXY TCP+UDP' : 'TCP REDIRECT',
+    status: lanMode.trial?.pending
+      ? { tone: 'warn', label: `Проба (${lanMode.trial.remainingSec} с)` }
+      : lanMode.captureActive
+        ? { tone: lanMode.mode === 'tproxy' ? 'ok' : 'info', label: lanMode.mode === 'tproxy' ? 'TPROXY' : 'REDIRECT' }
+        : { tone: 'muted', label: 'Выключен' },
+  }] : []
   const rows: ServiceRow[] = [
     {
       id: 'wan',
@@ -38,6 +50,7 @@ export function ServicesWidget({ runtime, unavailable }: { runtime?: Runtime; un
         label: data.wan.state === 'up' ? 'Работает' : data.wan.state === 'down' ? 'Нет связи' : 'Нет замера',
       } : unknown,
     },
+    ...lanModeRow,
     ...services.map(({ id, label, icon, to }) => {
       const service = data?.services[id]
       return { id, label: service?.label ?? label, icon, to, status: service ? SERVICE[service.state] : unknown, detail: service?.detail }

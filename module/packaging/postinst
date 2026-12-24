@@ -3,6 +3,12 @@
 [ -z "${IPKG_INSTROOT:-}" ] || exit 0
 [ "${PKG_ROOT:-/}" = "/" ] || exit 0
 
+if [ -d /opt/etc/routehub/zapret-strategies ]; then
+    for f in /opt/etc/routehub/zapret-strategies/*.args; do
+        [ -f "$f" ] && [ ! -L "$f" ] && chmod 0600 "$f" 2>/dev/null || true
+    done
+fi
+
 if [ -x /opt/etc/init.d/S98routehub ] && /opt/etc/init.d/S98routehub status >/dev/null 2>&1; then
     /opt/etc/init.d/S98routehub upgrade || true
 fi

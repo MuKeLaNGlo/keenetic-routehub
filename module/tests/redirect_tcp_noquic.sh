@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 helper="$repo_root/module/redirect/routehub-redirect-tcp"
 
 sh -n "$helper"
@@ -9,7 +9,7 @@ sh -n "$helper"
 tmp=$(mktemp -d)
 cleanup() {
     if [ -n "${watch_pids:-}" ]; then
-        kill $watch_pids 2>/dev/null || true
+        kill "$watch_pids" 2>/dev/null || true
     fi
     rm -rf "$tmp"
 }

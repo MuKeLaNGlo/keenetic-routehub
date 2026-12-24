@@ -3,11 +3,11 @@ import { subscriptionPreviewFailure } from '@/lib/subscriptions'
 import type {
   AlertSettings, AlertTestResult, ApplyPlan, ApplyResult, AwgParamsResponse, AwgParamsUpdate, Capabilities, ChangeTopic, CheckComparison, Config, ConnectionObservation, DnsBlocklistState, DnsCheckResult, DnsLogResponse, DnsState,
   EncryptedBackupExportRequest, EncryptedBackupRestoreRequest, EncryptedBackupRestoreResult, EngineInfo, ExitGroupRuntime, ExtraLanSegment, ExtraSegmentsResponse,
-  GeoSource, GeoSourceInput, GeoSourceStatus, GeoUpdateResult, HitLogQuery, HitLogResponse, JournalEvent, ProfileImportCandidate, ProfileImportOptions, ProfilePauseResponse, ProfilePauseUpdate, ProbeResult, ProfileProbeUpdate, Proto, Revision, RouteHubApi,
+  GeoSource, GeoSourceInput, GeoSourceStatus, GeoUpdateResult, HitLogQuery, HitLogResponse, JournalEvent, LanModeState, ProfileImportCandidate, ProfileImportOptions, ProfilePauseResponse, ProfilePauseUpdate, ProbeResult, ProfileProbeUpdate, Proto, Revision, RouteHubApi,
   RouterResources, RuleImportOptions, RuleImportPreview, Runtime, SaveExtraSegmentsResponse, ServiceCheckItem, ServiceLogStorage, StorageCleanupRequest, StorageCleanupResult, StorageSettingsRequest, SubscriptionInput, SubscriptionPreview, SubscriptionStatus, SupportReport,
-  SystemLogResponse, SystemLogSource, SystemStorageReport, SystemUpdateActionResponse, SystemUpdateChannel, SystemUpdateStatus,
+  SwitchLanModeInput, SystemLogResponse, SystemLogSource, SystemStorageReport, SystemUpdateActionResponse, SystemUpdateChannel, SystemUpdateStatus,
   Task, TaskKind, Topology, TproxyProbe, TraceQuery, TraceResult, TrafficPeriod, TrafficSeries, UpdateComponent, UpdateInfo, VpnHistoryResponse,
-  ZapretAutoSelectResult, ZapretCheckResult, ZapretServiceId, ZapretStrategy, ZapretTelemetry,
+  ZapretAutoSelectResult, ZapretCheckResult, ZapretDomainProbeInput, ZapretDomainProbeResponse, ZapretLogsResponse, ZapretProbeScore, ZapretServiceId, ZapretStrategiesResponse, ZapretStrategyInfo, ZapretStrategyInput, ZapretTelemetry, ZapretValidateResult,
 } from './contract'
 import {
   dateUnknown, DNS_ID, encodeDNS, encodePlan, fromProfile, fromRule, fromTarget, GLOBAL_ID, knownSegment,
@@ -334,6 +334,99 @@ function preflightError(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }
 
+interface RawZapretStrategyInfo extends Partial<ZapretStrategyInfo> {
+  builtin?: boolean
+  label?: string
+}
+
+function normalizeZapretStrategy(raw: RawZapretStrategyInfo): ZapretStrategyInfo {
+  const builtIn = Boolean(raw.builtIn ?? raw.builtin)
+  const editable = typeof raw.editable === 'boolean' ? raw.editable : !builtIn
+  const services = Array.isArray(raw.services)
+    ? raw.services.filter((s): s is string => typeof s === 'string')
+    : []
+  const protos = Array.isArray(raw.protos) && raw.protos.length > 0
+    ? raw.protos.filter((p): p is string => typeof p === 'string')
+    : ['tcp']
+  const inUseBy = Array.isArray(raw.inUseBy)
+    ? raw.inUseBy.filter((s): s is string => typeof s === 'string')
+    : []
+  const id = typeof raw.id === 'string' ? raw.id : ''
+  const name = typeof raw.name === 'string' && raw.name.trim()
+    ? raw.name
+    : (typeof raw.label === 'string' && raw.label.trim() ? raw.label : id)
+  return {
+    id,
+    name,
+    ...(typeof raw.description === 'string' && raw.description ? { description: raw.description } : {}),
+    builtIn,
+    editable,
+    services,
+    protos: protos.length > 0 ? protos : ['tcp'],
+    requiresConnbytes: Boolean(raw.requiresConnbytes),
+    args: typeof raw.args === 'string' ? raw.args : '',
+    inUseBy,
+    ...(typeof raw.updatedAt === 'string' && raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
+  }
+}
+
+interface RawZapretProbeScore extends Omit<Partial<ZapretProbeScore>, 'body16kStatus' | 'udpStatus'> {
+  id?: string
+  status?: string
+  httpStatus?: number | null
+  latencyMs?: number | null
+  message?: string | null
+  body16kStatus?: string | null
+  udpStatus?: string | null
+}
+
+const VALID_BODY_16K_STATUSES = new Set<ZapretProbeScore['body16kStatus']>(['ok', 'stalled', 'small', 'failed', 'skipped'])
+const VALID_UDP_STATUSES = new Set<ZapretProbeScore['udpStatus']>(['ok', 'timeout', 'skipped'])
+
+export function normalizeZapretProbeScore(
+  raw: RawZapretProbeScore,
+  strategyNamesById?: Record<string, string>,
+): ZapretProbeScore {
+  const strategyId = raw.strategyId ?? raw.id ?? ''
+  const strategyName = raw.strategyName ?? (strategyId ? strategyNamesById?.[strategyId] : undefined) ?? raw.id ?? ''
+  const tlsOk = typeof raw.tlsOk === 'boolean'
+    ? raw.tlsOk
+    : (raw.status === 'verified' || (typeof raw.httpStatus === 'number' && raw.httpStatus >= 200 && raw.httpStatus < 400))
+  const tlsHandshakeMs = raw.tlsHandshakeMs ?? raw.latencyMs ?? null
+  const queueVerified = typeof raw.queueVerified === 'boolean' ? raw.queueVerified : raw.status === 'verified'
+  const rawBody16k = raw.body16kStatus ?? 'skipped'
+  const body16kStatus: ZapretProbeScore['body16kStatus'] =
+    VALID_BODY_16K_STATUSES.has(rawBody16k as ZapretProbeScore['body16kStatus'])
+      ? (rawBody16k as ZapretProbeScore['body16kStatus'])
+      : 'skipped'
+  const bodyBytes = typeof raw.bodyBytes === 'number' ? raw.bodyBytes : 0
+  const bodyDownloadMs = raw.bodyDownloadMs ?? null
+  const rawUdp = raw.udpStatus ?? 'skipped'
+  const udpStatus: ZapretProbeScore['udpStatus'] =
+    VALID_UDP_STATUSES.has(rawUdp as ZapretProbeScore['udpStatus'])
+      ? (rawUdp as ZapretProbeScore['udpStatus'])
+      : 'skipped'
+  const tier = typeof raw.tier === 'number' ? raw.tier : 0
+  const score = typeof raw.score === 'number' ? raw.score : 0
+  const recommended = Boolean(raw.recommended)
+  const error = raw.error ?? (tier === 0 && raw.message ? raw.message : undefined)
+  return {
+    strategyId,
+    strategyName,
+    tlsOk,
+    tlsHandshakeMs,
+    queueVerified,
+    body16kStatus,
+    bodyBytes,
+    bodyDownloadMs,
+    udpStatus,
+    tier,
+    score,
+    recommended,
+    ...(error ? { error } : {}),
+  }
+}
+
 export class HttpRouteHub implements RouteHubApi {
   private listeners = new Set<Listener>()
   private pollCount = 0
@@ -354,6 +447,7 @@ export class HttpRouteHub implements RouteHubApi {
   private probes: Runtime['profiles'] = {}
   private dnsProbe: { fingerprint: string; result: Runtime['dns'][string] } | undefined
   private zapretProbe = new Map<ZapretServiceId, { enabled: boolean; strategy: string; reply: CheckResponse }>()
+  private zapretStrategyNames: Record<string, string> = {}
 
   private publish(...topics: ChangeTopic[]) {
     topics.forEach((topic) => this.listeners.forEach((listener) => listener(topic)))
@@ -479,7 +573,79 @@ export class HttpRouteHub implements RouteHubApi {
     const xrayRamMb = typeof runtime?.xrayRssBytes === 'number' && Number.isFinite(runtime.xrayRssBytes) && runtime.xrayRssBytes >= 0
       ? Math.round(runtime.xrayRssBytes / (1024 * 1024))
       : null
-    const profiles = Object.fromEntries(config.profiles.filter(({ id }) => this.probes[id]).map(({ id }) => [id, this.probes[id]]))
+    const groups = parseRuntimeGroups(runtime?.groups, config.exitGroups)
+    const profiles: Runtime['profiles'] = Object.fromEntries(
+      config.profiles.filter(({ id }) => this.probes[id]).map(({ id }) => [id, this.probes[id]]),
+    )
+    const rawGroupViews: LegacyExitGroupRuntimeView[] = !runtime?.groups
+      ? []
+      : Array.isArray(runtime.groups)
+        ? runtime.groups
+        : Object.values(runtime.groups) as LegacyExitGroupRuntimeView[]
+    for (const view of rawGroupViews) {
+      if (!Array.isArray(view.members)) continue
+      for (const member of view.members) {
+        if (!member.id) continue
+        const existing = profiles[member.id]
+        if (existing && (existing.state === 'pending' || existing.state === 'probing')) continue
+        const memberTime = member.checkedAt ? Date.parse(member.checkedAt) : NaN
+        const existingTime = existing?.measuredAt ? Date.parse(existing.measuredAt) : NaN
+        const isNewer = Number.isFinite(memberTime) && (!Number.isFinite(existingTime) || memberTime > existingTime)
+        if (existing && !isNewer) continue
+        if (member.ok == null && member.latencyMs == null && !member.checkedAt) continue
+        const probeState: ProbeResult['state'] =
+          member.ok === true ? 'ok'
+          : member.ok === false ? 'down'
+          : 'untested'
+        const latencyMs = typeof member.latencyMs === 'number' && Number.isFinite(member.latencyMs) && member.latencyMs >= 0
+          ? Math.round(member.latencyMs)
+          : undefined
+        profiles[member.id] = {
+          state: probeState,
+          method: 'https',
+          ...(latencyMs !== undefined ? { medianMs: latencyMs } : {}),
+          ...(member.checkedAt ? { measuredAt: member.checkedAt } : {}),
+          samples: 1,
+          ...(member.ok === false && member.consecutiveFailures && member.consecutiveFailures > 0
+            ? { note: `Ошибок подряд: ${member.consecutiveFailures}` }
+            : {}),
+        }
+      }
+    }
+    const rawVpnProfileId = runtime?.vpn.profile ?? ''
+    const effectiveActiveProfileId = (rawVpnProfileId && groups[rawVpnProfileId])
+      ? (groups[rawVpnProfileId].selectedProfileId ?? null)
+      : (rawVpnProfileId || null)
+    if (effectiveActiveProfileId && runtime?.vpn.enabled && runtime.vpn.health) {
+      const health = runtime.vpn.health
+      const existing = profiles[effectiveActiveProfileId]
+      const inProgress = existing && (existing.state === 'pending' || existing.state === 'probing')
+      if (!inProgress) {
+        const healthTime = health.checkedAt ? Date.parse(health.checkedAt) : NaN
+        const existingTime = existing?.measuredAt ? Date.parse(existing.measuredAt) : NaN
+        const isNewer = Number.isFinite(healthTime) && (!Number.isFinite(existingTime) || healthTime > existingTime)
+        if (!existing || existing.state === 'untested' || isNewer) {
+          const probeState: ProbeResult['state'] =
+            health.status === 'verified' ? 'ok'
+            : health.status === 'failed' ? 'down'
+            : health.status === 'unverified' ? 'degraded'
+            : 'untested'
+          if (probeState !== 'untested' || !existing) {
+            const latencyMs = typeof health.latencyMs === 'number' && Number.isFinite(health.latencyMs) && health.latencyMs >= 0
+              ? Math.round(health.latencyMs)
+              : undefined
+            profiles[effectiveActiveProfileId] = {
+              state: probeState,
+              method: 'https',
+              ...(latencyMs !== undefined ? { medianMs: latencyMs } : {}),
+              ...(health.checkedAt ? { measuredAt: health.checkedAt } : {}),
+              samples: 1,
+              ...(health.message?.trim() ? { note: health.message.trim() } : {}),
+            }
+          }
+        }
+      }
+    }
     const dnsError = dns?.error?.trim() || undefined
     const lanBroken = Boolean(dns?.lan && !dns.lanActive)
     const dnsDetail = dnsError ?? (lanBroken ? 'Перехват DNS для локальной сети не активен.' : undefined)
@@ -550,15 +716,39 @@ export class HttpRouteHub implements RouteHubApi {
     const zapretMode = typeof activeZapret?.mode === 'string' && activeZapret.mode.trim() ? activeZapret.mode.trim() : undefined
     const zapretUdpReachable = typeof activeZapret?.udpReachable === 'boolean' ? activeZapret.udpReachable : undefined
     const zapretLanMode = typeof activeZapret?.lanMode === 'string' ? activeZapret.lanMode.trim() : undefined
-    const serverPacketsSeen = activeZapret?.packetsSeen === true || (zapretPackets ?? 0) > 0
+    const optNum = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : undefined
+    const optStr = (v: unknown) => typeof v === 'string' && v.trim() ? v.trim() : undefined
+    const optBool = (v: unknown) => typeof v === 'boolean' ? v : undefined
+    const tcpPackets = optNum(activeZapret?.tcpPackets)
+    const tcpBytes = optNum(activeZapret?.tcpBytes)
+    const udpPackets = optNum(activeZapret?.udpPackets)
+    const udpBytes = optNum(activeZapret?.udpBytes)
+    const totalPackets = zapretPackets ?? (tcpPackets !== undefined || udpPackets !== undefined ? (tcpPackets ?? 0) + (udpPackets ?? 0) : undefined)
+    const serverPacketsSeen = activeZapret?.packetsSeen === true || (totalPackets ?? 0) > 0
     const zapretTelemetry: ZapretTelemetry | undefined = activeZapret ? {
       ...(zapretPackets !== undefined ? { packets: zapretPackets } : {}),
       ...(zapretBytes !== undefined ? { bytes: zapretBytes } : {}),
       ...(zapretQueueSeq !== undefined ? { queueSeq: zapretQueueSeq } : {}),
-      ...(activeZapret.packetsSeen !== undefined || zapretPackets !== undefined ? { packetsSeen: serverPacketsSeen } : {}),
+      ...(activeZapret.packetsSeen !== undefined || totalPackets !== undefined ? { packetsSeen: serverPacketsSeen } : {}),
       ...(zapretMode !== undefined ? { mode: zapretMode } : {}),
       ...(zapretUdpReachable !== undefined ? { udpReachable: zapretUdpReachable } : {}),
       ...(zapretLanMode !== undefined ? { lanMode: zapretLanMode } : {}),
+      ...(optStr(activeZapret.nfqws2Version ?? activeZapret.engineVersion) !== undefined ? { nfqws2Version: optStr(activeZapret.nfqws2Version ?? activeZapret.engineVersion) } : {}),
+      ...(optStr(activeZapret.bundledVersion) !== undefined ? { bundledVersion: optStr(activeZapret.bundledVersion) } : {}),
+      ...(optStr(activeZapret.luaBundleVersion) !== undefined ? { luaBundleVersion: optStr(activeZapret.luaBundleVersion) } : {}),
+      ...(optNum(activeZapret.blobCount) !== undefined ? { blobCount: optNum(activeZapret.blobCount) } : {}),
+      ...(optBool(activeZapret.usingBundledBinary) !== undefined ? { usingBundledBinary: optBool(activeZapret.usingBundledBinary) } : {}),
+      ...(optNum(activeZapret.pid) !== undefined ? { pid: optNum(activeZapret.pid) } : {}),
+      ...(optNum(activeZapret.rssKb) !== undefined ? { rssKb: optNum(activeZapret.rssKb) } : {}),
+      ...(optNum(activeZapret.uptimeSec) !== undefined ? { uptimeSec: optNum(activeZapret.uptimeSec) } : {}),
+      ...(optBool(activeZapret.trialActive) !== undefined ? { trialActive: optBool(activeZapret.trialActive) } : {}),
+      ...(optNum(activeZapret.trialQueue) !== undefined ? { trialQueue: optNum(activeZapret.trialQueue) } : {}),
+      ...(optStr(activeZapret.trialStrategy) !== undefined ? { trialStrategy: optStr(activeZapret.trialStrategy) } : {}),
+      ...(optBool(activeZapret.replyHookActive) !== undefined ? { replyHookActive: optBool(activeZapret.replyHookActive) } : {}),
+      ...(tcpPackets !== undefined ? { tcpPackets } : {}),
+      ...(tcpBytes !== undefined ? { tcpBytes } : {}),
+      ...(udpPackets !== undefined ? { udpPackets } : {}),
+      ...(udpBytes !== undefined ? { udpBytes } : {}),
     } : undefined
     const zapret = Object.fromEntries(zapretIds.map((id) => {
       const service = activeZapret?.[id]
@@ -594,25 +784,25 @@ export class HttpRouteHub implements RouteHubApi {
         zapret: {
           state: zapretState,
           label: 'Zapret 2',
-          detail: activeZapret?.engineVersion ? `nfqws2 ${activeZapret.engineVersion}` : undefined,
+          detail: activeZapret?.engineVersion ? `nfqws2 v${activeZapret.engineVersion.replace(/^v/i, '')}` : undefined,
         },
         dns: { state: dnsError || lanBroken ? 'degraded' : dns ? state(dns.enabled) : 'not-installed', label: 'Резолвер RouteHub', detail: dnsDetail },
         collector: { state: traffic.state === 'error' ? 'failed' : traffic.state === 'stale' ? 'degraded' : 'running', label: traffic.object },
       },
       profiles,
-      groups: parseRuntimeGroups(runtime?.groups, config.exitGroups), sets: {}, dns: dnsRuntime, zapret, zapretTelemetry,
+      groups, sets: {}, dns: dnsRuntime, zapret, zapretTelemetry,
       engines: [
         engine('xray', 'Xray', runtime?.xrayVersion?.trim() || 'версия не сообщена', activeProfiles.length - awgProfiles.length, true,
           ['VLESS', 'Hysteria2', 'Trojan'], 'Пакет RouteHub или GitHub Releases', xrayRamMb, null),
         engine('sing-box', 'sing-box', null, 0, false),
         engine('awg-routehub', 'AmneziaWG RouteHub', `пакет RouteHub ${status.version}`,
           awgProfiles.filter(({ adapter }) => adapter.engine === 'awg-routehub').length,
-          runtime?.vpn.enabled && awgProfiles.some(({ id, adapter }) => id === runtime.vpn.profile && adapter.engine === 'awg-routehub'),
+          Boolean(runtime?.vpn.enabled && effectiveActiveProfileId && awgProfiles.some(({ id, adapter }) => id === effectiveActiveProfileId && adapter.engine === 'awg-routehub')),
           ['AmneziaWG'], 'Обновляется с пакетом RouteHub'),
         ...(awgProfiles.some(({ adapter }) => adapter.engine === 'awg-keenetic')
           ? [engine('awg-keenetic', 'Keenetic WireGuard ASC', 'настроено',
             awgProfiles.filter(({ adapter }) => adapter.engine === 'awg-keenetic').length,
-            runtime?.vpn.enabled && awgProfiles.some(({ id, adapter }) => id === runtime.vpn.profile && adapter.engine === 'awg-keenetic'),
+            Boolean(runtime?.vpn.enabled && effectiveActiveProfileId && awgProfiles.some(({ id, adapter }) => id === effectiveActiveProfileId && adapter.engine === 'awg-keenetic')),
             ['WireGuard ASC'], 'Обновляется с KeeneticOS')]
           : []),
       ],
@@ -701,6 +891,33 @@ export class HttpRouteHub implements RouteHubApi {
 
   probeTproxy(): Promise<TproxyProbe> {
     return json<TproxyProbe>('/api/network/tproxy-probe', 'POST', {})
+  }
+
+  getLanMode(): Promise<LanModeState> {
+    return json<LanModeState>('/api/network/lan-mode')
+  }
+
+  async switchLanMode(input: SwitchLanModeInput): Promise<LanModeState> {
+    const revision = input.revision ?? this.snapshot?.plan.revision
+    const body = revision ? { ...input, revision } : input
+    const state = await json<LanModeState>('/api/network/lan-mode', 'PUT', body)
+    this.cacheUntil = 0
+    this.publish('config', 'runtime', 'capabilities', 'topology', 'events')
+    return state
+  }
+
+  async confirmLanMode(): Promise<LanModeState & { revision?: string }> {
+    const state = await json<LanModeState & { revision?: string }>('/api/network/lan-mode/confirm', 'POST', {})
+    this.cacheUntil = 0
+    this.publish('config', 'runtime', 'capabilities', 'events')
+    return state
+  }
+
+  async rollbackLanMode(): Promise<LanModeState> {
+    const state = await json<LanModeState>('/api/network/lan-mode/rollback', 'POST', {})
+    this.cacheUntil = 0
+    this.publish('config', 'runtime', 'capabilities', 'events')
+    return state
   }
 
   async getTraffic(period: TrafficPeriod): Promise<TrafficSeries> {
@@ -1085,13 +1302,135 @@ export class HttpRouteHub implements RouteHubApi {
     })
   }
 
-  async getZapretStrategies(): Promise<ZapretStrategy[]> {
+  private async getZapretStrategyNameMap(runtime?: LegacyRuntime | null): Promise<Record<string, string>> {
+    const map: Record<string, string> = { ...this.zapretStrategyNames }
+    for (const s of runtime?.zapret.strategies ?? this.snapshot?.runtime?.zapret.strategies ?? []) {
+      if (s.id && s.label && !map[s.id]) map[s.id] = s.label
+    }
+    if (Object.keys(this.zapretStrategyNames).length === 0) {
+      try {
+        const catalog = await this.getZapretStrategies()
+        for (const s of catalog.strategies) {
+          if (s.id && s.name) map[s.id] = s.name
+        }
+      } catch {
+        // Fall back to runtime strategy labels or strategy IDs.
+      }
+    }
+    return map
+  }
+
+  async getZapretStrategies(): Promise<ZapretStrategiesResponse> {
+    const catalog = await optional<{
+      strategies?: RawZapretStrategyInfo[]
+      bundledVersion?: string
+      luaBundleVersion?: string
+      blobCount?: number
+    }>('/api/zapret/strategies')
+    if (catalog && Array.isArray(catalog.strategies)) {
+      const strategies = catalog.strategies.map(normalizeZapretStrategy)
+      this.zapretStrategyNames = Object.fromEntries(strategies.filter((s) => s.id && s.name).map((s) => [s.id, s.name]))
+      return {
+        strategies,
+        bundledVersion: catalog.bundledVersion,
+        luaBundleVersion: catalog.luaBundleVersion,
+        blobCount: typeof catalog.blobCount === 'number' ? catalog.blobCount : 0,
+      }
+    }
     const runtime = await optional<LegacyRuntime>('/api/runtime')
     const protos: Proto[] = runtime?.zapret.udpReachable === true ? ['tcp', 'udp'] : ['tcp']
-    return (runtime?.zapret.strategies ?? []).flatMap((item) => item.services.map((service): ZapretStrategy => ({
-      id: item.id, name: item.label, service, protos, readiness: 'ready',
-      kernelDependency: 'NFQUEUE', queueOwner: 'RouteHub',
-    })))
+    const strategies: ZapretStrategyInfo[] = (runtime?.zapret.strategies ?? []).map((item) => normalizeZapretStrategy({
+      id: item.id,
+      name: item.label,
+      builtIn: true,
+      editable: false,
+      services: item.services,
+      protos,
+      requiresConnbytes: false,
+      args: '',
+      inUseBy: [],
+    }))
+    this.zapretStrategyNames = Object.fromEntries(strategies.filter((s) => s.id && s.name).map((s) => [s.id, s.name]))
+    return {
+      strategies,
+      bundledVersion: runtime?.zapret.bundledVersion ?? runtime?.zapret.engineVersion ?? undefined,
+      luaBundleVersion: runtime?.zapret.luaBundleVersion,
+      blobCount: runtime?.zapret.blobCount ?? 0,
+    }
+  }
+
+  async createZapretStrategy(input: ZapretStrategyInput): Promise<ZapretStrategyInfo> {
+    const payload = {
+      ...(input.id?.trim() ? { id: input.id.trim() } : {}),
+      name: input.name,
+      description: input.description,
+      services: input.services,
+      args: input.args,
+    }
+    const created = await json<RawZapretStrategyInfo>('/api/zapret/strategies', 'POST', payload)
+    const normalized = normalizeZapretStrategy(created)
+    if (normalized.id && normalized.name) this.zapretStrategyNames[normalized.id] = normalized.name
+    this.cacheUntil = 0
+    this.publish('config', 'runtime', 'events')
+    return normalized
+  }
+
+  async updateZapretStrategy(id: string, input: ZapretStrategyInput): Promise<ZapretStrategyInfo> {
+    const payload = {
+      name: input.name,
+      description: input.description,
+      services: input.services,
+      args: input.args,
+    }
+    const updated = await json<RawZapretStrategyInfo>(`/api/zapret/strategies/${encodeURIComponent(id)}`, 'PUT', payload)
+    const normalized = normalizeZapretStrategy(updated)
+    if (normalized.id && normalized.name) this.zapretStrategyNames[normalized.id] = normalized.name
+    this.cacheUntil = 0
+    this.publish('config', 'runtime', 'events')
+    return normalized
+  }
+
+  async deleteZapretStrategy(id: string): Promise<{ ok?: boolean; deleted?: boolean; id?: string }> {
+    const result = await json<{ ok?: boolean; deleted?: boolean; id?: string }>(`/api/zapret/strategies/${encodeURIComponent(id)}`, 'DELETE', {})
+    delete this.zapretStrategyNames[id]
+    this.cacheUntil = 0
+    this.publish('config', 'runtime', 'events')
+    return result
+  }
+
+  validateZapretStrategy(args: string): Promise<ZapretValidateResult> {
+    return json<ZapretValidateResult>('/api/zapret/strategies/validate', 'POST', { args })
+  }
+
+  async probeZapretDomain(input: ZapretDomainProbeInput): Promise<ZapretDomainProbeResponse> {
+    const body = {
+      domain: input.domain,
+      testUdp: Boolean(input.testUdp ?? input.includeUdp),
+      ...(input.strategyIds?.length ? { strategyIds: input.strategyIds } : {}),
+    }
+    const raw = await json<{
+      domain?: string
+      recommendedId?: string
+      recommended?: string
+      results?: RawZapretProbeScore[]
+      scores?: RawZapretProbeScore[]
+    }>('/api/zapret/probe-domain', 'POST', body)
+    const strategyNamesById = await this.getZapretStrategyNameMap()
+    const rawScores = Array.isArray(raw.results) ? raw.results : Array.isArray(raw.scores) ? raw.scores : []
+    const results = rawScores.map((item) => normalizeZapretProbeScore(item, strategyNamesById))
+    const recommendedId = raw.recommendedId
+      ?? raw.recommended
+      ?? results.find((item) => item.recommended)?.strategyId
+    return {
+      domain: raw.domain || input.domain,
+      ...(recommendedId ? { recommendedId } : {}),
+      results,
+    }
+  }
+
+  getZapretLogs(lines = 100): Promise<ZapretLogsResponse> {
+    const count = Math.max(10, Math.min(2000, Math.round(lines)))
+    return json<ZapretLogsResponse>(`/api/zapret/logs?lines=${count}`)
   }
 
   private async prepare(config: Config, active: Snapshot): Promise<Write | null> {
@@ -1640,13 +1979,27 @@ export class HttpRouteHub implements RouteHubApi {
   async zapretAutoSelect(service: ZapretServiceId, _preferred: string): Promise<Task> {
     return this.runTask('zapret-check', `Подобрать стратегию для ${zapretName(service)}`, 'Zapret', async (): Promise<ZapretAutoSelectResult> => {
       const active = await this.readConfig(true)
-      const { checks, runtime } = await json<{ checks: CheckResponse[]; runtime: LegacyRuntime }>('/api/runtime/zapret/auto', 'POST', { service })
+      const raw = await json<{
+        checks?: (CheckResponse & RawZapretProbeScore)[]
+        runtime: LegacyRuntime
+        scores?: RawZapretProbeScore[]
+      }>('/api/runtime/zapret/auto', 'POST', { service })
+      const checks = Array.isArray(raw.checks) ? raw.checks : []
+      const runtime = raw.runtime
       this.remember({ ...active, runtime, config: projectConfig(active.plan, runtime, active.dns) })
       this.publish('config')
+      const strategyNamesById = await this.getZapretStrategyNameMap(runtime)
+      const rawScores = Array.isArray(raw.scores) && raw.scores.length > 0 ? raw.scores : checks
+      const scores = rawScores.map((row) => normalizeZapretProbeScore(row, strategyNamesById))
+      const verified = checks.some(({ status }) => status === 'verified')
+        || scores.some((s) => s.recommended || s.queueVerified)
       return {
-        service, applied: true, strategyId: checks.some(({ status }) => status === 'verified') ? runtime.zapret[service].strategy || null : null,
-        lastCandidateId: checks.at(-1)?.id ?? null,
-        items: checks.map((row, index) => checkItem(row, row.id ?? String(index), row.id ?? 'Проверка стратегии', 'TCP')),
+        service,
+        applied: true,
+        strategyId: verified ? runtime.zapret[service].strategy || null : null,
+        lastCandidateId: checks.at(-1)?.id ?? scores.at(-1)?.strategyId ?? null,
+        items: checks.map((row, index) => checkItem(row, row.id ?? String(index), strategyNamesById[row.id ?? ''] ?? row.id ?? 'Проверка стратегии', 'TCP')),
+        ...(scores.length ? { scores } : {}),
       }
     })
   }

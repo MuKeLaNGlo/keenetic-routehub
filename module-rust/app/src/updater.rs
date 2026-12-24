@@ -223,6 +223,14 @@ pub struct UpdateHistoryEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SpaceWarning {
+    pub required_bytes: u64,
+    pub available_bytes: u64,
+    pub mount: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SystemUpdateStatus {
     pub current_version: String,
     pub arch: String,
@@ -239,6 +247,8 @@ pub struct SystemUpdateStatus {
     pub error: Option<String>,
     #[serde(default)]
     pub history: Vec<UpdateHistoryEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_warning: Option<SpaceWarning>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -506,6 +516,12 @@ async fn post_apply(
     req: Request,
 ) -> Result<(StatusCode, Json<SystemUpdateActionResponse>), ServerError> {
     let input: ApplyRequest = read_input(&app, req).await?;
+    if app.has_pending_lan_trial() {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            crate::lan_mode_api::TRIAL_LOCK_MESSAGE,
+        ));
+    }
     let _guard = app.updater.try_lock()?;
     if app.updater.is_in_flight() || helper_lock_active() {
         return Err(fail(
@@ -749,6 +765,12 @@ async fn post_rollback(
     req: Request,
 ) -> Result<(StatusCode, Json<SystemUpdateActionResponse>), ServerError> {
     let _: RollbackRequest = read_input(&app, req).await?;
+    if app.has_pending_lan_trial() {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            crate::lan_mode_api::TRIAL_LOCK_MESSAGE,
+        ));
+    }
     let _guard = app.updater.try_lock()?;
     if app.updater.is_in_flight() || helper_lock_active() {
         return Err(fail(
@@ -967,7 +989,49 @@ async fn current_status(app: &App) -> SystemUpdateStatus {
             UpdateState::Idle
         };
     }
+    status.space_warning =
+        compute_space_warning(status.install_root.as_deref(), status.available.as_ref());
     status
+}
+
+fn compute_space_warning(
+    install_root: Option<&str>,
+    available: Option<&AvailableUpdate>,
+) -> Option<SpaceWarning> {
+    let avail = available?;
+    let root = Path::new(install_root?);
+    let can_hardlink = supports_same_fs_hardlink(root);
+    let (required_install, required_stage) = required_space_bytes(avail, can_hardlink);
+    if let Some(install_cap) = crate::storage::disk(root) {
+        let live_bin = root.join("sbin/routehub");
+        let reclaimable = crate::storage::reclaimable_rollback_bytes(root, &live_bin);
+        let install_avail = install_cap.available.saturating_add(reclaimable);
+        if install_avail < required_install {
+            return Some(SpaceWarning {
+                required_bytes: required_install,
+                available_bytes: install_avail,
+                mount: root.display().to_string(),
+            });
+        }
+    }
+    let stage_dir = stage_root();
+    let stage_parent = stage_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    if let Some(tmp_cap) = crate::storage::disk(&stage_parent) {
+        let reclaimable = crate::storage::dir_bytes_on_same_dev(&stage_dir, &stage_parent);
+        let stage_avail = tmp_cap.available.saturating_add(reclaimable);
+        if stage_avail < required_stage {
+            return Some(SpaceWarning {
+                required_bytes: required_stage,
+                available_bytes: stage_avail,
+                mount: stage_parent.display().to_string(),
+            });
+        }
+    }
+    None
 }
 
 fn current_version() -> &'static str {
@@ -1115,6 +1179,7 @@ fn load_or_init_status(data_dir: &Path, current_ver: &str) -> SystemUpdateStatus
         last_operation: None,
         error: None,
         history: Vec::new(),
+        space_warning: None,
     });
 
     status.current_version = current_ver.to_owned();
@@ -1648,7 +1713,14 @@ async fn resolve_release_candidate(
         };
         let notes = manifest
             .notes
-            .or_else(|| rel.body.clone())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                rel.body
+                    .as_deref()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_default();
         return Ok(CandidateResolution::Eligible(AvailableUpdate {
             version: manifest.version,

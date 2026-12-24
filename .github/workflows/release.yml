@@ -47,7 +47,7 @@ jobs:
           cargo test --locked --manifest-path crates/native-awg/Cargo.toml --lib
       - name: Shell and packaging script checks
         run: |
-          python3 -m py_compile module/packaging/build_ipk.py
+          python3 -m py_compile module/packaging/fetch_zapret2.py module/packaging/build_ipk.py
           for script in \
             module/packaging/S98routehub \
             module/packaging/S98routehub-internal \
@@ -64,12 +64,20 @@ jobs:
             module/dns/61-routehub-dns.sh \
             module/zapret/routehub-zapret \
             module/zapret/90-routehub-zapret \
+            module/tests/tproxy_lifecycle.sh \
+            module/tests/redirect_tcp_noquic.sh \
             module-rust/tools/build-arm64.sh; do
             sh -n "$script"
           done
           if [ -f module/packaging/routehub-update-helper ]; then
             sh -n module/packaging/routehub-update-helper
           fi
+          shellcheck -s sh \
+            module/redirect/routehub-transparent \
+            module/zapret/routehub-zapret \
+            module/packaging/routehub-update-helper
+          sh module/tests/tproxy_lifecycle.sh
+          sh module/tests/redirect_tcp_noquic.sh
 
   release:
     name: Build ARM64 Artifacts and Publish Release
@@ -106,15 +114,24 @@ jobs:
           if tag != expected:
               raise SystemExit(f'Expected release tag {expected} from module-rust/app/Cargo.toml, got {tag}')
           PY
+      - name: Fetch and verify pinned zapret2 v1.0.9 ARM64 assets
+        run: |
+          python3 module/packaging/fetch_zapret2.py --out "$PWD/build/zapret2"
       - name: Build ARM64 binary, IPK, checksums, and release manifest
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           VERSION="${RELEASE_TAG#v}"
+          notes_flag=()
+          if [ -f .github/release-notes.md ] && grep -Fq "$RELEASE_TAG" .github/release-notes.md; then
+            notes_flag=(--notes-file .github/release-notes.md)
+          fi
           python3 module/packaging/build_ipk.py \
             --rebuild-panel \
             --version "$VERSION" \
             --tag "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
+            --zapret2-dir "$PWD/build/zapret2" \
+            "${notes_flag[@]}" \
             --output-dir "$PWD/dist"
       - name: Verify build artifacts and stage release directory
         run: |

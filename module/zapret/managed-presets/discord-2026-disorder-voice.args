@@ -1,0 +1,26 @@
+# Discord 2026: multi-block fake Kyber TLS + multidisorder + QUIC + UDP voice STUN/Discord IP discovery.
+--lua-init=@/opt/lib/routehub/zapret2/lua/zapret-lib.lua.gz
+--lua-init=@/opt/lib/routehub/zapret2/lua/zapret-antidpi.lua.gz
+--blob=tls_vk_kyber:@/opt/lib/routehub/zapret2/fake/tls_clienthello_vk_com_kyber.bin
+--blob=quic_vk:@/opt/lib/routehub/zapret2/fake/quic_initial_vk_com.bin
+--blob=fake_stun:@/opt/lib/routehub/zapret2/fake/stun.bin
+--blob=fake_discord:@/opt/lib/routehub/zapret2/fake/discord-ip-discovery-with-port.bin
+--filter-tcp=443
+--filter-l7=tls
+--payload=tls_client_hello
+--out-range=-d1
+--lua-desync=fake:blob=tls_vk_kyber:tcp_md5:repeats=2
+--lua-desync=multidisorder:pos=1,midsld
+--new
+--filter-udp=443
+--filter-l7=quic
+--payload=quic_initial
+--out-range=-n6
+--lua-desync=fake:blob=quic_vk:repeats=6
+--new
+--filter-udp=19294-19344,50000-50100
+--filter-l7=stun,discord
+--payload=stun,discord_ip_discovery
+--out-range=-n8
+--lua-desync=fake:blob=fake_discord:repeats=6
+--lua-desync=fake:blob=fake_stun:repeats=4

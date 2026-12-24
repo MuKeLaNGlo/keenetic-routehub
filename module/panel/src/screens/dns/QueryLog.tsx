@@ -17,7 +17,7 @@ import { useCanWrite } from '@/state/resource'
 
 const OUTCOME_META: Record<DnsLogOutcome, { label: string; tone: Tone }> = {
   blocked: { label: 'Заблокирован', tone: 'bad' },
-  rewrite: { label: 'Rewrite', tone: 'info' },
+  rewrite: { label: 'Локальная запись', tone: 'info' },
   'aaaa-suppressed': { label: 'IPv6 скрыт', tone: 'info' },
   cached: { label: 'Кэш', tone: 'muted' },
   allowed: { label: 'Разрешён', tone: 'ok' },
@@ -64,6 +64,7 @@ export function QueryLog({
   const [data, setData] = useState<DnsLogResponse | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [autoRefresh, setAutoRefresh] = useState(true)
   const [search, setSearch] = useState('')
   const [debouncedSearch, setDebouncedSearch] = useState('')
   const [onlyBlocked, setOnlyBlocked] = useState(false)
@@ -76,10 +77,10 @@ export function QueryLog({
     return () => window.clearTimeout(timer)
   }, [search])
 
-  const load = useCallback(async (q: string, blockedOnly: boolean) => {
+  const load = useCallback(async (q: string, blockedOnly: boolean, opts?: { silent?: boolean }) => {
     if (!api.getDnsLog) return
     const id = ++reqId.current
-    setLoading(true)
+    if (!opts?.silent) setLoading(true)
     setError(null)
     try {
       const result = await api.getDnsLog({
@@ -101,6 +102,22 @@ export function QueryLog({
     if (!active) return
     void load(debouncedSearch, onlyBlocked)
   }, [active, debouncedSearch, onlyBlocked, load])
+
+  useEffect(() => {
+    if (!active || !autoRefresh || !api.getDnsLog) return
+    const tick = () => {
+      if (!document.hidden) void load(debouncedSearch, onlyBlocked, { silent: true })
+    }
+    const interval = window.setInterval(tick, 3000)
+    const onVisibility = () => {
+      if (!document.hidden) void load(debouncedSearch, onlyBlocked, { silent: true })
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.clearInterval(interval)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [active, autoRefresh, debouncedSearch, onlyBlocked, load])
 
   if (!api.getDnsLog) return null
 
@@ -167,7 +184,7 @@ export function QueryLog({
         </Panel>
         <Panel className="rounded-xl px-3.5 py-2.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11.5px] font-medium text-muted-foreground">Заблокировано HaGeZi</span>
+            <span className="text-[11.5px] font-medium text-muted-foreground">Заблокировано</span>
             {data && totalQueries > 0 && (
               <StatusBadge tone={totalBlocked > 0 ? 'bad' : 'muted'} className="h-4.5 px-1.5 text-[10.5px]">
                 {blockedPct}%
@@ -205,6 +222,7 @@ export function QueryLog({
                 <button
                   key={item.domain}
                   type="button"
+                  title={item.domain}
                   onClick={() => {
                     if (selected) {
                       setSearch('')
@@ -214,14 +232,14 @@ export function QueryLog({
                     }
                   }}
                   className={cn(
-                    'pressable inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60',
+                    'pressable inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60',
                     selected
                       ? 'border-bad/50 bg-bad/12 text-foreground'
                       : 'border-border bg-muted/40 text-foreground/90 hover:bg-muted',
                   )}
                 >
-                  <Mono className="text-[11.5px]">{item.domain}</Mono>
-                  <span className="tabular rounded-full bg-background/80 px-1.5 text-[10.5px] font-medium text-muted-foreground">
+                  <Mono className="min-w-0 truncate text-[11.5px]">{item.domain}</Mono>
+                  <span className="tabular shrink-0 rounded-full bg-background/80 px-1.5 text-[10.5px] font-medium text-muted-foreground">
                     {item.count}
                   </span>
                 </button>
@@ -261,6 +279,15 @@ export function QueryLog({
             aria-label="Только заблокированные"
           />
           <span>Только заблокированные</span>
+        </label>
+
+        <label className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-3 text-[12.5px] font-medium select-none">
+          <Switch
+            checked={autoRefresh}
+            onCheckedChange={setAutoRefresh}
+            aria-label="Автообновление каждые 3 секунды"
+          />
+          <span>Авто (3 с)</span>
         </label>
 
         <Button

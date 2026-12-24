@@ -100,6 +100,14 @@ export interface LegacyExitGroupRuntimeView {
   since?: string
   state?: ExitGroupRuntime['state']
   fallback?: ExitGroupRuntime['fallback']
+  members?: {
+    id: string
+    active: boolean
+    ok?: boolean | null
+    latencyMs?: number | null
+    checkedAt?: string | null
+    consecutiveFailures?: number
+  }[]
 }
 
 export interface LegacyPlan {
@@ -149,6 +157,22 @@ export interface LegacyRuntime {
     mode?: string
     udpReachable?: boolean
     lanMode?: string
+    nfqws2Version?: string
+    bundledVersion?: string
+    luaBundleVersion?: string
+    blobCount?: number
+    usingBundledBinary?: boolean
+    pid?: number
+    rssKb?: number
+    uptimeSec?: number
+    trialActive?: boolean
+    trialQueue?: number
+    trialStrategy?: string
+    replyHookActive?: boolean
+    tcpPackets?: number
+    tcpBytes?: number
+    udpPackets?: number
+    udpBytes?: number
     youtube: { enabled: boolean; strategy: string }
     discord: { enabled: boolean; strategy: string }
     strategies: { id: string; label: string; services: ZapretServiceId[] }[]

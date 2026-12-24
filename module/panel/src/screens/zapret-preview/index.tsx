@@ -1,9 +1,9 @@
 import { useId } from 'react'
-import { Loader2, MessagesSquare, MonitorPlay, Play, Route, Settings2 } from 'lucide-react'
+import { Activity, Cpu, FileText, Layers, Loader2, MessagesSquare, MonitorPlay, Play, Route, Settings2, Sparkles } from 'lucide-react'
 import { isDemo } from '@/api/mode'
 import type { Runtime, ZapretService, ZapretServiceId, ZapretTelemetry } from '@/api/contract'
 import { ActionChip, ActionPicker } from '@/components/rh/action'
-import { Segmented } from '@/components/rh/controls'
+import { Mono, Segmented } from '@/components/rh/controls'
 import { CapabilityNote, ReadOnlyHint } from '@/components/rh/coverage'
 import { EmptyState, Notice, Page, Panel, SkeletonBlock } from '@/components/rh/layout'
 import { PreviewHeader } from '@/components/rh/preview-header'
@@ -13,20 +13,26 @@ import { SERVICE, StatusBadge, StatusDot, type Tone } from '@/components/rh/stat
 import { Button, buttonVariants } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { bytes as formatBytes } from '@/lib/format'
+import { bytes as formatBytes, duration as formatDuration } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { actionLabel } from '@/lib/labels'
 import { READINESS, scopeLabel, ZAPRET_META } from '@/screens/zapret/meta'
 import { ScopeBlock } from '@/screens/zapret/scope'
 import { StrategyBlock } from '@/screens/zapret/strategy'
-import { useCaps, useRuntime, useServerConfig, useStrategies, useTopology } from '@/state/resource'
+import { useCaps, useRuntime, useServerConfig, useStrategies, useTopology, useZapretStrategies } from '@/state/resource'
 import { closeQuery, href, setQuery, useRoute } from '@/state/router'
 import { selectionMode, StrategyChecks, useStrategyChecks } from './strategy-checks'
 import { useZapretSettings, type SaveState } from './useZapretSettings'
+import { ZapretDomainFinder } from './ZapretDomainFinder'
+import { ZapretLogsPanel } from './ZapretLogsPanel'
+import { ZapretStrategyEditor } from './ZapretStrategyEditor'
 
 const path = '/zapret-preview'
 const serviceIcons = { youtube: MonitorPlay, discord: MessagesSquare } as const
 const cardLink = cn(buttonVariants({ variant: 'ghost', size: 'sm' }), 'min-h-9 px-2 text-xs')
+const focus = 'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
+
+type ZapretView = 'services' | 'finder' | 'strategies' | 'logs'
 
 function serviceStatus(
   runtime: Runtime['zapret'][ZapretServiceId] | undefined,
@@ -62,9 +68,11 @@ function serviceStatus(
 
 function zapretCoverageLabel(telemetry?: Pick<ZapretTelemetry, 'mode' | 'udpReachable' | 'lanMode'>): string | null {
   if (!telemetry) return null
-  if (telemetry.lanMode === 'redirect-tcp') return 'TCP/443 (redirect-tcp; QUIC отключён)'
-  if (telemetry.udpReachable === true || telemetry.lanMode === 'tproxy') return 'TCP + UDP (tproxy)'
+  if (telemetry.lanMode === 'redirect-tcp') return 'Только TCP (QUIC отключён)'
+  if (telemetry.udpReachable === true || telemetry.lanMode === 'tproxy') return 'TCP + UDP'
   if (telemetry.lanMode === '') return 'Только роутер (LAN-перехват выключен)'
+  if (telemetry.mode === 'redirect-tcp') return 'Только TCP (QUIC отключён)'
+  if (telemetry.mode === 'tproxy') return 'TCP + UDP'
   return telemetry.mode || null
 }
 
@@ -83,6 +91,7 @@ export default function ZapretPreview() {
   const serverConfig = useServerConfig()
   const topology = useTopology()
   const strategies = useStrategies()
+  const catalog = useZapretStrategies()
   const config = serverConfig.data
   const settings = useZapretSettings(config?.zapret)
   const services = (config?.zapret ?? []).map((service) => {
@@ -91,15 +100,26 @@ export default function ZapretPreview() {
   })
   const selected = services.find((service) => service.id === route.query.get('service'))
   const currentTab = route.query.get('tab') === 'checks' ? 'checks' : 'settings'
+  const domainParam = route.query.get('domain')?.trim() || undefined
+  const proAvailable = caps.data?.features?.zapretPro?.available !== false
+  const rawView = route.query.get('view')
+  const currentView: ZapretView = !proAvailable
+    ? 'services'
+    : rawView === 'finder' || rawView === 'strategies' || rawView === 'logs'
+      ? rawView
+      : domainParam
+        ? 'finder'
+        : 'services'
   const unavailable = caps.data?.zapret.available === false
   const readOnly = caps.data?.access === 'read'
   const stale = Boolean(runtime.error || runtime.data?.link.state === 'offline')
   const editable = Boolean(config && !serverConfig.error && caps.data?.access === 'write' && !unavailable && !stale)
   const revisionMismatch = Boolean(runtime.data && config && runtime.data.loadedRevision !== config.revision)
   const current = stale || serverConfig.error || revisionMismatch ? undefined : runtime.data
-  const engine = current?.services.zapret
-  const telemetry: ZapretTelemetry | undefined = current?.zapretTelemetry ?? (() => {
-    const sample = current ? Object.values(current.zapret).find((item) => item.packets !== undefined || item.mode !== undefined || item.udpReachable !== undefined || item.lanMode !== undefined) : undefined
+  const telemetryRuntime = stale || serverConfig.error ? undefined : runtime.data
+  const engine = telemetryRuntime?.services.zapret
+  const telemetry: ZapretTelemetry | undefined = telemetryRuntime?.zapretTelemetry ?? (() => {
+    const sample = telemetryRuntime ? Object.values(telemetryRuntime.zapret).find((item) => item.packets !== undefined || item.mode !== undefined || item.udpReachable !== undefined || item.lanMode !== undefined) : undefined
     return sample ? {
       packets: sample.packets,
       bytes: sample.bytes,
@@ -112,7 +132,7 @@ export default function ZapretPreview() {
   })()
   const coverageLabel = zapretCoverageLabel(telemetry)
   const counterLine = telemetry ? formatCounterLine(telemetry) : null
-  const anyProbeVerified = Boolean(current && Object.values(current.zapret).some((item) => item.payloadCheck === 'ok'))
+  const anyProbeVerified = Boolean(telemetryRuntime && Object.values(telemetryRuntime.zapret).some((item) => item.payloadCheck === 'ok'))
   const segments = topology.data?.segments ?? []
   const managed = segments.filter((segment) => segment.state !== 'removed' && segment.routable.available
     && config?.segmentPolicies.some((policy) => policy.segmentId === segment.id && policy.mode === 'managed'))
@@ -124,8 +144,23 @@ export default function ZapretPreview() {
     settings.save(id, enable ? { strategyId, enabled: true } : { strategyId }, isCurrent),
   )
   const canCheck = !unavailable && !stale
-  const zeroDowntimeAutoTune = caps.data?.features?.zapretZeroDowntime?.available === true
+  const zeroDowntimeAutoTune = caps.data?.features?.zapretZeroDowntime?.available === true || proAvailable
   const available = (id: ZapretServiceId) => strategies.data?.some((strategy) => strategy.service === id && strategy.readiness !== 'needs-kernel-module')
+  const nfqwsVersion = telemetry?.nfqws2Version ?? telemetry?.bundledVersion ?? catalog.data?.bundledVersion
+  const luaBundleVersion = telemetry?.luaBundleVersion ?? catalog.data?.luaBundleVersion
+  const blobCount = telemetry?.blobCount ?? catalog.data?.blobCount
+  const trialQueue = telemetry?.trialQueue ?? 315
+  const hasSplitCounters = telemetry?.tcpPackets !== undefined || telemetry?.udpPackets !== undefined
+  const totalPackets = hasSplitCounters
+    ? (telemetry?.tcpPackets ?? 0) + (telemetry?.udpPackets ?? 0)
+    : (telemetry?.packets ?? 0)
+
+  const navItems: { id: ZapretView; label: string; icon: typeof Layers; to: string }[] = [
+    { id: 'services', label: 'Сервисы', icon: Layers, to: href(path) },
+    { id: 'finder', label: 'Подбор по домену', icon: Sparkles, to: href(path, { view: 'finder', domain: domainParam ?? null }) },
+    { id: 'strategies', label: 'Стратегии', icon: Cpu, to: href(path, { view: 'strategies' }) },
+    { id: 'logs', label: 'Журнал nfqws2.log', icon: FileText, to: href(path, { view: 'logs' }) },
+  ]
 
   const strategyConfiguration = (tab: 'settings' | 'checks') => selected && (
     <SettingDisclosure
@@ -177,6 +212,14 @@ export default function ZapretPreview() {
     <Page className="@container pb-24 md:pb-14">
       <PreviewHeader title="Zapret 2" actions={
         <>
+          {nfqwsVersion && (
+            <StatusBadge tone="info">
+              nfqws2 v{nfqwsVersion.replace(/^v/i, '')}
+              {telemetry?.usingBundledBinary !== undefined && (
+                <span> · {telemetry.usingBundledBinary ? 'встроенный' : 'внешний'}</span>
+              )}
+            </StatusBadge>
+          )}
           {engine && (
             <span className="inline-flex items-center gap-1.5 text-sm text-muted-foreground">
               <StatusDot tone={SERVICE[engine.state].tone} />
@@ -201,47 +244,127 @@ export default function ZapretPreview() {
             {serverConfig.error ?? runtime.error ?? 'Роутер вне сети'}
           </Notice>
         )}
-        {!config ? (
+
+        {/* Zapret2 v1.0.9 Pro Telemetry Strip */}
+        {telemetryRuntime && !unavailable && (engine?.state === 'running' || counterLine || coverageLabel || nfqwsVersion) && (
+          <Panel className="space-y-2.5 rounded-xl px-3.5 py-3 text-[12.5px]">
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <Activity className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <span className="font-medium text-muted-foreground">RH_ZAPRET_OUT:</span>
+                {engine?.state === 'running' && hasSplitCounters ? (
+                  <span className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-medium text-foreground tabular-nums">
+                    <span>
+                      TCP: {(telemetry?.tcpPackets ?? 0).toLocaleString('ru-RU')} пак. ({formatBytes(telemetry?.tcpBytes ?? 0)})
+                    </span>
+                    <span className="text-muted-foreground">·</span>
+                    <span>
+                      UDP: {(telemetry?.udpPackets ?? 0).toLocaleString('ru-RU')} пак. ({formatBytes(telemetry?.udpBytes ?? 0)})
+                    </span>
+                  </span>
+                ) : engine?.state === 'running' && counterLine ? (
+                  <span className="font-medium text-foreground tabular-nums">{counterLine}</span>
+                ) : (
+                  <span className="text-muted-foreground">{engine?.state === 'running' ? 'Счётчики временно недоступны' : 'движок остановлен'}</span>
+                )}
+                {engine?.state === 'running' && (
+                  totalPackets > 0 ? (
+                    <StatusBadge tone="ok">Реальный трафик</StatusBadge>
+                  ) : anyProbeVerified ? (
+                    <StatusBadge tone="info" dashed>Только проба</StatusBadge>
+                  ) : (
+                    <StatusBadge tone="muted" dashed>Ожидание трафика</StatusBadge>
+                  )
+                )}
+                {revisionMismatch && (
+                  <StatusBadge tone="muted" icon={<Loader2 className="animate-spin" aria-hidden="true" />}>
+                    Синхронизация…
+                  </StatusBadge>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
+                {telemetry?.replyHookActive !== undefined && (
+                  <StatusBadge tone={telemetry.replyHookActive ? 'ok' : 'muted'} dashed={!telemetry.replyHookActive}>
+                    RH_ZAPRET_IN: {telemetry.replyHookActive ? 'reply-hook активен' : 'выключен'}
+                  </StatusBadge>
+                )}
+                {zeroDowntimeAutoTune && (
+                  <span
+                    title={telemetry?.trialActive
+                      ? `Пробная проверка в изолированной очереди NFQUEUE ${trialQueue} без обрыва активных соединений`
+                      : `Автоподбор тестирует стратегии в параллельной очереди NFQUEUE ${trialQueue} без обрыва активных соединений`}
+                  >
+                    <StatusBadge tone={telemetry?.trialActive ? 'info' : 'ok'}>
+                      {telemetry?.trialActive
+                        ? `Проба стратегии${telemetry.trialStrategy ? ` · ${telemetry.trialStrategy}` : ''}`
+                        : 'Безобрывный автоподбор'}
+                    </StatusBadge>
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-t border-border/80 pt-2 text-[12px] text-muted-foreground">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                {luaBundleVersion && (
+                  <span>Lua <Mono className="text-[11.5px]">{luaBundleVersion}</Mono>{typeof blobCount === 'number' ? ` · ${blobCount} блобов` : ''}</span>
+                )}
+                {telemetry?.pid != null && (
+                  <span className="tabular-nums">PID <Mono className="text-[11.5px]">{telemetry.pid}</Mono></span>
+                )}
+                {telemetry?.rssKb != null && (
+                  <span className="tabular-nums">RSS {telemetry.rssKb.toLocaleString('ru-RU')} КиБ ({formatBytes(telemetry.rssKb * 1024)})</span>
+                )}
+                {telemetry?.uptimeSec != null && (
+                  <span className="tabular-nums">Аптайм {formatDuration(telemetry.uptimeSec)}</span>
+                )}
+              </div>
+              {coverageLabel && (
+                <span>
+                  Перехват: <span className="font-medium text-foreground">{coverageLabel}</span>
+                </span>
+              )}
+            </div>
+          </Panel>
+        )}
+
+        {/* Pro Navigation Tabs */}
+        {proAvailable && !unavailable && (
+          <nav aria-label="Разделы Zapret 2" className="flex gap-1 overflow-x-auto border-b border-border">
+            {navItems.map(({ id, label, icon: Icon, to }) => (
+              <a
+                key={id}
+                href={to}
+                aria-current={currentView === id ? 'page' : undefined}
+                className={cn(
+                  'inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-t-md border-b-2 px-3 text-[13px] font-medium hover:bg-surface-2',
+                  currentView === id ? 'border-foreground text-foreground' : 'border-transparent text-muted-foreground',
+                  focus,
+                )}
+              >
+                <Icon className="size-3.5" aria-hidden="true" />
+                {label}
+              </a>
+            ))}
+          </nav>
+        )}
+
+        {currentView === 'finder' ? (
+          <ZapretDomainFinder
+            initialDomain={domainParam}
+            onApplyStrategy={(serviceId, strategyId) => settings.save(serviceId, { strategyId, enabled: true })}
+          />
+        ) : currentView === 'strategies' ? (
+          <ZapretStrategyEditor />
+        ) : currentView === 'logs' ? (
+          <ZapretLogsPanel active={currentView === 'logs'} />
+        ) : !config ? (
           !serverConfig.error && <SkeletonBlock rows={3} />
         ) : services.length === 0 ? (
           <EmptyState title="Нет настроенных сервисов Zapret" />
         ) : (
-          <>
-            {current && !unavailable && (engine?.state === 'running' || counterLine || coverageLabel) && (
-              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-xl border border-border bg-card px-3.5 py-2.5 text-[12.5px]">
-                {engine?.state === 'running' && counterLine ? (
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="text-muted-foreground">Трафик через Zapret:</span>
-                    <span className="font-medium text-foreground tabular-nums">{counterLine}</span>
-                    {(telemetry?.packets ?? 0) > 0 ? (
-                      <StatusBadge tone="ok">Реальный трафик</StatusBadge>
-                    ) : anyProbeVerified ? (
-                      <StatusBadge tone="info" dashed>Только проба</StatusBadge>
-                    ) : (
-                      <StatusBadge tone="muted" dashed>Ожидание трафика</StatusBadge>
-                    )}
-                  </div>
-                ) : (
-                  <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
-                    <span>Трафик через Zapret:</span>
-                    <span>{engine?.state === 'running' ? 'Счётчики временно недоступны' : 'движок остановлен'}</span>
-                  </div>
-                )}
-                {coverageLabel && (
-                  <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
-                    <span className="text-muted-foreground">Перехват:</span>
-                    <span className="font-medium text-foreground">{coverageLabel}</span>
-                    {zeroDowntimeAutoTune && (
-                      <StatusBadge tone="ok">Очередь 315 · Без обрыва активных соединений</StatusBadge>
-                    )}
-                  </div>
-                )}
-                {!coverageLabel && zeroDowntimeAutoTune && (
-                  <StatusBadge tone="ok">Очередь 315 · Без обрыва активных соединений</StatusBadge>
-                )}
-              </div>
-            )}
-            <div className="grid gap-3 @min-[610px]:grid-cols-2">
+          <div className="grid gap-3 @min-[610px]:grid-cols-2">
             {services.map((service) => {
               const { id } = service
               const { name, host } = ZAPRET_META[id]
@@ -319,7 +442,6 @@ export default function ZapretPreview() {
               )
             })}
           </div>
-          </>
         )}
       </div>
 
@@ -405,6 +527,7 @@ export default function ZapretPreview() {
                 zeroDowntime={zeroDowntimeAutoTune}
                 error={checks.tasksError}
                 start={(kind) => void checks.start(selected, kind)}
+                onApplyStrategy={(strategyId) => settings.save(selected.id, { strategyId, enabled: true })}
               />
             </TabsContent>
           </Tabs>

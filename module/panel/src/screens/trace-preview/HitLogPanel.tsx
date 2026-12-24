@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { FolderPlus, Globe, Loader2, RefreshCw, Search, Shield, Trash2, X } from 'lucide-react'
+import { FolderPlus, Globe, Loader2, RefreshCw, Search, Shield, Sparkles, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/api'
-import type { Action, HitLogAction, HitLogEntry, HitLogResponse, NamedSet } from '@/api/contract'
+import type { Action, Config, HitLogAction, HitLogEntry, HitLogResponse, NamedSet } from '@/api/contract'
 import { Mono, Segmented, SimpleSelect, WriteButton } from '@/components/rh/controls'
 import { EmptyState, Notice, Panel, SkeletonBlock } from '@/components/rh/layout'
 import { StatusBadge, type Tone } from '@/components/rh/status'
-import { Button } from '@/components/ui/button'
+import { Button, buttonVariants } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { isValidDomain } from '@/lib/dnsAddress'
@@ -15,6 +15,7 @@ import { dateTime } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useDraft } from '@/state/draft'
 import { useCanWrite, useCaps, useTopology } from '@/state/resource'
+import { href } from '@/state/router'
 
 type ActionFilter = 'all' | 'vpn' | 'direct' | 'block' | 'zapret'
 
@@ -36,6 +37,40 @@ function normalizeDomain(domain: string): string {
   return domain.trim().replace(/\.$/, '').toLowerCase()
 }
 
+function resolveOutboundLabel(tag: string | undefined, config?: Pick<Config, 'profiles' | 'exitGroups'>): string | null {
+  const raw = tag?.trim()
+  if (!raw) return null
+  if (raw === 'direct' || raw === 'block' || raw === '@block' || raw === 'zapret') return null
+  if (raw === 'zapret-youtube') return 'YouTube'
+  if (raw === 'zapret-discord') return 'Discord'
+
+  const byProfile = (id: string) => {
+    const profile = config?.profiles.find((p) => p.id === id)
+    return profile ? (profile.alias || profile.name) : null
+  }
+  const byGroup = (id: string) => config?.exitGroups.find((g) => g.id === id)?.name ?? null
+
+  const directMatch = byProfile(raw) ?? byGroup(raw)
+  if (directMatch) return directMatch
+
+  if (raw.startsWith('@rh/member/')) {
+    const rest = raw.slice('@rh/member/'.length)
+    const first = rest.split('/')[0] ?? ''
+    const resolved = byProfile(rest) ?? byProfile(first) ?? byGroup(rest) ?? byGroup(first)
+    if (resolved) return resolved
+    if (/^\d+$/.test(first)) return `Узел #${Number(first) + 1}`
+    return first || raw
+  }
+
+  if (raw.startsWith('@rh/group/')) {
+    const rest = raw.slice('@rh/group/'.length)
+    const first = rest.split('/')[0] ?? ''
+    return byGroup(rest) ?? byGroup(first) ?? byProfile(rest) ?? byProfile(first) ?? (first || raw)
+  }
+
+  return raw
+}
+
 export function HitLogPanel({ active }: { active: boolean }) {
   const { config, edit } = useDraft()
   const { data: caps } = useCaps()
@@ -53,6 +88,7 @@ export function HitLogPanel({ active }: { active: boolean }) {
   const [clearing, setClearing] = useState(false)
   const [mutatingKey, setMutatingKey] = useState<string | null>(null)
   const [selectedSetId, setSelectedSetId] = useState('')
+  const [unfilteredCount, setUnfilteredCount] = useState<number | null>(null)
   const reqId = useRef(0)
 
   const manualDomainSets = useMemo<NamedSet[]>(
@@ -68,6 +104,8 @@ export function HitLogPanel({ active }: { active: boolean }) {
     return () => window.clearTimeout(timer)
   }, [search])
 
+  const hasActiveFilters = Boolean(debouncedSearch || actionFilter !== 'all' || deviceFilter)
+
   const load = useCallback(async (opts?: { silent?: boolean }) => {
     if (!api.getHitLog) return
     const id = ++reqId.current
@@ -80,7 +118,14 @@ export function HitLogPanel({ active }: { active: boolean }) {
         action: actionFilter === 'all' ? '' : actionFilter,
         device: deviceFilter || undefined,
       })
-      if (reqId.current === id) setData(response)
+      if (reqId.current === id) {
+        setData(response)
+        if (!hasActiveFilters) {
+          setUnfilteredCount(response.entries.length)
+        } else if (response.entries.length > 0) {
+          setUnfilteredCount((prev) => Math.max(prev ?? 0, response.entries.length))
+        }
+      }
     } catch (err) {
       if (reqId.current === id) {
         setError(err instanceof Error ? err.message : 'Не удалось загрузить живой журнал доменов.')
@@ -88,7 +133,7 @@ export function HitLogPanel({ active }: { active: boolean }) {
     } finally {
       if (reqId.current === id) setLoading(false)
     }
-  }, [debouncedSearch, actionFilter, deviceFilter])
+  }, [debouncedSearch, actionFilter, deviceFilter, hasActiveFilters])
 
   useEffect(() => {
     if (!active) return
@@ -130,6 +175,11 @@ export function HitLogPanel({ active }: { active: boolean }) {
   if (!api.getHitLog) return null
 
   const entries = data?.entries ?? []
+  const journalEmpty = hasActiveFilters ? unfilteredCount === 0 : entries.length === 0
+  const targetDomainSet = manualDomainSets.find((s) => s.id === effectiveSetId)
+  const setButtonTooltip = targetDomainSet
+    ? `Добавить в набор «${targetDomainSet.name}»`
+    : 'Добавить в новый набор «Из журнала доменов»'
   const uplinkId = caps?.ispUplinks[0]?.id ?? 'isp-main'
   const globalPolicy = config?.policies.find((p) => p.kind === 'global')
 
@@ -138,6 +188,7 @@ export function HitLogPanel({ active }: { active: boolean }) {
     setClearing(true)
     try {
       const res = await api.clearHitLog()
+      setUnfilteredCount(0)
       toast.success(`Журнал доменов очищен (${res.cleared})`)
       await load()
     } catch (err) {
@@ -306,8 +357,8 @@ export function HitLogPanel({ active }: { active: boolean }) {
               variant="outline"
               size="sm"
               className="h-9"
-              disabled={clearing || loading || entries.length === 0}
-              reason={entries.length === 0 ? 'Журнал пуст' : undefined}
+              disabled={clearing || loading || journalEmpty}
+              reason={journalEmpty ? 'Журнал пуст' : undefined}
               onClick={() => void handleClear()}
             >
               {clearing ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <Trash2 className="size-3.5" aria-hidden="true" />}
@@ -335,7 +386,7 @@ export function HitLogPanel({ active }: { active: boolean }) {
 
           {manualDomainSets.length > 1 && (
             <div className="flex items-center gap-1.5 text-[12px] text-muted-foreground">
-              <span>Набор для кнопки «В набор»:</span>
+              <span>Набор для кнопки «Набор»:</span>
               <SimpleSelect
                 aria-label="Целевой набор доменов"
                 size="sm"
@@ -392,7 +443,10 @@ export function HitLogPanel({ active }: { active: boolean }) {
               <tbody className="divide-y divide-border/80">
                 {entries.map((entry) => {
                   const meta = ACTION_META[entry.action] ?? ACTION_META.other
-                  const validDomain = isValidDomain(normalizeDomain(entry.domain))
+                  const cleanDomain = normalizeDomain(entry.domain)
+                  const validDomain = isValidDomain(cleanDomain)
+                  const showZapretFinder = caps?.zapret.available !== false && caps?.features?.zapretPro?.available !== false
+                  const outboundLabel = resolveOutboundLabel(entry.outboundTag, config)
                   const busyVpn = mutatingKey === `${entry.id}:vpn`
                   const busyDirect = mutatingKey === `${entry.id}:direct`
                   const busySet = mutatingKey === `${entry.id}:set`
@@ -430,12 +484,17 @@ export function HitLogPanel({ active }: { active: boolean }) {
                         )}
                       </td>
                       <td className="px-3 py-2 align-middle whitespace-nowrap">
-                        <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="flex items-center gap-1.5">
                           <StatusBadge tone={meta.tone} className="h-5 px-2 text-[11px]">
                             {meta.label}
                           </StatusBadge>
-                          {entry.outboundTag && (
-                            <Mono className="text-[11px] text-muted-foreground">{entry.outboundTag}</Mono>
+                          {outboundLabel && (
+                            <span
+                              title={outboundLabel === entry.outboundTag ? outboundLabel : `${outboundLabel} (${entry.outboundTag})`}
+                              className="max-w-[10rem] truncate text-[11.5px] text-muted-foreground"
+                            >
+                              {outboundLabel}
+                            </span>
                           )}
                         </div>
                       </td>
@@ -445,35 +504,55 @@ export function HitLogPanel({ active }: { active: boolean }) {
                             type="button"
                             size="xs"
                             variant="outline"
+                            className="px-1.5"
+                            title="Создать правило: направлять через VPN"
+                            aria-label={`Направлять ${entry.domain} через VPN`}
                             disabled={!validDomain || !globalPolicy || anyBusy}
                             reason={!validDomain ? 'Нельзя создать правило для этого адреса' : undefined}
                             onClick={() => void addQuickRule(entry, 'vpn')}
                           >
                             {busyVpn ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Shield aria-hidden="true" />}
-                            Через VPN
+                            VPN
                           </WriteButton>
                           <WriteButton
                             type="button"
                             size="xs"
                             variant="outline"
+                            className="px-1.5"
+                            title="Создать правило: направлять напрямую"
+                            aria-label={`Направлять ${entry.domain} напрямую`}
                             disabled={!validDomain || !globalPolicy || anyBusy}
                             reason={!validDomain ? 'Нельзя создать правило для этого адреса' : undefined}
                             onClick={() => void addQuickRule(entry, 'direct')}
                           >
                             {busyDirect ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Globe aria-hidden="true" />}
-                            Напрямую
+                            Прямо
                           </WriteButton>
                           <WriteButton
                             type="button"
                             size="xs"
                             variant="outline"
+                            className="px-1.5"
+                            title={setButtonTooltip}
+                            aria-label={`${setButtonTooltip}: ${entry.domain}`}
                             disabled={!validDomain || !config || anyBusy}
                             reason={!validDomain ? 'Нельзя добавить этот адрес в набор' : undefined}
                             onClick={() => void addToSet(entry)}
                           >
                             {busySet ? <Loader2 className="animate-spin" aria-hidden="true" /> : <FolderPlus aria-hidden="true" />}
-                            В набор
+                            Набор
                           </WriteButton>
+                          {showZapretFinder && validDomain && (
+                            <a
+                              href={href('/zapret-preview', { view: 'finder', domain: cleanDomain })}
+                              title="Подобрать стратегию Zapret для этого домена"
+                              aria-label={`Подобрать стратегию Zapret для ${entry.domain}`}
+                              className={cn(buttonVariants({ variant: 'outline', size: 'xs' }), 'px-1.5')}
+                            >
+                              <Sparkles aria-hidden="true" />
+                              Zapret
+                            </a>
+                          )}
                         </div>
                       </td>
                     </tr>

@@ -434,3 +434,54 @@ fn peer_from_config_extracts_and_applies_persistent_keepalive() {
     let (peer_none, _) = peer_from_config(&cfg_no_ka).unwrap();
     assert_eq!(peer_none.persistent_keepalive(), None);
 }
+
+#[test]
+fn peer_from_config_accepts_awg_31_disable_cookies_and_random_trailers() {
+    let private = [42u8; 32];
+    let peer_private = StaticSecret::from([82u8; 32]);
+    let peer_public = PublicKey::from(&peer_private);
+    let hp_key = [0x55u8; 32];
+
+    let cfg = parse_managed_awg(
+        &format!(
+            "\
+# AmneziaWG 3.1
+[Interface]
+PrivateKey = {}
+Address = 10.7.0.2/32
+DNS = 1.1.1.1
+MTU = 1360
+Jc = 4
+Jmin = 40
+Jmax = 70
+S1 = 15
+S2 = 20
+S3 = 14
+S4 = 16
+H1 = 100000-200000
+H2 = 300000-400000
+H3 = 500000-600000
+H4 = 700000-800000
+HeaderProtectionKey = {}
+ContentPaddingAddition = 10-40
+DisableCookies = on
+RandomTrailers = off
+I1 = <b 0xc00000000108><r 8><b 0x000044a0><r 1184>
+
+[Peer]
+PublicKey = {}
+Endpoint = 198.51.100.1:51820
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25
+",
+            STANDARD.encode(private),
+            STANDARD.encode(hp_key),
+            STANDARD.encode(peer_public.as_bytes()),
+        ),
+        "3.1",
+    )
+    .expect("AWG 3.1 config must parse");
+    let (_peer, allowed) =
+        peer_from_config(&cfg).expect("Amnezia3Config must accept normalized booleans");
+    assert_eq!(allowed.len(), 1);
+}

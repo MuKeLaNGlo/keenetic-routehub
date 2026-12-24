@@ -78,8 +78,10 @@ pub(crate) struct App {
     updates: mpsc::Sender<WorkerMessage>,
     pub(crate) topology: crate::topology::TopologyCache,
     pub(crate) capture_active: bool,
+    effective_lan_mode: RwLock<String>,
+    lan_trial_view: RwLock<Option<crate::lan_mode_api::LanModeTrialView>>,
     telemetry: Arc<crate::telemetry::Telemetry>,
-    zapret: Arc<Zapret>,
+    pub(crate) zapret: Arc<Zapret>,
     health: Option<Arc<crate::vpn_health::Health>>,
     pub(crate) subscriptions: crate::subscriptions_api::SubscriptionsState,
     pub(crate) core_runtime_dir: PathBuf,
@@ -160,6 +162,12 @@ enum WorkerMessage {
         state: Box<RestoreRollbackState>,
         result: oneshot::Sender<Result<(), ServerError>>,
     },
+    SwitchLanMode(
+        crate::lan_mode_api::LanModeSwitchRequest,
+        oneshot::Sender<Result<crate::lan_mode_api::LanModeState, ServerError>>,
+    ),
+    ConfirmLanMode(oneshot::Sender<Result<crate::lan_mode_api::LanModeState, ServerError>>),
+    RollbackLanMode(oneshot::Sender<Result<crate::lan_mode_api::LanModeState, ServerError>>),
 }
 
 #[derive(Deserialize)]
@@ -183,7 +191,6 @@ enum RuntimeChange {
     Vpn(VpnChange),
     Boot(crate::runtime::Boot),
     Zapret(ZapretChange),
-    AutoZapret(String),
 }
 
 struct PlanChange {
@@ -201,6 +208,121 @@ impl App {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(crate) fn effective_lan_mode(&self) -> String {
+        let mode = self
+            .effective_lan_mode
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !mode.is_empty() {
+            return mode;
+        }
+        self.status["lanMode"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    pub(crate) fn set_effective_lan_mode(&self, mode: &str) {
+        *self
+            .effective_lan_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mode.to_owned();
+    }
+
+    pub(crate) fn has_pending_lan_trial(&self) -> bool {
+        self.lan_trial_view
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    pub(crate) fn lan_trial_view(&self) -> Option<crate::lan_mode_api::LanModeTrialView> {
+        self.lan_trial_view
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .map(crate::lan_mode_api::LanModeTrialView::with_fresh_remaining)
+    }
+
+    pub(crate) fn set_lan_trial_view(&self, view: Option<crate::lan_mode_api::LanModeTrialView>) {
+        *self
+            .lan_trial_view
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = view;
+    }
+
+    pub(crate) async fn lan_mode_state(
+        &self,
+        revision: Option<String>,
+    ) -> crate::lan_mode_api::LanModeState {
+        let snapshot = self.snapshot();
+        let configured_mode = if self.capture_active {
+            active_lan_mode(true, snapshot.plan.transparent.as_ref()).to_owned()
+        } else {
+            snapshot
+                .plan
+                .transparent
+                .as_ref()
+                .map(|t| {
+                    if t.mode.is_empty() {
+                        "tproxy".to_owned()
+                    } else {
+                        t.mode.clone()
+                    }
+                })
+                .unwrap_or_default()
+        };
+        let mode = {
+            let eff = self.effective_lan_mode();
+            if eff.is_empty() && self.capture_active {
+                configured_mode.clone()
+            } else {
+                eff
+            }
+        };
+        let tproxy = current_tproxy_probe(self).await;
+        crate::lan_mode_api::LanModeState {
+            capture_active: self.capture_active,
+            mode,
+            configured_mode,
+            tproxy,
+            trial: self.lan_trial_view(),
+            revision,
+        }
+    }
+
+    pub(crate) async fn switch_lan_mode(
+        &self,
+        req: crate::lan_mode_api::LanModeSwitchRequest,
+    ) -> Result<crate::lan_mode_api::LanModeState, ServerError> {
+        let (result, recv) = oneshot::channel();
+        self.updates
+            .try_send(WorkerMessage::SwitchLanMode(req, result))
+            .map_err(|_| ServerError::unavailable())?;
+        recv.await.map_err(|_| ServerError::unavailable())?
+    }
+
+    pub(crate) async fn confirm_lan_mode(
+        &self,
+    ) -> Result<crate::lan_mode_api::LanModeState, ServerError> {
+        let (result, recv) = oneshot::channel();
+        self.updates
+            .try_send(WorkerMessage::ConfirmLanMode(result))
+            .map_err(|_| ServerError::unavailable())?;
+        recv.await.map_err(|_| ServerError::unavailable())?
+    }
+
+    pub(crate) async fn rollback_lan_mode(
+        &self,
+    ) -> Result<crate::lan_mode_api::LanModeState, ServerError> {
+        let (result, recv) = oneshot::channel();
+        self.updates
+            .try_send(WorkerMessage::RollbackLanMode(result))
+            .map_err(|_| ServerError::unavailable())?;
+        recv.await.map_err(|_| ServerError::unavailable())?
     }
 
     async fn runtime_view(&self) -> Value {
@@ -227,20 +349,35 @@ impl App {
             state["groups"] = json!(self.exit_groups.runtime_views(&current.plan));
         }
         if current.plan.zapret {
-            let lan_mode = active_lan_mode(self.capture_active, current.plan.transparent.as_ref());
+            let eff = self.effective_lan_mode();
+            let lan_mode = if !eff.is_empty() {
+                eff
+            } else {
+                active_lan_mode(self.capture_active, current.plan.transparent.as_ref()).to_owned()
+            };
             let (available, engine_status, engine_version, counters) = tokio::join!(
                 self.zapret.capability(),
                 self.zapret.engine_status(),
                 self.zapret.engine_version(),
-                self.zapret.counters(lan_mode),
+                self.zapret.counters(&lan_mode),
             );
+            let bundle = self.zapret.bundle_meta();
+            let proc_metrics = self.zapret.process_metrics();
+            let trial = self.zapret.active_trial();
             apply_zapret_runtime_view(
                 &mut state,
                 self.zapret.strategies(),
                 available,
                 engine_status,
                 engine_version,
-                lan_mode,
+                &lan_mode,
+                counters.as_ref(),
+            );
+            apply_zapret_pro_runtime_view(
+                &mut state,
+                &bundle,
+                &proc_metrics,
+                trial.as_ref(),
                 counters.as_ref(),
             );
         }
@@ -323,8 +460,13 @@ impl App {
         self.refresh_geo_ids(ids).await
     }
 
-    pub(crate) fn diagnostics_status(&self) -> &Value {
-        &self.status
+    pub(crate) fn diagnostics_status(&self) -> Value {
+        let mut status = self.status.clone();
+        let eff = self.effective_lan_mode();
+        if !eff.is_empty() {
+            status["lanMode"] = json!(eff);
+        }
+        status
     }
 
     pub(crate) fn socks_fallback(&self) -> Option<crate::vpn_health::SocksFallback> {
@@ -433,6 +575,8 @@ impl App {
             updates,
             topology: crate::topology::TopologyCache::default(),
             capture_active: false,
+            effective_lan_mode: RwLock::new(String::new()),
+            lan_trial_view: RwLock::new(None),
             telemetry,
             zapret,
             health: None,
@@ -855,10 +999,10 @@ fn restore_handoff_selection(
         } else {
             selected.vpn = false;
         }
-        if !saved.youtube_strategy.is_empty() && Zapret::strategy_known(&saved.youtube_strategy) {
+        if !saved.youtube_strategy.is_empty() && zapret.is_strategy_known(&saved.youtube_strategy) {
             selected.youtube_strategy = saved.youtube_strategy.clone();
         }
-        if !saved.discord_strategy.is_empty() && Zapret::strategy_known(&saved.discord_strategy) {
+        if !saved.discord_strategy.is_empty() && zapret.is_strategy_known(&saved.discord_strategy) {
             selected.discord_strategy = saved.discord_strategy.clone();
         }
         selected.youtube = plan.zapret
@@ -873,11 +1017,13 @@ fn restore_handoff_selection(
             settings.last_profile = state.last_profile.clone();
         }
         if let Some(saved) = &state.selected {
-            if !saved.youtube_strategy.is_empty() && Zapret::strategy_known(&saved.youtube_strategy)
+            if !saved.youtube_strategy.is_empty()
+                && zapret.is_strategy_known(&saved.youtube_strategy)
             {
                 settings.youtube_strategy = saved.youtube_strategy.clone();
             }
-            if !saved.discord_strategy.is_empty() && Zapret::strategy_known(&saved.discord_strategy)
+            if !saved.discord_strategy.is_empty()
+                && zapret.is_strategy_known(&saved.discord_strategy)
             {
                 settings.discord_strategy = saved.discord_strategy.clone();
             }
@@ -1349,6 +1495,10 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         );
     }
     let storage = crate::storage::StorageState::load(&data_dir);
+    let initial_lan_mode = capture
+        .as_ref()
+        .map(|c| c.name().to_owned())
+        .unwrap_or_default();
     let app = Arc::new(App {
         authority: address.to_string(),
         allowed,
@@ -1361,6 +1511,8 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         helper_dir,
         topology,
         capture_active: allow_lan,
+        effective_lan_mode: RwLock::new(initial_lan_mode),
+        lan_trial_view: RwLock::new(None),
         telemetry: telemetry.clone(),
         zapret,
         health: health.clone(),
@@ -1404,6 +1556,10 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                     snapshot.runtime["zapret"]["youtube"]["enabled"] == true
                         || snapshot.runtime["zapret"]["discord"]["enabled"] == true
                 );
+                let eff_mode = app.effective_lan_mode();
+                if !eff_mode.is_empty() {
+                    status["lanMode"] = json!(eff_mode);
+                }
                 Json(status)
             }),
         )
@@ -1494,6 +1650,8 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         .merge(crate::storage::router())
         .merge(crate::alerts::router())
         .merge(crate::backup::router())
+        .merge(crate::lan_mode_api::router())
+        .merge(crate::zapret_api::router())
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(
             app.clone(),
@@ -1539,6 +1697,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         socks,
         capture,
         capture_activated,
+        pending_lan_trial: None,
         awg,
         managed,
         handoff_managed_path,
@@ -1577,6 +1736,13 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     let (stop, stopping) = oneshot::channel::<ShutdownAction>();
     let mut task = tokio::spawn(async move {
         let outcome = run_transactions(&mut worker, stopping).await;
+        if worker.pending_lan_trial.is_some() {
+            let _ = worker
+                .rollback_lan_mode_internal(
+                    "Автоматический откат неподтверждённого переключения режима LAN при остановке/перезапуске",
+                )
+                .await;
+        }
         if matches!(outcome, Ok(ShutdownAction::Handoff)) {
             // Critic M1: Unconditional cleanup of any parallel Zapret trial on SIGUSR2.
             let _ = worker.app.zapret.cleanup_trial().await;
@@ -1830,6 +1996,7 @@ struct Worker {
     socks: SocketAddr,
     capture: Option<crate::lan::Capture>,
     capture_activated: bool,
+    pending_lan_trial: Option<crate::lan_mode_api::LanModeTrial>,
     awg: crate::managed_awg::Pool,
     managed: Option<ManagedCore>,
     handoff_managed_path: Option<PathBuf>,
@@ -1863,12 +2030,16 @@ async fn handle_worker_message(worker: &mut Worker, message: Option<WorkerMessag
             true
         }
         Some(WorkerMessage::Core(candidate, result)) => {
-            let _ = result.send(
-                worker
-                    .change_core(candidate)
-                    .await
-                    .map_err(ServerError::apply),
-            );
+            if let Err(err) = worker.trial_lock_error() {
+                let _ = result.send(Err(err));
+            } else {
+                let _ = result.send(
+                    worker
+                        .change_core(candidate)
+                        .await
+                        .map_err(ServerError::apply),
+                );
+            }
             true
         }
         Some(WorkerMessage::GeoBatch(batch, result)) => {
@@ -1901,6 +2072,18 @@ async fn handle_worker_message(worker: &mut Worker, message: Option<WorkerMessag
         }
         Some(WorkerMessage::RollbackRestore { state, result }) => {
             let _ = result.send(worker.rollback_restore(*state).await);
+            true
+        }
+        Some(WorkerMessage::SwitchLanMode(req, result)) => {
+            let _ = result.send(worker.switch_lan_mode(req).await);
+            true
+        }
+        Some(WorkerMessage::ConfirmLanMode(result)) => {
+            let _ = result.send(worker.confirm_lan_mode().await);
+            true
+        }
+        Some(WorkerMessage::RollbackLanMode(result)) => {
+            let _ = result.send(worker.rollback_lan_mode().await);
             true
         }
         None => false,
@@ -2042,6 +2225,11 @@ async fn run_transactions(
     mut stopping: oneshot::Receiver<ShutdownAction>,
 ) -> Result<ShutdownAction> {
     loop {
+        let trial_deadline = worker
+            .pending_lan_trial
+            .as_ref()
+            .map_or_else(tokio::time::Instant::now, |t| t.deadline);
+        let has_trial = worker.pending_lan_trial.is_some();
         if let Some(engine) = worker.engine.as_mut() {
             let pin_delay = if worker.catalog_pin_pending {
                 Duration::from_secs(15)
@@ -2051,6 +2239,13 @@ async fn run_transactions(
             tokio::select! {
                 action = &mut stopping => {
                     return Ok(action.unwrap_or(ShutdownAction::Stop));
+                }
+                _ = tokio::time::sleep_until(trial_deadline), if has_trial => {
+                    let _ = worker
+                        .rollback_lan_mode_internal(
+                            "Время подтверждения TPROXY истекло — выполнен автоматический откат",
+                        )
+                        .await;
                 }
                 state = engine.wait() => {
                     let msg = match state {
@@ -2095,6 +2290,13 @@ async fn run_transactions(
             tokio::select! {
                 action = &mut stopping => {
                     return Ok(action.unwrap_or(ShutdownAction::Stop));
+                }
+                _ = tokio::time::sleep_until(trial_deadline), if has_trial => {
+                    let _ = worker
+                        .rollback_lan_mode_internal(
+                            "Время подтверждения TPROXY истекло — выполнен автоматический откат",
+                        )
+                        .await;
                 }
                 _ = tokio::time::sleep(delay) => {
                     match worker.recover_engine().await {
@@ -2149,6 +2351,536 @@ fn repoint_core(link: &Path, target: &Path) -> Result<()> {
 }
 
 impl Worker {
+    fn effective_plan(&self, plan: &Plan) -> Plan {
+        let mut eff = plan.clone();
+        if let Some(trial) = &self.pending_lan_trial
+            && let Some(t) = eff.transparent.as_mut()
+        {
+            t.mode = trial.target_mode.clone();
+        }
+        eff
+    }
+
+    fn trial_lock_error(&self) -> Result<(), ServerError> {
+        if self.pending_lan_trial.is_some() {
+            return Err(ServerError {
+                status: StatusCode::CONFLICT,
+                message: crate::lan_mode_api::TRIAL_LOCK_MESSAGE.into(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn build_capture_for_mode(
+        &self,
+        plan: &Plan,
+        mode: &str,
+        check_port: bool,
+    ) -> Result<crate::lan::Capture> {
+        #[cfg(test)]
+        {
+            crate::lan::Capture::for_mode_test(
+                plan,
+                &self.app.helper_dir,
+                mode,
+                check_port && mode == "tproxy",
+            )
+        }
+        #[cfg(not(test))]
+        {
+            crate::lan::Capture::for_mode(plan, &self.app.helper_dir, mode, check_port)
+        }
+    }
+
+    async fn compile_config_for_plan(
+        &self,
+        plan: &Plan,
+        geo: &GeoCache,
+        capture: bool,
+        inventory: Option<Vec<Binding>>,
+        active_groups: &std::collections::HashMap<String, String>,
+    ) -> Result<xray::ConfigFile> {
+        let mut prepared = self.selected.apply_with_groups(plan.clone(), active_groups);
+        if crate::subscriptions_api::pin_catalog_profiles(&mut prepared)
+            .await
+            .is_err()
+        {
+            prepared = self.selected.apply_with_groups(plan.clone(), active_groups);
+        }
+        let policy = prepared.policy(capture, inventory, geo)?;
+        let mut compiled =
+            xray::compile_runtime(&prepared, capture, &policy, &self.awg.ports(), geo)?;
+        xray::set_access_log(&mut compiled.json, self.app.hit_log.path());
+        if let Some(health) = &self.app.health {
+            health.append_config(&mut compiled.json, &prepared)?;
+        }
+        compiled.write(self._runtime_dir.path(), geo, None)
+    }
+
+    async fn switch_lan_mode(
+        &mut self,
+        req: crate::lan_mode_api::LanModeSwitchRequest,
+    ) -> Result<crate::lan_mode_api::LanModeState, ServerError> {
+        self.trial_lock_error()?;
+        let active = self.app.snapshot();
+        if let Some(rev) = req.revision.as_deref()
+            && !rev.is_empty()
+            && rev != active.revision
+        {
+            return Err(ServerError::conflict());
+        }
+        let Some(current_mode) = self.capture.as_ref().map(|c| c.name().to_owned()) else {
+            return Err(ServerError::apply(
+                "Переключение режима LAN доступно только при активном захвате LAN",
+            ));
+        };
+        if req.mode == current_mode {
+            return Ok(self.app.lan_mode_state(None).await);
+        }
+        if req.mode == "tproxy" {
+            let probe = {
+                #[cfg(test)]
+                {
+                    if let Some(cached) = self
+                        .app
+                        .tproxy_probe
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                    {
+                        cached
+                    } else {
+                        let fresh = crate::lan::probe_tproxy(&self.app.helper_dir).await;
+                        *self
+                            .app
+                            .tproxy_probe
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(fresh.clone());
+                        fresh
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    let fresh = crate::lan::probe_tproxy(&self.app.helper_dir).await;
+                    *self
+                        .app
+                        .tproxy_probe
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fresh.clone());
+                    fresh
+                }
+            };
+            if !probe.supported {
+                return Err(ServerError::apply(probe.detail));
+            }
+        }
+
+        // Pre-flight Plan::normalize + xray -test BEFORE touching live capture or stopping Xray
+        let mut candidate_plan = active.plan.clone();
+        let Some(transparent) = candidate_plan.transparent.as_mut() else {
+            return Err(ServerError::apply("В плане отсутствует секция transparent"));
+        };
+        transparent.mode = req.mode.clone();
+        candidate_plan
+            .normalize(&active.geo)
+            .map_err(ServerError::apply)?;
+        let inventory = inventory_for(&self.app.topology, &candidate_plan, true).await;
+        let active_groups = self.app.exit_groups.active_map();
+        let candidate_cfg = self
+            .compile_config_for_plan(
+                &candidate_plan,
+                &active.geo,
+                true,
+                inventory.clone(),
+                &active_groups,
+            )
+            .await
+            .map_err(ServerError::apply)?;
+        let candidate_digest = candidate_cfg.fingerprint().map_err(ServerError::apply)?;
+        let xray_path = self.app.xray_path().to_path_buf();
+        xray::check(&xray_path, &candidate_cfg)
+            .await
+            .map_err(ServerError::apply)?;
+
+        // Atomic cutover: old_capture.cleanup -> stop Xray -> new_capture.prepare -> start Xray -> new_capture.activate -> health gate
+        let old_capture = self
+            .capture
+            .take()
+            .ok_or_else(|| ServerError::apply("Захват LAN недоступен"))?;
+        let _ = old_capture.cleanup().await;
+        let old_config = if let Some(previous) = self.engine.take() {
+            Some(
+                previous
+                    .stop_for_restart()
+                    .await
+                    .map_err(ServerError::apply)?,
+            )
+        } else {
+            self.last_config
+                .as_ref()
+                .and_then(|cfg| xray::private_copy(cfg).ok())
+        };
+        let old_backup = old_config
+            .as_ref()
+            .and_then(|cfg| xray::private_copy(cfg).ok());
+
+        let version = self.version.clone();
+        let cutover_result: Result<(crate::lan::Capture, xray::Engine)> = async {
+            let new_capture = self
+                .build_capture_for_mode(&candidate_plan, &req.mode, true)
+                .await?;
+            new_capture.prepare().await?;
+            let new_engine = match xray::Engine::start(
+                xray_path.clone(),
+                candidate_cfg,
+                self.socks,
+                &version,
+            )
+            .await
+            {
+                Ok(e) => e,
+                Err(err) => {
+                    let _ = new_capture.cleanup().await;
+                    return Err(err);
+                }
+            };
+            let pid = match new_engine.pid() {
+                Some(pid) => pid,
+                None => {
+                    let _ = new_capture.cleanup().await;
+                    let _ = new_engine.stop().await;
+                    anyhow::bail!("ядро Xray завершилось до активации перехвата LAN");
+                }
+            };
+            if let Err(err) = new_capture.activate(pid).await {
+                let _ = new_capture.cleanup().await;
+                let _ = new_engine.stop().await;
+                return Err(err);
+            }
+            // Health gate: verify capture status == "active" + VPN verify if active
+            let status_ok = match new_capture.status().await {
+                Ok(st) if st == "active" => true,
+                Ok(_) if req.mode == "tproxy" => false,
+                Err(_) if req.mode == "tproxy" => false,
+                _ => new_capture.refresh().await.is_ok(),
+            };
+            if !status_ok {
+                let _ = new_capture.cleanup().await;
+                let _ = new_engine.stop().await;
+                anyhow::bail!(
+                    "Проверка активности перехвата {} не подтвердила статус active",
+                    req.mode
+                );
+            }
+            if self.selected.vpn
+                && let Some(health) = &self.app.health
+            {
+                let is_group = active
+                    .plan
+                    .profiles
+                    .iter()
+                    .any(|p| p.id == self.selected.profile && p.xray_group.is_some());
+                if !health.verify(is_group).await {
+                    let _ = new_capture.cleanup().await;
+                    let _ = new_engine.stop().await;
+                    anyhow::bail!(
+                        "Контрольный HTTPS-запрос через активный VPN не прошёл после переключения режима LAN"
+                    );
+                }
+            }
+            Ok((new_capture, new_engine))
+        }
+        .await;
+
+        let (new_capture, new_engine) = match cutover_result {
+            Ok(pair) => pair,
+            Err(err) => {
+                // Immediate rollback to previous mode & Xray config
+                let _ = old_capture.prepare().await;
+                if let Some(restore_cfg) = old_config {
+                    match xray::Engine::start(xray_path.clone(), restore_cfg, self.socks, &version)
+                        .await
+                    {
+                        Ok(restored) => {
+                            if let Some(pid) = restored.pid() {
+                                let _ = old_capture.activate(pid).await;
+                            }
+                            self.last_config = xray::private_copy(restored.config_file()).ok();
+                            self.app.telemetry.set_xray_pid(restored.pid());
+                            self.engine = Some(restored);
+                        }
+                        Err(restore_err) => {
+                            let _ = old_capture.cleanup().await;
+                            self.last_config = old_backup;
+                            self.app.telemetry.set_xray_pid(None);
+                            self.engine = None;
+                            self.app.diagnostics.event(
+                                "engine",
+                                "error",
+                                "LAN",
+                                "Не удалось восстановить Xray после сбоя переключения режима LAN",
+                                restore_err.to_string(),
+                            );
+                        }
+                    }
+                }
+                self.capture = Some(old_capture);
+                self.capture_activated = self.engine.is_some();
+                self.app.set_effective_lan_mode(&current_mode);
+                return Err(ServerError::apply(err));
+            }
+        };
+
+        self.capture = Some(new_capture);
+        self.capture_activated = true;
+        self.digest = candidate_digest;
+        self.last_config = xray::private_copy(new_engine.config_file()).ok();
+        self.backoff_step = 0;
+        self.app.telemetry.set_xray_pid(new_engine.pid());
+        self.engine = Some(new_engine);
+        self.app.set_effective_lan_mode(&req.mode);
+
+        // redirect-tcp -> tproxy enters unconfirmed trial WITHOUT writing config.json yet!
+        if current_mode == "redirect-tcp" && req.mode == "tproxy" {
+            let secs = req
+                .trial_seconds
+                .unwrap_or(crate::lan_mode_api::DEFAULT_TRIAL_SECONDS)
+                .clamp(
+                    crate::lan_mode_api::MIN_TRIAL_SECONDS,
+                    crate::lan_mode_api::MAX_TRIAL_SECONDS,
+                );
+            let now = Utc::now();
+            let expires_at = now + chrono::TimeDelta::seconds(secs as i64);
+            let trial = crate::lan_mode_api::LanModeTrial {
+                target_mode: req.mode.clone(),
+                previous_mode: current_mode,
+                started_at: now,
+                expires_at,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(secs),
+            };
+            let view = trial.view();
+            self.pending_lan_trial = Some(trial);
+            self.app.set_lan_trial_view(Some(view));
+            self.app.diagnostics.event(
+                "network",
+                "warn",
+                "LAN",
+                "Пробное переключение режима LAN на TPROXY",
+                format!("Ожидается подтверждение в течение {secs} секунд."),
+            );
+            return Ok(self.app.lan_mode_state(None).await);
+        }
+
+        // tproxy -> redirect-tcp persists immediately
+        let revision = self
+            .persist_lan_mode_plan(
+                &active,
+                candidate_plan,
+                inventory,
+                &active_groups,
+                "Переключение режима LAN на redirect-tcp",
+            )
+            .await?;
+        self.app.diagnostics.event(
+            "network",
+            "info",
+            "LAN",
+            "Режим перехвата LAN изменён",
+            format!("Активный режим: {}", req.mode),
+        );
+        Ok(self.app.lan_mode_state(Some(revision)).await)
+    }
+
+    async fn persist_lan_mode_plan(
+        &mut self,
+        active: &Published,
+        next_plan: Plan,
+        inventory: Option<Vec<Binding>>,
+        active_groups: &std::collections::HashMap<String, String>,
+        note: &str,
+    ) -> Result<String, ServerError> {
+        let revision = new_revision().map_err(ServerError::apply)?;
+        let next_seq = active.revision_number + 1;
+        let mut published = publish(
+            next_plan,
+            &self.selected,
+            &self.version,
+            &self.settings.boot,
+            revision.clone(),
+            next_seq,
+            inventory,
+            active.geo.clone(),
+            active_groups,
+        )
+        .map_err(ServerError::apply)?;
+        let history = self.app.data_dir.join("revisions");
+        let pending =
+            transaction::stage(&self.config, &published.plan).map_err(ServerError::apply)?;
+        let snapshot = transaction::archive(&history, &active.revision, &active.plan)
+            .map_err(ServerError::apply)?;
+        if let Err(err) = pending.persist(&self.config) {
+            let _ = std::fs::remove_file(&snapshot);
+            return Err(ServerError::apply(err.error));
+        }
+        if let Ok(index) = transaction::record_commit(
+            &history,
+            &self.config,
+            &published.plan,
+            &revision,
+            "Панель".into(),
+            note.into(),
+            1,
+            "ok".into(),
+        ) && index.active.seq != published.revision_number
+        {
+            published.revision_number = index.active.seq;
+            published.public = public_plan(
+                &published.plan,
+                &published.revision,
+                published.revision_number,
+            )
+            .map_err(ServerError::apply)?;
+        }
+        self.app.dns.update_policy(published.policy.clone());
+        *self
+            .app
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(published);
+        transaction::prune(&history);
+        Ok(revision)
+    }
+
+    async fn confirm_lan_mode(&mut self) -> Result<crate::lan_mode_api::LanModeState, ServerError> {
+        let Some(trial) = self.pending_lan_trial.take() else {
+            return Err(ServerError {
+                status: StatusCode::CONFLICT,
+                message: "Нет активного пробного переключения режима LAN".into(),
+            });
+        };
+        let active = self.app.snapshot();
+        let mut next_plan = active.plan.clone();
+        if let Some(t) = next_plan.transparent.as_mut() {
+            t.mode = trial.target_mode.clone();
+        }
+        let inventory = inventory_for(&self.app.topology, &next_plan, true).await;
+        let active_groups = self.app.exit_groups.active_map();
+        let revision = match self
+            .persist_lan_mode_plan(
+                &active,
+                next_plan,
+                inventory,
+                &active_groups,
+                &format!("Подтверждение режима LAN {}", trial.target_mode),
+            )
+            .await
+        {
+            Ok(rev) => rev,
+            Err(err) => {
+                self.pending_lan_trial = Some(trial);
+                return Err(err);
+            }
+        };
+        self.app.set_lan_trial_view(None);
+        self.app.set_effective_lan_mode(&trial.target_mode);
+        self.app.diagnostics.event(
+            "network",
+            "ok",
+            "LAN",
+            "Режим LAN подтверждён",
+            format!("Сохранён режим {}", trial.target_mode),
+        );
+        Ok(self.app.lan_mode_state(Some(revision)).await)
+    }
+
+    async fn rollback_lan_mode(
+        &mut self,
+    ) -> Result<crate::lan_mode_api::LanModeState, ServerError> {
+        if self.pending_lan_trial.is_none() {
+            return Err(ServerError {
+                status: StatusCode::CONFLICT,
+                message: "Нет активного пробного переключения режима LAN".into(),
+            });
+        }
+        self.rollback_lan_mode_internal("Переключение режима LAN отменено пользователем")
+            .await
+    }
+
+    async fn rollback_lan_mode_internal(
+        &mut self,
+        reason: &str,
+    ) -> Result<crate::lan_mode_api::LanModeState, ServerError> {
+        let Some(trial) = self.pending_lan_trial.take() else {
+            return Ok(self.app.lan_mode_state(None).await);
+        };
+        self.app.set_lan_trial_view(None);
+        let active = self.app.snapshot();
+        let mut prev_plan = active.plan.clone();
+        if let Some(t) = prev_plan.transparent.as_mut() {
+            t.mode = trial.previous_mode.clone();
+        }
+        let inventory = inventory_for(&self.app.topology, &prev_plan, true).await;
+        let active_groups = self.app.exit_groups.active_map();
+        let prev_cfg = self
+            .compile_config_for_plan(&prev_plan, &active.geo, true, inventory, &active_groups)
+            .await
+            .map_err(ServerError::apply)?;
+        let prev_digest = prev_cfg.fingerprint().map_err(ServerError::apply)?;
+        let xray_path = self.app.xray_path().to_path_buf();
+        let version = self.version.clone();
+
+        if let Some(current_capture) = self.capture.take() {
+            let _ = current_capture.cleanup().await;
+        }
+        if let Some(engine) = self.engine.take() {
+            let _ = engine.stop().await;
+        }
+        let prev_capture = self
+            .build_capture_for_mode(&prev_plan, &trial.previous_mode, true)
+            .await
+            .map_err(ServerError::apply)?;
+        prev_capture.prepare().await.map_err(ServerError::apply)?;
+        let restored_engine =
+            match xray::Engine::start(xray_path, prev_cfg, self.socks, &version).await {
+                Ok(engine) => engine,
+                Err(err) => {
+                    let _ = prev_capture.cleanup().await;
+                    self.capture = Some(prev_capture);
+                    self.capture_activated = false;
+                    self.app.set_effective_lan_mode(&trial.previous_mode);
+                    return Err(ServerError::apply(err));
+                }
+            };
+        if let Some(pid) = restored_engine.pid()
+            && let Err(err) = prev_capture.activate(pid).await
+        {
+            let _ = prev_capture.cleanup().await;
+            let _ = restored_engine.stop().await;
+            self.capture = Some(prev_capture);
+            self.capture_activated = false;
+            self.app.set_effective_lan_mode(&trial.previous_mode);
+            return Err(ServerError::apply(err));
+        }
+
+        self.capture = Some(prev_capture);
+        self.capture_activated = true;
+        self.digest = prev_digest;
+        self.last_config = xray::private_copy(restored_engine.config_file()).ok();
+        self.backoff_step = 0;
+        self.app.telemetry.set_xray_pid(restored_engine.pid());
+        self.engine = Some(restored_engine);
+        self.app.set_effective_lan_mode(&trial.previous_mode);
+        self.app.diagnostics.event(
+            "network",
+            "warn",
+            "LAN",
+            "Откат режима перехвата LAN",
+            format!("{reason} (восстановлен режим {})", trial.previous_mode),
+        );
+        Ok(self.app.lan_mode_state(None).await)
+    }
+
     /// Apply a RAM-only active-member switch for an `ExitGroup`.
     /// Performs ZERO flash writes and uses <50ms zero-downtime `Engine::reload_rules()`
     /// whenever only `routing.rules` changed.
@@ -2167,22 +2899,30 @@ impl Worker {
             &self.settings.boot,
             active.revision.clone(),
             active.revision_number,
-            inventory,
+            inventory.clone(),
             active.geo.clone(),
             &active_groups,
         )
         .map_err(ServerError::apply)?;
-        let mut prepared = self
-            .selected
-            .apply_with_groups(published.plan.clone(), &active_groups);
+        let effective = self.effective_plan(&published.plan);
+        let mut prepared = self.selected.apply_with_groups(effective, &active_groups);
         if crate::subscriptions_api::pin_catalog_profiles(&mut prepared)
             .await
             .is_err()
         {
             prepared = self
                 .selected
-                .apply_with_groups(published.plan.clone(), &active_groups);
+                .apply_with_groups(self.effective_plan(&published.plan), &active_groups);
         }
+        let compile_policy = if self.pending_lan_trial.is_some() {
+            Arc::new(
+                prepared
+                    .policy(capture, inventory, &published.geo)
+                    .map_err(ServerError::apply)?,
+            )
+        } else {
+            published.policy.clone()
+        };
         let awg = self
             .awg
             .prepare(&prepared, &self.selected)
@@ -2191,7 +2931,7 @@ impl Worker {
         let config = xray::compile_runtime(
             &prepared,
             capture,
-            &published.policy,
+            &compile_policy,
             &awg.ports(),
             &published.geo,
         )
@@ -2288,6 +3028,7 @@ impl Worker {
         mut plan: Plan,
         incoming_runtime: Option<Settings>,
     ) -> Result<(String, RestoreRollbackState), ServerError> {
+        self.trial_lock_error()?;
         let active = self.app.snapshot();
         if expected != active.revision {
             return Err(ServerError::conflict());
@@ -2614,9 +3355,8 @@ impl Worker {
     async fn retry_catalog_pin(&mut self) {
         let active = self.app.snapshot();
         let active_groups = self.app.exit_groups.active_map();
-        let mut prepared = self
-            .selected
-            .apply_with_groups(active.plan.clone(), &active_groups);
+        let effective = self.effective_plan(&active.plan);
+        let mut prepared = self.selected.apply_with_groups(effective, &active_groups);
         if crate::subscriptions_api::pin_catalog_profiles(&mut prepared)
             .await
             .is_err()
@@ -2624,10 +3364,19 @@ impl Worker {
             return;
         }
         let capture = self.capture.is_some();
+        let compile_policy = if self.pending_lan_trial.is_some() {
+            let inv = inventory_for(&self.app.topology, &prepared, capture).await;
+            let Ok(pol) = prepared.policy(capture, inv, &active.geo) else {
+                return;
+            };
+            Arc::new(pol)
+        } else {
+            active.policy.clone()
+        };
         let Ok(mut compiled) = xray::compile_runtime(
             &prepared,
             capture,
-            &active.policy,
+            &compile_policy,
             &self.awg.ports(),
             &active.geo,
         ) else {
@@ -2676,21 +3425,27 @@ impl Worker {
         } else {
             let active = self.app.snapshot();
             let active_groups = self.app.exit_groups.active_map();
-            let mut prepared = self
-                .selected
-                .apply_with_groups(active.plan.clone(), &active_groups);
+            let effective = self.effective_plan(&active.plan);
+            let mut prepared = self.selected.apply_with_groups(effective, &active_groups);
             if crate::subscriptions_api::pin_catalog_profiles(&mut prepared)
                 .await
                 .is_err()
             {
                 prepared = self
                     .selected
-                    .apply_with_groups(active.plan.clone(), &active_groups);
+                    .apply_with_groups(self.effective_plan(&active.plan), &active_groups);
             }
+            let compile_policy = if self.pending_lan_trial.is_some() {
+                let inv =
+                    inventory_for(&self.app.topology, &prepared, self.capture.is_some()).await;
+                Arc::new(prepared.policy(self.capture.is_some(), inv, &active.geo)?)
+            } else {
+                active.policy.clone()
+            };
             let mut compiled = xray::compile_runtime(
                 &prepared,
                 self.capture.is_some(),
-                &active.policy,
+                &compile_policy,
                 &self.awg.ports(),
                 &active.geo,
             )?;
@@ -2767,12 +3522,18 @@ impl Worker {
         if reload {
             let mut prepared_plan = self
                 .selected
-                .apply_with_groups(plan.clone(), &active_groups);
+                .apply_with_groups(self.effective_plan(plan), &active_groups);
             crate::subscriptions_api::pin_catalog_profiles(&mut prepared_plan).await?;
+            let compile_policy = if self.pending_lan_trial.is_some() {
+                let inv = inventory_for(&self.app.topology, &prepared_plan, capture).await;
+                Arc::new(prepared_plan.policy(capture, inv, &updated.geo)?)
+            } else {
+                updated.policy.clone()
+            };
             let mut config = xray::compile_runtime(
                 &prepared_plan,
                 capture,
-                &updated.policy,
+                &compile_policy,
                 &self.awg.ports(),
                 &updated.geo,
             )?;
@@ -3015,42 +3776,6 @@ impl Worker {
         let plan = &active.plan;
         let mut next = self.selected.clone();
         let mut settings = self.settings.clone();
-        let (change, auto_checks) = if let RuntimeChange::AutoZapret(service) = change {
-            if !matches!(service.as_str(), "youtube" | "discord") {
-                return Err(ServerError {
-                    status: StatusCode::BAD_REQUEST,
-                    message: "Укажите YouTube или Discord".into(),
-                });
-            }
-            if !plan.zapret {
-                return Err(ServerError {
-                    status: StatusCode::CONFLICT,
-                    message: "Zapret не разрешён в конфигурации RouteHub".into(),
-                });
-            }
-            let (checks, best) = self
-                .app
-                .zapret
-                .auto(&self.selected, &service)
-                .await
-                .map_err(ServerError::apply)?;
-            if let Some(strategy) = best {
-                (
-                    RuntimeChange::Zapret(ZapretChange {
-                        service,
-                        enabled: true,
-                        strategy,
-                    }),
-                    Some(checks),
-                )
-            } else {
-                return Ok(
-                    json!({"checks":checks,"zeroInterruption":true,"runtime":self.app.runtime_view().await}),
-                );
-            }
-        } else {
-            (change, None)
-        };
         let selectable = |id: &str| {
             plan.profiles
                 .iter()
@@ -3146,7 +3871,7 @@ impl Worker {
                 if !input.strategy.is_empty() {
                     *strategy = input.strategy;
                 }
-                if !strategy.is_empty() && !Zapret::strategy_known(strategy) {
+                if !strategy.is_empty() && !self.app.zapret.is_strategy_known(strategy) {
                     return Err(ServerError {
                         status: StatusCode::BAD_REQUEST,
                         message: "Неизвестная стратегия Zapret".into(),
@@ -3168,7 +3893,6 @@ impl Worker {
                 saved.clone_from(strategy);
                 is_zapret_change = true;
             }
-            RuntimeChange::AutoZapret(_) => unreachable!(),
         }
         let capture = self.capture.is_some();
         if boot_only {
@@ -3211,10 +3935,20 @@ impl Worker {
             &active_groups,
         )
         .map_err(ServerError::apply)?;
-        let mut prepared = next.apply_with_groups(published.plan.clone(), &active_groups);
+        let effective_next = self.effective_plan(&published.plan);
+        let mut prepared = next.apply_with_groups(effective_next, &active_groups);
         crate::subscriptions_api::pin_catalog_profiles(&mut prepared)
             .await
             .map_err(ServerError::apply)?;
+        let compile_policy = if self.pending_lan_trial.is_some() {
+            Arc::new(
+                prepared
+                    .policy(capture, inventory.clone(), &published.geo)
+                    .map_err(ServerError::apply)?,
+            )
+        } else {
+            published.policy.clone()
+        };
         let awg = self
             .awg
             .prepare(&prepared, &next)
@@ -3223,7 +3957,7 @@ impl Worker {
         let config = xray::compile_runtime(
             &prepared,
             capture,
-            &published.policy,
+            &compile_policy,
             &awg.ports(),
             &published.geo,
         )
@@ -3324,10 +4058,7 @@ impl Worker {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(published);
         let runtime = self.app.runtime_view().await;
-        Ok(match auto_checks {
-            Some(checks) => json!({"checks":checks,"zeroInterruption":true,"runtime":runtime}),
-            None => runtime,
-        })
+        Ok(runtime)
     }
 
     async fn apply(
@@ -3338,6 +4069,9 @@ impl Worker {
         non_dataplane: bool,
         meta: Option<(String, String)>,
     ) -> Result<String, ServerError> {
+        if !status_only {
+            self.trial_lock_error()?;
+        }
         let active = self.app.snapshot();
         if expected != active.revision {
             return Err(ServerError::conflict());
@@ -4134,6 +4868,7 @@ fn apply_zapret_runtime_view(
     state["zapret"]["available"] = json!(available);
     state["zapret"]["engineStatus"] = json!(engine_status);
     state["zapret"]["engineVersion"] = json!(engine_version);
+    state["zapret"]["nfqws2Version"] = json!(engine_version);
     state["zapret"]["lanMode"] = json!(lan_mode);
     state["zapret"]["zeroInterruption"] = json!(true);
     state["zapret"]["udpReachable"] =
@@ -4144,10 +4879,53 @@ fn apply_zapret_runtime_view(
         state["zapret"]["queueSeq"] = json!(counters.queue_seq);
         state["zapret"]["packetsSeen"] = json!(counters.packets_seen);
         state["zapret"]["mode"] = json!(counters.mode);
+        state["zapret"]["replyHookActive"] = json!(counters.reply_hook_active);
+        state["zapret"]["tcpPackets"] = json!(counters.tcp_packets);
+        state["zapret"]["tcpBytes"] = json!(counters.tcp_bytes);
+        state["zapret"]["udpPackets"] = json!(counters.udp_packets);
+        state["zapret"]["udpBytes"] = json!(counters.udp_bytes);
     } else if let Some(zapret) = state["zapret"].as_object_mut() {
-        for key in ["packets", "bytes", "queueSeq", "packetsSeen", "mode"] {
+        for key in [
+            "packets",
+            "bytes",
+            "queueSeq",
+            "packetsSeen",
+            "mode",
+            "replyHookActive",
+            "tcpPackets",
+            "tcpBytes",
+            "udpPackets",
+            "udpBytes",
+        ] {
             zapret.remove(key);
         }
+    }
+}
+
+fn apply_zapret_pro_runtime_view(
+    state: &mut Value,
+    bundle: &crate::zapret_strategies::ZapretBundleMeta,
+    metrics: &crate::zapret_strategies::ZapretProcessMetrics,
+    trial: Option<&crate::zapret::ActiveTrial>,
+    counters: Option<&crate::zapret::ZapretCounters>,
+) {
+    state["zapret"]["bundledVersion"] = json!(bundle.bundled_version);
+    state["zapret"]["luaBundleVersion"] = json!(bundle.lua_bundle_version);
+    state["zapret"]["blobCount"] = json!(bundle.blob_count);
+    state["zapret"]["usingBundledBinary"] = json!(bundle.using_bundled_binary);
+    state["zapret"]["pid"] = json!(metrics.pid);
+    state["zapret"]["rssKb"] = json!(metrics.rss_kb);
+    state["zapret"]["uptimeSec"] = json!(metrics.uptime_sec);
+    state["zapret"]["trialActive"] = json!(trial.is_some());
+    state["zapret"]["trialQueue"] = json!(trial.map(|t| t.queue));
+    state["zapret"]["trialStrategy"] =
+        json!(trial.and_then(|t| { (!t.strategy.is_empty()).then_some(t.strategy.as_str()) }));
+    if counters.is_none() {
+        state["zapret"]["replyHookActive"] = json!(false);
+        state["zapret"]["tcpPackets"] = json!(0u64);
+        state["zapret"]["tcpBytes"] = json!(0u64);
+        state["zapret"]["udpPackets"] = json!(0u64);
+        state["zapret"]["udpBytes"] = json!(0u64);
     }
 }
 
@@ -4639,14 +5417,6 @@ fn merge_plan_update(current: &Plan, update: PlanUpdate) -> Result<(Plan, bool)>
         next.exit_groups = value;
     }
     if let Some(value) = update.extra_segments {
-        if next
-            .transparent
-            .as_ref()
-            .is_some_and(|t| t.mode != "redirect-tcp")
-            && value.iter().any(|s| s.enabled)
-        {
-            anyhow::bail!("Дополнительные сегменты LAN поддерживаются в режиме redirect-tcp");
-        }
         next.extra_segments = value;
     }
     Ok((next, checks_only))
@@ -4657,6 +5427,12 @@ async fn edit_plan(State(app): State<Arc<App>>, request: Request) -> Response {
         Ok(update) => update,
         Err(response) => return *response,
     };
+    if app.has_pending_lan_trial() {
+        return error(
+            StatusCode::CONFLICT,
+            crate::lan_mode_api::TRIAL_LOCK_MESSAGE,
+        );
+    }
     let current = app.snapshot();
     let revision = update.revision.clone();
     if current.revision != revision {
@@ -5173,11 +5949,21 @@ async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
             json!({"available":false,"reason":reason})
         }
     };
-    let coverage =
-        |enabled, note| json!({"state":if enabled {"configured"} else {"unsupported"},"note":note});
+    let coverage_state = |state: &str, note: &str| json!({"state":state,"note":note});
     let lan = app.capture_active;
-    let mode = app.status["lanMode"].as_str().unwrap_or("socks");
-    let udp = mode == "tproxy";
+    let effective_mode = app.effective_lan_mode();
+    let mode = if !effective_mode.is_empty() {
+        effective_mode.as_str()
+    } else {
+        app.status["lanMode"].as_str().unwrap_or("socks")
+    };
+    let trial_pending = app.has_pending_lan_trial();
+    let (v4tcp_state, v4udp_state) = match (lan, mode, trial_pending) {
+        (true, "tproxy", false) => ("verified", "verified"),
+        (true, "tproxy", true) => ("configured", "configured"),
+        (true, "redirect-tcp", _) => ("configured", "unsupported"),
+        _ => ("unsupported", "unsupported"),
+    };
     let label = match mode {
         "redirect-tcp" => "TCP REDIRECT",
         "tproxy" => "TPROXY",
@@ -5193,12 +5979,6 @@ async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
         .unwrap_or_else(|| "Keenetic".into());
     let can_write = app.auth.can_edit();
     let snap = app.snapshot();
-    let tproxy_mode = mode == "tproxy"
-        || snap
-            .plan
-            .transparent
-            .as_ref()
-            .is_some_and(|t| t.mode != "redirect-tcp");
     let zapret = snap.plan.zapret && app.zapret.capability().await;
     let zapret_action = availability(
         zapret,
@@ -5207,16 +5987,46 @@ async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
     let dns_state = serde_json::to_value(app.dns.snapshot().await).unwrap_or_default();
     let dns_lan = dns_state["lanAvailable"] == true;
     let probe_parallelism = crate::storage::available_probe_concurrency();
+    let features = json!({
+        "segments":availability(false,"Модуль управляет только настроенной сетью"),
+        "devices":availability(lan,"Нужен действующий перехват LAN и закреплённый IPv4-адрес клиента"),
+        "deviceGroups":availability(false,"Группы устройств пока не поддерживаются"),
+        "namedSets":availability(true,""),
+        "activeVpnHealth":availability(app.health.is_some(),"Локальный канал проверки VPN недоступен"),
+        "gamePresets":availability(true,""),
+        "subscriptions":availability(true,""),
+        "exitGroups":availability(true,""),
+        "engineSelection":availability(false,"Ядро определяется типом профиля и установкой модуля"),
+        "updates":availability(cfg!(all(target_os="linux",target_arch="aarch64")),"Обновление Xray доступно для установленного ядра Linux ARM64"),
+        "savedChecks":availability(lan,"Для проверок маршрутов нужен перехват LAN"),
+        "dnsVpn":availability(true,""),
+        "dnsViaVpn":availability(true,""),
+        "dnsCustomBlacklist":availability(true,""),
+        "dnsLAN":availability(dns_lan,"Подключение LAN к резолверу недоступно"),
+        "bootSettings":availability(true,""),
+        "profileMetadata":availability(true,""),
+        "profilePause":availability(true,""),
+        "awgTuning":availability(true,""),
+        "hitLog":availability(true,""),
+        "zapretZeroDowntime":availability(true,""),
+        "zapretPro":availability(zapret,"Zapret2 Pro недоступен в текущей конфигурации"),
+        "lanModeSwitch":availability(lan,"Переключение режима перехвата доступно при активном захвате LAN"),
+        "multiSegmentLan":availability(true,""),
+        "tproxyProbe":availability(true,""),
+        "backup":availability(can_write,"Войдите с правом изменения настроек"),
+        "realTest":availability(true,""),
+        "revisions":availability(true,"")
+    });
     Json(json!({
         "access":if can_write {"write"} else {"read"},
         "profileProbeConcurrency":probe_parallelism,
         "device":{"model":model,"name":model,"firmware":"—","arch":if std::env::consts::ARCH=="aarch64"{"arm64"}else{std::env::consts::ARCH},"entware":"—"},
         "routehub":{"version":env!("CARGO_PKG_VERSION"),"build":"embedded"},
-        "interception":{"mode":mode,"label":label,"notes":["Модуль управляет одной настроенной IPv4-подсетью"],"coverage":{
-            "v4tcp":coverage(lan,"Зависит от настроенной подсети и правил перехвата"),
-            "v4udp":coverage(udp,"Перехват UDP доступен в режиме TPROXY"),
-            "v6tcp":coverage(false,"Перехват IPv6 не реализован"),
-            "v6udp":coverage(false,"Перехват IPv6 не реализован")}},
+        "interception":{"mode":mode,"label":label,"notes":["Модуль управляет настроенной IPv4-подсетью и дополнительными сегментами LAN"],"coverage":{
+            "v4tcp":coverage_state(v4tcp_state,"Зависит от настроенной подсети и правил перехвата"),
+            "v4udp":coverage_state(v4udp_state,"Перехват UDP доступен в режиме TPROXY"),
+            "v6tcp":coverage_state("unsupported","Перехват IPv6 не реализован"),
+            "v6udp":coverage_state("unsupported","Перехват IPv6 не реализован")}},
         "actions":{"keenetic":availability(false,"Выбор отдельной политики Keenetic недоступен"),
             "direct":availability(true,""),"vpn":availability(true,""),"zapret":zapret_action,
             "block":availability(true,""),"inherit":availability(true,"")},
@@ -5233,34 +6043,7 @@ async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
         "liveObservation":availability(crate::diagnostics_api::observation_available(&app.snapshot().plan,lan),
             "Для наблюдения нужны активная IPv4-подсеть RouteHub и доступ к таблице соединений Netfilter"),
         "ispUplinks":[{"id":"isp-main","name":"Подключение по умолчанию","iface":""}],
-        "features":{
-            "segments":availability(false,"Модуль управляет только настроенной сетью"),
-            "devices":availability(lan,"Нужен действующий перехват LAN и закреплённый IPv4-адрес клиента"),
-            "deviceGroups":availability(false,"Группы устройств пока не поддерживаются"),
-            "namedSets":availability(true,""),
-            "activeVpnHealth":availability(app.health.is_some(),"Локальный канал проверки VPN недоступен"),
-            "gamePresets":availability(true,""),
-            "subscriptions":availability(true,""),
-            "exitGroups":availability(true,""),
-            "engineSelection":availability(false,"Ядро определяется типом профиля и установкой модуля"),
-            "updates":availability(cfg!(all(target_os="linux",target_arch="aarch64")),"Обновление Xray доступно для установленного ядра Linux ARM64"),
-            "savedChecks":availability(lan,"Для проверок маршрутов нужен перехват LAN"),
-            "dnsVpn":availability(true,""),
-            "dnsViaVpn":availability(true,""),
-            "dnsCustomBlacklist":availability(true,""),
-            "dnsLAN":availability(dns_lan,"Подключение LAN к резолверу недоступно"),
-            "bootSettings":availability(true,""),
-            "profileMetadata":availability(true,""),
-            "profilePause":availability(true,""),
-            "awgTuning":availability(true,""),
-            "hitLog":availability(true,""),
-            "zapretZeroDowntime":availability(true,""),
-            "multiSegmentLan":availability(!tproxy_mode,"Дополнительные сегменты LAN поддерживаются в режиме redirect-tcp"),
-            "tproxyProbe":availability(true,""),
-            "backup":availability(can_write,"Войдите с правом изменения настроек"),
-            "realTest":availability(true,""),
-            "revisions":availability(true,"")
-        }
+        "features":features
     }))
 }
 
@@ -5301,24 +6084,18 @@ async fn put_extra_segments(State(app): State<Arc<App>>, request: Request) -> Re
         Ok(input) => input,
         Err(response) => return *response,
     };
+    if app.has_pending_lan_trial() {
+        return error(
+            StatusCode::CONFLICT,
+            crate::lan_mode_api::TRIAL_LOCK_MESSAGE,
+        );
+    }
     let active = app.snapshot();
     if let Some(rev) = input.revision.as_deref()
         && !rev.is_empty()
         && rev != active.revision
     {
         return ServerError::conflict().into_response();
-    }
-    if active
-        .plan
-        .transparent
-        .as_ref()
-        .is_some_and(|t| t.mode != "redirect-tcp")
-        && input.segments.iter().any(|s| s.enabled)
-    {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "Дополнительные сегменты LAN поддерживаются в режиме redirect-tcp",
-        );
     }
     if let Err(err) = crate::config::validate_extra_segments(
         &input.segments,
@@ -5377,6 +6154,9 @@ async fn watch_profile_unpause(app: Arc<App>) {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
+        if app.has_pending_lan_trial() {
+            continue;
+        }
         let now = Utc::now();
         let active = app.snapshot();
         let expired: Vec<String> = active
@@ -5434,10 +6214,79 @@ struct ServiceRequest {
 }
 
 async fn zapret_auto(State(app): State<Arc<App>>, request: Request) -> Response {
-    runtime_request(app, request, |input: ServiceRequest| {
-        RuntimeChange::AutoZapret(input.service)
-    })
-    .await
+    let input: ServiceRequest = match authenticated_json(&app, request, 512).await {
+        Ok(input) => input,
+        Err(response) => return *response,
+    };
+    if !matches!(input.service.as_str(), "youtube" | "discord") {
+        return error(StatusCode::BAD_REQUEST, "Укажите YouTube или Discord");
+    }
+    let snapshot = app.snapshot();
+    if !snapshot.plan.zapret {
+        return error(
+            StatusCode::CONFLICT,
+            "Zapret не разрешён в конфигурации RouteHub",
+        );
+    }
+    let zapret_rt = &snapshot.runtime["zapret"];
+    let custom_active = (zapret_rt["youtube"]["enabled"] == true
+        && zapret_rt["youtube"]["strategy"] == "custom")
+        || (zapret_rt["discord"]["enabled"] == true
+            && zapret_rt["discord"]["strategy"] == "custom");
+    if custom_active {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "для проверки отдельных конфигураций отключите общий локальный профиль Zapret",
+        );
+    }
+    // Critic B3: Run 3-stage auto-tune OUTSIDE Worker so ExitGroup failover & panel edits are NEVER starved!
+    let test_udp = app.effective_lan_mode() == "tproxy";
+    let (checks, recommended) = match app.zapret.auto_probe(&input.service, test_udp).await {
+        Ok(res) => res,
+        Err(crate::zapret::AutoProbeError::Busy) => {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Дождитесь завершения текущей проверки Zapret",
+            );
+        }
+        Err(crate::zapret::AutoProbeError::BadRequest(msg)) => {
+            return error(StatusCode::BAD_REQUEST, &msg);
+        }
+    };
+    let runtime = if let Some(strategy) = recommended.clone() {
+        let (result, recv) = oneshot::channel();
+        if app
+            .updates
+            .try_send(WorkerMessage::Runtime(
+                RuntimeChange::Zapret(ZapretChange {
+                    service: input.service,
+                    enabled: true,
+                    strategy,
+                }),
+                result,
+            ))
+            .is_err()
+        {
+            return ServerError::unavailable().into_response();
+        }
+        match recv.await {
+            Ok(Ok(rt)) => rt,
+            Ok(Err(err)) => return err.into_response(),
+            Err(_) => return ServerError::unavailable().into_response(),
+        }
+    } else {
+        app.runtime_view().await
+    };
+    let mut body = json!({
+        "checks": &checks,
+        "scores": &checks,
+        "zeroInterruption": true,
+        "runtime": runtime,
+    });
+    if let Some(rec) = recommended {
+        body["recommendedId"] = json!(rec);
+    }
+    Json(body).into_response()
 }
 
 async fn zapret_test(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -6430,6 +7279,8 @@ mod tests {
             updates,
             topology: crate::topology::TopologyCache::default(),
             capture_active: false,
+            effective_lan_mode: RwLock::new(String::new()),
+            lan_trial_view: RwLock::new(None),
             telemetry,
             zapret,
             health: None,
@@ -6466,6 +7317,7 @@ mod tests {
             socks: SocketAddr::from(([127, 0, 0, 1], socks_port)),
             capture: None,
             capture_activated: false,
+            pending_lan_trial: None,
             awg: crate::managed_awg::Pool::default(),
             managed: None,
             handoff_managed_path: None,
@@ -6728,6 +7580,8 @@ mod tests {
             updates,
             topology: crate::topology::TopologyCache::default(),
             capture_active: false,
+            effective_lan_mode: RwLock::new(String::new()),
+            lan_trial_view: RwLock::new(None),
             telemetry,
             zapret,
             health: None,
@@ -6764,6 +7618,7 @@ mod tests {
             socks: SocketAddr::from(([127, 0, 0, 1], socks_port)),
             capture: None,
             capture_activated: false,
+            pending_lan_trial: None,
             awg: crate::managed_awg::Pool::default(),
             managed: None,
             handoff_managed_path: None,
@@ -7051,10 +7906,10 @@ mod tests {
         assert!(!non_dataplane);
         assert_eq!(merged.extra_segments, vec![seg.clone()]);
 
-        // In tproxy mode, enabled extraSegments MUST be rejected with redirect-tcp explanation
+        // In alpha.10, enabled extraSegments are unlocked in TPROXY mode as well (Critic H5).
         let mut base_tproxy = base_redirect.clone();
         base_tproxy.transparent.as_mut().unwrap().mode = "tproxy".into();
-        let err_tproxy = merge_plan_update(
+        let (merged_tproxy, tproxy_non_dataplane) = merge_plan_update(
             &base_tproxy,
             PlanUpdate {
                 revision: "rev1".into(),
@@ -7064,9 +7919,9 @@ mod tests {
                 ..PlanUpdate::default()
             },
         )
-        .err()
         .unwrap();
-        assert!(err_tproxy.to_string().contains("redirect-tcp"));
+        assert!(!tproxy_non_dataplane);
+        assert_eq!(merged_tproxy.extra_segments, vec![seg.clone()]);
 
         // Disabled extraSegments in tproxy mode are permitted (so users can disable/clear them)
         let mut disabled_seg = seg;
@@ -7139,7 +7994,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let (updates, _receiver) = mpsc::channel(8);
+        let (updates, receiver) = mpsc::channel(8);
+        drop(receiver);
         let (alerts, _alerts_rx) = crate::alerts::AlertDispatcher::load(&data_dir);
         let telemetry = Arc::new(crate::telemetry::Telemetry::with_alerts(
             data_dir.clone(),
@@ -7163,6 +8019,8 @@ mod tests {
             updates,
             topology: crate::topology::TopologyCache::default(),
             capture_active: true,
+            effective_lan_mode: RwLock::new("tproxy".into()),
+            lan_trial_view: RwLock::new(None),
             telemetry,
             zapret,
             health: None,
@@ -7219,12 +8077,19 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(cap["features"]["multiSegmentLan"]["available"], false);
+        assert_eq!(cap["features"]["multiSegmentLan"]["available"], true);
+        assert_eq!(cap["features"]["lanModeSwitch"]["available"], true);
         assert_eq!(
-            cap["features"]["multiSegmentLan"]["reason"],
-            "Дополнительные сегменты LAN поддерживаются в режиме redirect-tcp"
+            cap["interception"]["coverage"]["v4tcp"]["state"],
+            "verified"
+        );
+        assert_eq!(
+            cap["interception"]["coverage"]["v4udp"]["state"],
+            "verified"
         );
 
+        // In v0.1.0-alpha.10, extraSegments are unlocked in TPROXY mode (Critic H5);
+        // without a running worker, commit_edit reaches the worker channel (503) instead of 400!
         let put_seg = client
             .put(format!("{base}/api/network/extra-segments"))
             .header("X-RouteHub-Key", &key)
@@ -7245,7 +8110,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(put_seg.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_ne!(put_seg.status(), reqwest::StatusCode::BAD_REQUEST);
 
         let put_plan = client
             .put(format!("{base}/api/plan"))
@@ -7269,7 +8134,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(put_plan.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_ne!(put_plan.status(), reqwest::StatusCode::BAD_REQUEST);
 
         server.abort();
     }
@@ -7378,6 +8243,8 @@ mod tests {
             updates,
             topology: crate::topology::TopologyCache::default(),
             capture_active: false,
+            effective_lan_mode: RwLock::new(String::new()),
+            lan_trial_view: RwLock::new(None),
             telemetry,
             zapret,
             health: None,
@@ -7414,6 +8281,7 @@ mod tests {
             socks: SocketAddr::from(([127, 0, 0, 1], socks_port)),
             capture: None,
             capture_activated: false,
+            pending_lan_trial: None,
             awg: crate::managed_awg::Pool::default(),
             managed: None,
             handoff_managed_path: None,
@@ -7450,5 +8318,770 @@ mod tests {
         app.dns.shutdown().await;
         drop(_stop_tx);
         let _ = worker_task.await;
+    }
+
+    #[tokio::test]
+    async fn lan_mode_tproxy_trial_confirm_rollback_409_and_sigusr2_auto_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let rt_dir = tempfile::tempdir().unwrap();
+        let helper_dir = data_dir.join("helpers");
+        std::fs::create_dir_all(&helper_dir).unwrap();
+
+        let socks_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = socks_probe.local_addr().unwrap().port();
+        drop(socks_probe);
+
+        let lan_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lan_port = lan_probe.local_addr().unwrap().port();
+        drop(lan_probe);
+
+        let mock_xray = dir.path().join("mock-xray");
+        std::fs::write(
+            &mock_xray,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"Xray 25.1.1\"; exit 0; fi\nfor arg in \"$@\"; do if [ \"$arg\" = \"-test\" ]; then exit 0; fi; done\nexec python3 -c \"import socket, signal, sys\ns = socket.socket()\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', {socks_port}))\ns.listen(5)\nsignal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\nwhile True:\n    c, _ = s.accept()\n    c.recv(3)\n    c.sendall(b'\\\\x05\\\\x00')\n    c.close()\n\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_xray, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let helper_log = dir.path().join("lan-helpers.log");
+        for name in ["routehub-redirect-tcp", "routehub-transparent"] {
+            let h = helper_dir.join(name);
+            std::fs::write(
+                &h,
+                format!(
+                    "#!/bin/sh\nprintf '%s|%s\\n' '{name}' \"$1\" >> '{}'\nif [ \"$1\" = \"status\" ]; then echo active; exit 0; fi\nexit 0\n",
+                    helper_log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&h, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let config_path = data_dir.join("config.json");
+        let mut live_plan = Plan {
+            panel_host: "127.0.0.1".into(),
+            panel_network: "127.0.0.0/8".into(),
+            panel_port: 18952,
+            socks_port,
+            transparent: Some(crate::config::Transparent {
+                interface: "br0".into(),
+                source: "192.168.10.0/24".into(),
+                port: lan_port,
+                mode: "tproxy".into(),
+            }),
+            ..Plan::default()
+        };
+        let geo = Arc::new(GeoCache::default());
+        live_plan.normalize(&geo).unwrap();
+        // Start with redirect-tcp in effective capture + config for realistic upgrade test
+        live_plan.transparent.as_mut().unwrap().mode = "redirect-tcp".into();
+        transaction::stage(&config_path, &live_plan)
+            .unwrap()
+            .persist(&config_path)
+            .unwrap();
+
+        let initial_rev = "55555555555555555555555555555555".to_owned();
+        let live_selected = Selected::default();
+        let live_settings = Settings::default();
+        let published = publish(
+            live_plan.clone(),
+            &live_selected,
+            "25.1.1",
+            &live_settings.boot,
+            initial_rev.clone(),
+            1,
+            None,
+            geo,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+
+        let dns = crate::dns::DnsControl::start(
+            data_dir.clone(),
+            None,
+            "127.0.0.0/8".parse().unwrap(),
+            None,
+            None,
+            false,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        let key = "0123456789abcdef0123456789abcdef".to_owned();
+        let auth = Arc::new(Auth::new(
+            data_dir.join("panel-password.json"),
+            Some(key.clone()),
+        ));
+        let (updates, receiver) = mpsc::channel(8);
+        let (alerts, _alerts_rx) = crate::alerts::AlertDispatcher::load(&data_dir);
+        let telemetry = Arc::new(crate::telemetry::Telemetry::with_alerts(
+            data_dir.clone(),
+            Some(alerts.clone()),
+        ));
+        let zapret = Arc::new(Zapret::new(helper_dir.clone(), data_dir.clone()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let app = Arc::new(App {
+            authority: addr.to_string(),
+            allowed: "127.0.0.0/8".parse().unwrap(),
+            auth,
+            state: RwLock::new(Arc::new(published)),
+            status: json!({"lan": true, "lanMode": "redirect-tcp"}),
+            log: None,
+            config_path: config_path.clone(),
+            helper_dir: helper_dir.clone(),
+            engine_path: mock_xray,
+            data_dir: data_dir.clone(),
+            updates,
+            topology: crate::topology::TopologyCache::default(),
+            capture_active: true,
+            effective_lan_mode: RwLock::new("redirect-tcp".into()),
+            lan_trial_view: RwLock::new(None),
+            telemetry,
+            zapret,
+            health: None,
+            subscriptions: Default::default(),
+            core_runtime_dir: rt_dir.path().to_path_buf(),
+            cores: Default::default(),
+            updater: Default::default(),
+            storage: crate::storage::StorageState::load(&data_dir),
+            diagnostics: crate::diagnostics_api::Diagnostics::default(),
+            hit_log: Arc::new(crate::hit_log::HitLog::new(
+                rt_dir.path().join(crate::hit_log::ACCESS_LOG_FILENAME),
+                true,
+            )),
+            tproxy_probe: RwLock::new(Some(crate::lan::TproxyProbe {
+                supported: true,
+                xt_tproxy: true,
+                xt_socket: true,
+                ip_rule: true,
+                detail: "ok".into(),
+                checked_at: "2026-01-01T00:00:00Z".into(),
+            })),
+            dns,
+            xray_core_meta: RwLock::new(crate::core_store::XrayCoreMeta::default()),
+            managed_awg_ports: RwLock::new(std::collections::HashMap::new()),
+            geo_slot: tokio::sync::Semaphore::new(1),
+            exit_groups: Arc::new(crate::exit_groups::ExitGroupManager::new()),
+            alerts,
+            backup_slot: tokio::sync::Semaphore::new(1),
+        });
+
+        let initial_capture =
+            crate::lan::Capture::for_mode_test(&live_plan, &helper_dir, "redirect-tcp", false)
+                .unwrap();
+
+        let mut worker = Worker {
+            app: Arc::clone(&app),
+            config: config_path.clone(),
+            receiver,
+            engine: None,
+            last_config: None,
+            digest: [0u8; 32],
+            selected: live_selected,
+            settings: live_settings,
+            version: "25.1.1".into(),
+            socks: SocketAddr::from(([127, 0, 0, 1], socks_port)),
+            capture: Some(initial_capture),
+            capture_activated: true,
+            pending_lan_trial: None,
+            awg: crate::managed_awg::Pool::default(),
+            managed: None,
+            handoff_managed_path: None,
+            catalog_pin_pending: false,
+            backoff_step: 0,
+            _runtime_dir: RuntimeDir::Temp(rt_dir),
+        };
+        let (stop_tx, stop_rx) = oneshot::channel::<ShutdownAction>();
+        let worker_task = tokio::spawn(async move {
+            let outcome = run_transactions(&mut worker, stop_rx).await;
+            if worker.pending_lan_trial.is_some() {
+                let _ = worker
+                    .rollback_lan_mode_internal("SIGUSR2 auto-rollback")
+                    .await;
+            }
+            if let Some(engine) = worker.engine.take() {
+                let _ = engine.stop().await;
+            }
+            outcome.is_ok()
+        });
+
+        let routes = Router::new()
+            .route(
+                "/api/status",
+                get(|State(app): State<Arc<App>>| async move {
+                    let mut st = app.status.clone();
+                    let eff = app.effective_lan_mode();
+                    if !eff.is_empty() {
+                        st["lanMode"] = json!(eff);
+                    }
+                    Json(st)
+                }),
+            )
+            .route("/api/panel/capabilities", get(capabilities))
+            .route("/api/plan", axum::routing::put(edit_plan))
+            .route(
+                "/api/network/extra-segments",
+                get(get_extra_segments).put(put_extra_segments),
+            )
+            .merge(crate::lan_mode_api::router())
+            .merge(crate::updater::router())
+            .layer(middleware::from_fn_with_state(app.clone(), boundary))
+            .with_state(Arc::clone(&app));
+
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                routes.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        async fn resp_json(resp: reqwest::Response) -> Value {
+            serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap()
+        }
+
+        // 1. Initial GET /api/network/lan-mode
+        let state0 = resp_json(
+            client
+                .get(format!("{base}/api/network/lan-mode"))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(state0["mode"], "redirect-tcp");
+        assert_eq!(state0["configuredMode"], "redirect-tcp");
+        assert!(state0["trial"].is_null());
+
+        // 2. PUT /api/network/lan-mode -> tproxy enters unconfirmed trial WITHOUT writing config.json!
+        let sw1 = client
+            .put(format!("{base}/api/network/lan-mode"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(serde_json::to_vec(&json!({"mode": "tproxy", "trialSeconds": 45})).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sw1.status(), reqwest::StatusCode::OK);
+        let st1 = resp_json(sw1).await;
+        assert_eq!(st1["mode"], "tproxy");
+        assert_eq!(st1["configuredMode"], "redirect-tcp");
+        assert_eq!(st1["trial"]["pending"], true);
+        assert_eq!(st1["trial"]["targetMode"], "tproxy");
+        assert_eq!(st1["trial"]["previousMode"], "redirect-tcp");
+
+        // config.json MUST NOT be persisted to tproxy yet!
+        let disk_trial: Plan =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(disk_trial.transparent.unwrap().mode, "redirect-tcp");
+
+        // /api/status reflects effective mode "tproxy"; /api/panel/capabilities shows configured (unconfirmed trial)
+        let status_trial = resp_json(
+            client
+                .get(format!("{base}/api/status"))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status_trial["lanMode"], "tproxy");
+
+        let cap_trial = resp_json(
+            client
+                .get(format!("{base}/api/panel/capabilities"))
+                .header("X-RouteHub-Key", &key)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            cap_trial["interception"]["coverage"]["v4tcp"]["state"],
+            "configured"
+        );
+        assert_eq!(
+            cap_trial["interception"]["coverage"]["v4udp"]["state"],
+            "configured"
+        );
+
+        // 3. While trial pending, PUT /api/plan, PUT /api/network/extra-segments, and updater apply MUST return 409!
+        let plan_409 = client
+            .put(format!("{base}/api/plan"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(
+                serde_json::to_vec(&json!({"revision": initial_rev, "profiles": [], "rules": []}))
+                    .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(plan_409.status(), reqwest::StatusCode::CONFLICT);
+        assert!(
+            plan_409
+                .text()
+                .await
+                .unwrap()
+                .contains("Подтвердите или отмените")
+        );
+
+        let seg_409 = client
+            .put(format!("{base}/api/network/extra-segments"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(serde_json::to_vec(&json!({"revision": initial_rev, "segments": []})).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(seg_409.status(), reqwest::StatusCode::CONFLICT);
+
+        let upd_409 = client
+            .post(format!("{base}/api/system/update/apply"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(b"{}".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upd_409.status(), reqwest::StatusCode::CONFLICT);
+
+        // 4. POST /api/network/lan-mode/rollback reverts to redirect-tcp & clears trial
+        let rb = client
+            .post(format!("{base}/api/network/lan-mode/rollback"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rb.status(), reqwest::StatusCode::OK);
+        let rb_json = resp_json(rb).await;
+        assert_eq!(rb_json["mode"], "redirect-tcp");
+        assert!(rb_json["trial"].is_null());
+
+        // 5. Re-enter trial and POST /api/network/lan-mode/confirm -> persists tproxy to config.json & capabilities become verified!
+        let sw2 = client
+            .put(format!("{base}/api/network/lan-mode"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(serde_json::to_vec(&json!({"mode": "tproxy"})).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sw2.status(), reqwest::StatusCode::OK);
+
+        let conf = client
+            .post(format!("{base}/api/network/lan-mode/confirm"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conf.status(), reqwest::StatusCode::OK);
+        let conf_json = resp_json(conf).await;
+        assert_eq!(conf_json["mode"], "tproxy");
+        assert_eq!(conf_json["configuredMode"], "tproxy");
+        assert!(conf_json["trial"].is_null());
+        assert!(
+            conf_json["revision"]
+                .as_str()
+                .is_some_and(|r| !r.is_empty())
+        );
+
+        let disk_confirmed: Plan =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(disk_confirmed.transparent.unwrap().mode, "tproxy");
+
+        let cap_verified = resp_json(
+            client
+                .get(format!("{base}/api/panel/capabilities"))
+                .header("X-RouteHub-Key", &key)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            cap_verified["interception"]["coverage"]["v4tcp"]["state"],
+            "verified"
+        );
+        assert_eq!(
+            cap_verified["interception"]["coverage"]["v4udp"]["state"],
+            "verified"
+        );
+
+        // 6. Switch back to redirect-tcp -> persists immediately (no trial)
+        {
+            let mut snap = app.snapshot().as_ref().clone();
+            snap.plan.panel_host = "192.168.10.1".into();
+            snap.plan.panel_network = "192.168.10.0/24".into();
+            *app.state.write().unwrap() = Arc::new(snap);
+        }
+        let sw_back = client
+            .put(format!("{base}/api/network/lan-mode"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(serde_json::to_vec(&json!({"mode": "redirect-tcp"})).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sw_back.status(), reqwest::StatusCode::OK);
+        let sw_back_json = resp_json(sw_back).await;
+        assert_eq!(sw_back_json["mode"], "redirect-tcp");
+        assert!(sw_back_json["trial"].is_null());
+
+        // Enter a fresh unconfirmed TPROXY trial, then send SIGUSR2 (ShutdownAction::Handoff) -> MUST auto-rollback!
+        let sw3 = client
+            .put(format!("{base}/api/network/lan-mode"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(serde_json::to_vec(&json!({"mode": "tproxy"})).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sw3.status(), reqwest::StatusCode::OK);
+        assert_eq!(app.effective_lan_mode(), "tproxy");
+        assert!(app.has_pending_lan_trial());
+
+        let _ = stop_tx.send(ShutdownAction::Handoff);
+        assert!(worker_task.await.unwrap());
+        assert_eq!(
+            app.effective_lan_mode(),
+            "redirect-tcp",
+            "SIGUSR2 handoff MUST auto-rollback unconfirmed TPROXY trial"
+        );
+        assert!(!app.has_pending_lan_trial());
+
+        app.dns.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn zapret_pro_http_endpoints_crud_validate_logs_and_probe_domain_ssrf() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let rt_dir = tempfile::tempdir().unwrap();
+        let helper_dir = data_dir.join("helpers");
+        let lua_dir = helper_dir.join("zapret2/lua");
+        let fake_dir = helper_dir.join("zapret2/fake");
+        let presets_dir = data_dir.join("zapret-strategies");
+        std::fs::create_dir_all(&lua_dir).unwrap();
+        std::fs::create_dir_all(&fake_dir).unwrap();
+        std::fs::create_dir_all(&presets_dir).unwrap();
+
+        std::fs::write(lua_dir.join("zapret-lib.lua"), b"-- lib").unwrap();
+        std::fs::write(fake_dir.join("tls_google.bin"), b"\x16\x03\x01\x00").unwrap();
+        std::fs::write(
+            helper_dir.join("zapret2/bundle.json"),
+            r#"{"bundledVersion":"v1.0.9","luaBundleVersion":"2026.04","blobCount":1}"#,
+        )
+        .unwrap();
+        let preset_path = presets_dir.join("youtube-variant-1.args");
+        std::fs::write(
+            &preset_path,
+            "--lua-init=@/opt/lib/routehub/zapret2/lua/zapret-lib.lua\n--filter-tcp=443\n--filter-l7=tls\n--payload=tls_client_hello\n--lua-desync=multisplit:pos=midsld\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&preset_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let key = "0123456789abcdef0123456789abcdef".to_owned();
+        let app = App::test_storage_app(
+            data_dir.clone(),
+            rt_dir.path().to_path_buf(),
+            None,
+            Some(key.clone()),
+        )
+        .await;
+        {
+            let mut snap = app.snapshot().as_ref().clone();
+            snap.plan.zapret = true;
+            *app.state.write().unwrap() = Arc::new(snap);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut app_inner = Arc::try_unwrap(app).ok().unwrap();
+        app_inner.authority = addr.to_string();
+        let app = Arc::new(app_inner);
+
+        let routes = Router::new()
+            .merge(crate::zapret_api::router())
+            .layer(middleware::from_fn_with_state(app.clone(), boundary))
+            .with_state(Arc::clone(&app));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                routes.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        async fn resp_json(resp: reqwest::Response) -> Value {
+            serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap()
+        }
+
+        // 1. GET /api/zapret/strategies exposes built-in preset + bundle.json metadata + Pro contract fields
+        let list = resp_json(
+            client
+                .get(format!("{base}/api/zapret/strategies"))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(list["bundledVersion"], "v1.0.9");
+        assert_eq!(list["luaBundleVersion"], "2026.04");
+        assert_eq!(list["blobCount"], 1);
+        assert_eq!(list["strategies"][0]["id"], "variant-1");
+        assert_eq!(list["strategies"][0]["builtIn"], true);
+        assert_eq!(list["strategies"][0]["editable"], false);
+        assert_eq!(list["strategies"][0]["protos"], json!(["tcp"]));
+        assert_eq!(list["strategies"][0]["requiresConnbytes"], false);
+        assert_eq!(list["strategies"][0]["inUseBy"], json!([]));
+
+        // 2. POST /api/zapret/strategies/validate: valid multi-block vs RCE rejection
+        let valid_args = "\
+--lua-init=@zapret-lib.lua
+--blob=tls_g:@tls_google.bin
+--filter-tcp=443
+--filter-l7=tls
+--payload=tls_client_hello
+--lua-desync=multisplit:pos=1,midsld
+--new
+--filter-udp=443
+--filter-l7=quic
+--payload=quic_initial
+--lua-desync=fake:repeats=2
+";
+        let val_ok = resp_json(
+            client
+                .post(format!("{base}/api/zapret/strategies/validate"))
+                .header("X-RouteHub-Key", &key)
+                .header("Origin", &base)
+                .header("Content-Type", "application/json")
+                .body(serde_json::to_vec(&json!({"args": valid_args})).unwrap())
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(val_ok["valid"], true);
+        assert_eq!(val_ok["blocks"], 2);
+
+        let val_rce = resp_json(
+            client
+                .post(format!("{base}/api/zapret/strategies/validate"))
+                .header("X-RouteHub-Key", &key)
+                .header("Origin", &base)
+                .header("Content-Type", "application/json")
+                .body(
+                    serde_json::to_vec(
+                        &json!({"args": "--lua-init=os.execute('id')\n--lua-desync=fake\n"}),
+                    )
+                    .unwrap(),
+                )
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(val_rce["valid"], false);
+        assert!(val_rce["error"].as_str().is_some_and(|e| !e.is_empty()));
+
+        // 3. POST /api/zapret/strategies creates custom strategy WITHOUT id & with optional protos/requiresConnbytes
+        let create_auto = client
+            .post(format!("{base}/api/zapret/strategies"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "name": "Авто Стратегия 2026",
+                    "description": "Multi-block TLS + QUIC",
+                    "services": ["youtube", "discord"],
+                    "protos": ["tcp", "udp"],
+                    "requiresConnbytes": false,
+                    "args": valid_args
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_auto.status(), reqwest::StatusCode::CREATED);
+        let created_auto = resp_json(create_auto).await;
+        assert_eq!(created_auto["id"], "avto-strategiya-2026");
+        assert_eq!(created_auto["blocks"], 2);
+        assert_eq!(created_auto["builtIn"], false);
+        assert_eq!(created_auto["editable"], true);
+        assert_eq!(created_auto["protos"], json!(["tcp", "udp"]));
+        assert_eq!(created_auto["requiresConnbytes"], false);
+
+        // 3b. POST /api/zapret/strategies with explicit id
+        let create = client
+            .post(format!("{base}/api/zapret/strategies"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "id": "my-pro-1",
+                    "name": "My Pro Strategy",
+                    "description": "Multi-block TLS + QUIC",
+                    "services": ["youtube", "discord"],
+                    "args": valid_args
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create.status(), reqwest::StatusCode::CREATED);
+        let created = resp_json(create).await;
+        assert_eq!(created["id"], "my-pro-1");
+        assert_eq!(created["blocks"], 2);
+        assert_eq!(created["builtIn"], false);
+        assert_eq!(created["editable"], true);
+        assert_eq!(created["protos"], json!(["tcp", "udp"]));
+
+        // 4. PUT /api/zapret/strategies/my-pro-1 accepts optional protos/requiresConnbytes
+        let update = client
+            .put(format!("{base}/api/zapret/strategies/my-pro-1"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(
+                serde_json::to_vec(&json!({
+                    "name": "My Pro Strategy v2",
+                    "protos": ["tcp", "udp"],
+                    "requiresConnbytes": true,
+                    "args": format!("{valid_args}--in-range=-n6\n")
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(update.status(), reqwest::StatusCode::OK);
+        let updated = resp_json(update).await;
+        assert_eq!(updated["name"], "My Pro Strategy v2");
+        assert_eq!(updated["requiresConnbytes"], true);
+
+        // 5. GET /api/zapret/strategies populates inUseBy and DELETE returns 409 Conflict when active on a service
+        {
+            let mut snap = app.snapshot().as_ref().clone();
+            snap.runtime["zapret"]["youtube"]["enabled"] = json!(true);
+            snap.runtime["zapret"]["youtube"]["strategy"] = json!("my-pro-1");
+            *app.state.write().unwrap() = Arc::new(snap);
+        }
+        let list_in_use = resp_json(
+            client
+                .get(format!("{base}/api/zapret/strategies"))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        let my_pro = list_in_use["strategies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "my-pro-1")
+            .unwrap();
+        assert_eq!(my_pro["inUseBy"], json!(["youtube"]));
+
+        let del_409 = client
+            .delete(format!("{base}/api/zapret/strategies/my-pro-1"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_409.status(), reqwest::StatusCode::CONFLICT);
+
+        // Disable active reference -> DELETE succeeds with {ok: true, deleted: true, id: ...}
+        {
+            let mut snap = app.snapshot().as_ref().clone();
+            snap.runtime["zapret"]["youtube"]["enabled"] = json!(false);
+            *app.state.write().unwrap() = Arc::new(snap);
+        }
+        let del_ok = client
+            .delete(format!("{base}/api/zapret/strategies/my-pro-1"))
+            .header("X-RouteHub-Key", &key)
+            .header("Origin", &base)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_ok.status(), reqwest::StatusCode::OK);
+        let del_body = resp_json(del_ok).await;
+        assert_eq!(
+            del_body,
+            json!({"ok": true, "deleted": true, "id": "my-pro-1"})
+        );
+
+        // 6. POST /api/zapret/probe-domain accepts includeUdp alias and rejects SSRF domains with 400
+        for bad_domain in ["localhost", "127.0.0.1", "router.local", "192.168.1.1"] {
+            let probe = client
+                .post(format!("{base}/api/zapret/probe-domain"))
+                .header("X-RouteHub-Key", &key)
+                .header("Origin", &base)
+                .header("Content-Type", "application/json")
+                .body(
+                    serde_json::to_vec(&json!({"domain": bad_domain, "includeUdp": true})).unwrap(),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                probe.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "probe-domain must reject SSRF domain {bad_domain}"
+            );
+            let probe_body = resp_json(probe).await;
+            let err_msg = probe_body["error"].as_str().unwrap_or("");
+            assert!(
+                !err_msg.contains("Некорректный JSON-запрос"),
+                "probe-domain must accept includeUdp alias, got: {err_msg}"
+            );
+        }
+
+        // 7. GET /api/zapret/logs requires auth (401 without key, 200 with key)
+        let logs_unauth = client
+            .get(format!("{base}/api/zapret/logs?lines=10"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logs_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let logs_ok = client
+            .get(format!("{base}/api/zapret/logs?lines=10"))
+            .header("X-RouteHub-Key", &key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logs_ok.status(), reqwest::StatusCode::OK);
+        let logs_json = resp_json(logs_ok).await;
+        assert!(logs_json["lines"].is_array());
+        assert!(logs_json["sizeBytes"].is_number());
+
+        app.dns.shutdown().await;
+        server.abort();
     }
 }

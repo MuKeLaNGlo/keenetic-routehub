@@ -23,8 +23,8 @@ use crate::{Tunnel, invalid};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const DNS_TIMEOUT: Duration = Duration::from_secs(3);
-const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-const MAX_SOCKS_CLIENTS: usize = 64;
+const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_SOCKS_CLIENTS: usize = 256;
 
 pub async fn serve_socks(listener: TcpListener, tunnel: Tunnel) -> io::Result<()> {
     if !listener.local_addr()?.ip().is_loopback() {

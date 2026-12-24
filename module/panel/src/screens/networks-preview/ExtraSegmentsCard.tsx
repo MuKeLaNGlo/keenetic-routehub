@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Check, Cpu, Loader2, Network, Plus, RefreshCw, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/api'
@@ -121,15 +121,31 @@ function isKnownIso(iso?: string | null): iso is string {
   return Number.isFinite(ms) && ms > 0
 }
 
+interface SegmentRow extends ExtraLanSegment {
+  _rowId: string
+}
+
+function stripRowIds(rows: SegmentRow[]): ExtraLanSegment[] {
+  return rows.map(({ iface, cidr, routerIp, enabled }) => ({ iface, cidr, routerIp, enabled }))
+}
+
 export function ExtraSegmentsCard() {
   const { data: caps } = useCaps()
   const canWrite = useCanWrite()
 
   const showMultiSegment = caps?.features?.multiSegmentLan?.available !== false
-  const showTproxy = caps?.features?.tproxyProbe?.available !== false
+  const hasLanModeSwitcher = Boolean(api.getLanMode) && caps?.features?.lanModeSwitch?.available !== false
+  const showTproxy = !hasLanModeSwitcher && caps?.features?.tproxyProbe?.available !== false
+
+  const nextRowIdRef = useRef(1)
+  const attachRowIds = useCallback(
+    (list: ExtraLanSegment[]): SegmentRow[] =>
+      list.map((item) => ({ ...item, _rowId: `seg-${nextRowIdRef.current++}` })),
+    [],
+  )
 
   const [savedSegments, setSavedSegments] = useState<ExtraLanSegment[]>([])
-  const [segments, setSegments] = useState<ExtraLanSegment[]>([])
+  const [segments, setSegments] = useState<SegmentRow[]>([])
   const [tproxy, setTproxy] = useState<TproxyProbe | null>(null)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -144,14 +160,14 @@ export function ExtraSegmentsCard() {
       const response = await api.getExtraSegments()
       const list = response.segments ?? []
       setSavedSegments(list)
-      setSegments(list)
+      setSegments(attachRowIds(list))
       setTproxy(response.tproxy ?? null)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось загрузить данные о дополнительных сегментах и TPROXY.')
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [attachRowIds])
 
   useEffect(() => {
     if (!showMultiSegment && !showTproxy) return
@@ -160,11 +176,11 @@ export function ExtraSegmentsCard() {
 
   if (!api.getExtraSegments || (!showMultiSegment && !showTproxy)) return null
 
-  const dirty = JSON.stringify(segments) !== JSON.stringify(savedSegments)
+  const dirty = JSON.stringify(stripRowIds(segments)) !== JSON.stringify(savedSegments)
   const validationError = validateSegments(segments)
 
-  const updateRow = (index: number, patch: Partial<ExtraLanSegment>) => {
-    setSegments((prev) => prev.map((item, i) => (i === index ? { ...item, ...patch } : item)))
+  const updateRow = (rowId: string, patch: Partial<ExtraLanSegment>) => {
+    setSegments((prev) => prev.map((item) => (item._rowId === rowId ? { ...item, ...patch } : item)))
   }
 
   const addRow = () => {
@@ -180,6 +196,7 @@ export function ExtraSegmentsCard() {
     setSegments((prev) => [
       ...prev,
       {
+        _rowId: `seg-${nextRowIdRef.current++}`,
         iface: `br${nextNum}`,
         cidr: `192.168.${nextNum}.0/24`,
         routerIp: `192.168.${nextNum}.1`,
@@ -188,8 +205,8 @@ export function ExtraSegmentsCard() {
     ])
   }
 
-  const removeRow = (index: number) => {
-    setSegments((prev) => prev.filter((_, i) => i !== index))
+  const removeRow = (rowId: string) => {
+    setSegments((prev) => prev.filter((item) => item._rowId !== rowId))
   }
 
   const handleSave = async () => {
@@ -209,7 +226,7 @@ export function ExtraSegmentsCard() {
     try {
       const response = await api.saveExtraSegments(normalized)
       setSavedSegments(response.segments)
-      setSegments(response.segments)
+      setSegments(attachRowIds(response.segments))
       if (response.tproxy) setTproxy(response.tproxy)
       toast.success('Дополнительные сегменты LAN сохранены')
     } catch (err) {
@@ -324,7 +341,7 @@ export function ExtraSegmentsCard() {
                     <h2 className="text-[14.5px] font-semibold">Дополнительные сегменты LAN (br2, br3, …)</h2>
                   </div>
                   <p className="text-[12px] leading-relaxed text-muted-foreground">
-                    Подключение дополнительных мостов Keenetic (гостевая сеть, IoT, рабочая подсеть) к прозрачному перехвату RouteHub помимо основного <Mono className="text-[11.5px]">br0</Mono>.
+                    Подключение дополнительных мостов Keenetic (гостевая сеть, IoT, рабочая подсеть) к прозрачному перехвату RouteHub помимо основного <Mono className="text-[11.5px]">br0</Mono>. Работает в обоих режимах: <Mono className="text-[11.5px]">TCP REDIRECT</Mono> и <Mono className="text-[11.5px]">TPROXY</Mono>.
                   </p>
                 </div>
                 <WriteButton
@@ -348,7 +365,7 @@ export function ExtraSegmentsCard() {
                 <div className="space-y-2">
                   {segments.map((seg, index) => (
                     <div
-                      key={index}
+                      key={seg._rowId}
                       className="grid items-center gap-2 rounded-lg border border-border bg-muted/20 p-2.5 sm:grid-cols-[minmax(5.5rem,0.7fr)_minmax(9rem,1.2fr)_minmax(8.5rem,1fr)_auto]"
                     >
                       <label className="grid gap-1 text-[11px] font-medium text-muted-foreground">
@@ -358,7 +375,7 @@ export function ExtraSegmentsCard() {
                           disabled={!canWrite || saving}
                           placeholder="br2"
                           spellCheck={false}
-                          onChange={(e) => updateRow(index, { iface: e.target.value })}
+                          onChange={(e) => updateRow(seg._rowId, { iface: e.target.value })}
                           className="h-8 bg-card font-mono text-[12.5px] text-foreground"
                         />
                       </label>
@@ -369,7 +386,7 @@ export function ExtraSegmentsCard() {
                           disabled={!canWrite || saving}
                           placeholder="192.168.2.0/24"
                           spellCheck={false}
-                          onChange={(e) => updateRow(index, { cidr: e.target.value })}
+                          onChange={(e) => updateRow(seg._rowId, { cidr: e.target.value })}
                           className="h-8 bg-card font-mono text-[12.5px] text-foreground"
                         />
                       </label>
@@ -380,17 +397,17 @@ export function ExtraSegmentsCard() {
                           disabled={!canWrite || saving}
                           placeholder="192.168.2.1"
                           spellCheck={false}
-                          onChange={(e) => updateRow(index, { routerIp: e.target.value })}
+                          onChange={(e) => updateRow(seg._rowId, { routerIp: e.target.value })}
                           className="h-8 bg-card font-mono text-[12.5px] text-foreground"
                         />
                       </label>
-                      <div className="flex items-center justify-end gap-2 self-end pb-0.5">
+                      <div className="flex items-center justify-between gap-2 self-end pb-0.5 sm:justify-end">
                         <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] text-muted-foreground">
                           <Switch
                             checked={seg.enabled}
                             disabled={!canWrite || saving}
                             aria-label={`Включить сегмент ${seg.iface || index + 1}`}
-                            onCheckedChange={(enabled) => updateRow(index, { enabled })}
+                            onCheckedChange={(enabled) => updateRow(seg._rowId, { enabled })}
                           />
                           <span className="sm:hidden">{seg.enabled ? 'Вкл' : 'Выкл'}</span>
                         </label>
@@ -400,7 +417,7 @@ export function ExtraSegmentsCard() {
                           variant="ghost"
                           disabled={saving}
                           aria-label={`Удалить сегмент ${seg.iface || index + 1}`}
-                          onClick={() => removeRow(index)}
+                          onClick={() => removeRow(seg._rowId)}
                         >
                           <Trash2 className="size-3.5" aria-hidden="true" />
                         </WriteButton>
@@ -421,7 +438,7 @@ export function ExtraSegmentsCard() {
                     size="sm"
                     variant="ghost"
                     disabled={saving}
-                    onClick={() => setSegments(savedSegments)}
+                    onClick={() => setSegments(attachRowIds(savedSegments))}
                   >
                     Отменить
                   </Button>

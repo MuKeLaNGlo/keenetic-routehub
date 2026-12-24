@@ -465,11 +465,8 @@ fn on_off(value: &Value) -> &'static str {
 
 async fn support_report(State(app): State<Arc<App>>) -> Json<Value> {
     let snapshot = app.snapshot();
-    Json(report(
-        &snapshot.plan,
-        app.diagnostics_status(),
-        &snapshot.runtime,
-    ))
+    let diag_status = app.diagnostics_status();
+    Json(report(&snapshot.plan, &diag_status, &snapshot.runtime))
 }
 
 #[derive(Default, Deserialize)]

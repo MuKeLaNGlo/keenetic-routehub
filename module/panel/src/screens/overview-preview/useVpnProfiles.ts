@@ -202,6 +202,7 @@ export function useVpnProfiles() {
 
   return {
     profiles,
+    exitGroups: server?.exitGroups ?? [],
     subscriptions: server?.subscriptions ?? [],
     runtime,
     subscriptionStatuses: subscriptionStatuses ?? [],

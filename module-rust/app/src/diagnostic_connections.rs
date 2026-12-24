@@ -461,7 +461,7 @@ pub(super) async fn observe(State(app): State<Arc<App>>, request: Request) -> Re
         }
     }
     let listener = router
-        .filter(|_| app.diagnostics_status()["lanMode"] == "redirect-tcp")
+        .filter(|_| app.effective_lan_mode() == "redirect-tcp")
         .zip(
             plan.transparent
                 .as_ref()

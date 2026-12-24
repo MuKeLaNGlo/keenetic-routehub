@@ -553,6 +553,22 @@ export interface ZapretTelemetry {
   mode?: string
   udpReachable?: boolean
   lanMode?: string
+  nfqws2Version?: string
+  bundledVersion?: string
+  luaBundleVersion?: string
+  blobCount?: number
+  usingBundledBinary?: boolean
+  pid?: number
+  rssKb?: number
+  uptimeSec?: number
+  trialActive?: boolean
+  trialQueue?: number
+  trialStrategy?: string
+  replyHookActive?: boolean
+  tcpPackets?: number
+  tcpBytes?: number
+  udpPackets?: number
+  udpBytes?: number
 }
 
 export interface ZapretServiceRuntime {
@@ -566,6 +582,22 @@ export interface ZapretServiceRuntime {
   mode?: string
   udpReachable?: boolean
   lanMode?: string
+  nfqws2Version?: string
+  bundledVersion?: string
+  luaBundleVersion?: string
+  blobCount?: number
+  usingBundledBinary?: boolean
+  pid?: number
+  rssKb?: number
+  uptimeSec?: number
+  trialActive?: boolean
+  trialQueue?: number
+  trialStrategy?: string
+  replyHookActive?: boolean
+  tcpPackets?: number
+  tcpBytes?: number
+  udpPackets?: number
+  udpBytes?: number
 }
 
 export interface DnsBlocklistState {
@@ -1037,6 +1069,7 @@ export interface ZapretAutoSelectResult {
   strategyId: Id | null
   lastCandidateId: Id | null
   items: ServiceCheckItem[]
+  scores?: ZapretProbeScore[]
 }
 
 export interface DnsCheckResult {
@@ -1164,6 +1197,7 @@ export interface SystemUpdateStatus {
   rollback: SystemUpdateRollback
   lastOperation: SystemUpdateOperation | null
   error: string | null
+  spaceWarning?: { requiredBytes: number; availableBytes: number; mount: string } | null
   history: SystemUpdateHistoryEntry[]
 }
 
@@ -1475,12 +1509,38 @@ export interface ExtraLanSegment {
   enabled: boolean
 }
 
+export type LanCaptureMode = 'tproxy' | 'redirect-tcp'
+
 export interface TproxyProbe {
   supported: boolean
   xtTproxy: boolean
   xtSocket: boolean
+  ipRule?: boolean
   detail: string
   checkedAt: IsoTime
+}
+
+export interface LanModeTrial {
+  pending: boolean
+  targetMode: LanCaptureMode
+  previousMode: LanCaptureMode
+  startedAt: IsoTime
+  expiresAt: IsoTime
+  remainingSec: number
+}
+
+export interface LanModeState {
+  captureActive: boolean
+  mode: LanCaptureMode
+  configuredMode: LanCaptureMode
+  tproxy: TproxyProbe
+  trial: LanModeTrial | null
+}
+
+export interface SwitchLanModeInput {
+  mode: LanCaptureMode
+  trialSeconds?: number
+  revision?: string
 }
 
 export interface ExtraSegmentsResponse {
@@ -1493,6 +1553,80 @@ export interface SaveExtraSegmentsResponse {
   revision?: string
   segments: ExtraLanSegment[]
   tproxy: TproxyProbe
+}
+
+/* ───────────────────────────── Zapret2 v1.0.9 Pro ────────────────────── */
+
+export interface ZapretStrategyInfo {
+  id: string
+  name: string
+  description?: string
+  builtIn: boolean
+  editable: boolean
+  services: string[]
+  protos: string[]
+  requiresConnbytes?: boolean
+  args: string
+  inUseBy?: string[]
+  updatedAt?: IsoTime
+}
+
+export interface ZapretStrategiesResponse {
+  strategies: ZapretStrategyInfo[]
+  bundledVersion?: string
+  luaBundleVersion?: string
+  blobCount: number
+}
+
+export interface ZapretStrategyInput {
+  id?: string
+  name: string
+  description?: string
+  services: string[]
+  protos?: string[]
+  requiresConnbytes?: boolean
+  args: string
+}
+
+export interface ZapretValidateResult {
+  valid: boolean
+  blocks: number
+  error?: string
+}
+
+export interface ZapretProbeScore {
+  strategyId: string
+  strategyName?: string
+  tier: number
+  score: number
+  recommended?: boolean
+  tlsOk: boolean
+  tlsHandshakeMs?: number | null
+  body16kStatus: 'ok' | 'stalled' | 'small' | 'failed' | 'skipped'
+  bodyBytes?: number
+  bodyDownloadMs?: number | null
+  udpStatus: 'ok' | 'timeout' | 'skipped'
+  queueVerified: boolean
+  error?: string
+}
+
+export interface ZapretDomainProbeInput {
+  domain: string
+  includeUdp?: boolean
+  testUdp?: boolean
+  strategyIds?: string[]
+}
+
+export interface ZapretDomainProbeResponse {
+  domain: string
+  recommendedId?: string
+  results: ZapretProbeScore[]
+}
+
+export interface ZapretLogsResponse {
+  lines: string[]
+  truncated: boolean
+  sizeBytes: number
 }
 
 /* ───────────────────────────── API interface ─────────────────────────── */
@@ -1526,12 +1660,22 @@ export interface RouteHubApi {
   getExtraSegments?(): Promise<ExtraSegmentsResponse>
   saveExtraSegments?(segments: ExtraLanSegment[]): Promise<SaveExtraSegmentsResponse>
   probeTproxy?(): Promise<TproxyProbe>
+  getLanMode?(): Promise<LanModeState>
+  switchLanMode?(input: SwitchLanModeInput): Promise<LanModeState>
+  confirmLanMode?(): Promise<LanModeState & { revision?: string }>
+  rollbackLanMode?(): Promise<LanModeState>
   getEvents(): Promise<JournalEvent[]>
   getTasks(): Promise<Task[]>
   getRevisions(): Promise<Revision[]>
   getGeoSources(): Promise<GeoSource[]>
   getSubscriptionStatus(): Promise<SubscriptionStatus[]>
-  getZapretStrategies(): Promise<ZapretStrategy[]>
+  getZapretStrategies(): Promise<ZapretStrategiesResponse>
+  createZapretStrategy?(input: ZapretStrategyInput): Promise<ZapretStrategyInfo>
+  updateZapretStrategy?(id: Id, input: ZapretStrategyInput): Promise<ZapretStrategyInfo>
+  deleteZapretStrategy?(id: Id): Promise<{ ok?: boolean; deleted?: boolean; id?: string }>
+  validateZapretStrategy?(args: string): Promise<ZapretValidateResult>
+  probeZapretDomain?(input: ZapretDomainProbeInput): Promise<ZapretDomainProbeResponse>
+  getZapretLogs?(lines?: number): Promise<ZapretLogsResponse>
   getClassifiedFlows(): Promise<ClassifiedFlow[]>
   getUpdates(): Promise<UpdateInfo[]>
   getSystemUpdate(): Promise<SystemUpdateStatus>

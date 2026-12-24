@@ -13,6 +13,8 @@ import type {
   Config,
   GeoSource,
   JournalEvent,
+  LanModeState,
+  Proto,
   Revision,
   Runtime,
   SubscriptionStatus,
@@ -23,7 +25,10 @@ import type {
   TrafficPeriod,
   TrafficSeries,
   UpdateInfo,
+  ZapretServiceId,
+  ZapretStrategiesResponse,
   ZapretStrategy,
+  ZapretStrategyInfo,
 } from '@/api/contract'
 
 export interface Resource<T> {
@@ -122,7 +127,56 @@ export const useTasks = () => useResource<Task[]>('tasks', () => api.getTasks(),
 export const useRevisions = () => useResource<Revision[]>('revisions', () => api.getRevisions(), ['config', 'tasks'])
 export const useGeo = () => useResource<GeoSource[]>('geo', () => api.getGeoSources(), ['config', 'runtime'])
 export const useSubscriptionStatus = () => useResource<SubscriptionStatus[]>('subs', () => api.getSubscriptionStatus(), ['tasks', 'events'])
-export const useStrategies = () => useResource<ZapretStrategy[]>('strategies', () => api.getZapretStrategies(), [])
+export function toZapretStrategies(items: ZapretStrategyInfo[]): ZapretStrategy[] {
+  const out: ZapretStrategy[] = []
+  for (const item of Array.isArray(items) ? items : []) {
+    const rawProtos = Array.isArray(item.protos) ? item.protos : []
+    const protos = rawProtos.filter((p): p is Proto => p === 'tcp' || p === 'udp')
+    const normalizedProtos: Proto[] = protos.length ? protos : ['tcp']
+    const rawServices = Array.isArray(item.services) ? item.services : []
+    const services = rawServices.filter((s): s is ZapretServiceId => s === 'youtube' || s === 'discord')
+    const targetServices: ZapretServiceId[] = services.length ? services : ['youtube', 'discord']
+    for (const service of targetServices) {
+      out.push({
+        id: item.id,
+        name: item.name,
+        service,
+        protos: normalizedProtos,
+        readiness: 'ready',
+        kernelDependency: item.requiresConnbytes ? 'nfnetlink_queue, xt_connbytes' : 'nfnetlink_queue',
+        queueOwner: 'nfqws2 (очередь 314)',
+      })
+    }
+  }
+  return out
+}
+
+export const useZapretStrategies = () => useResource<ZapretStrategiesResponse>(
+  'zapret-strategies',
+  () => api.getZapretStrategies(),
+  ['config', 'runtime'],
+)
+export const useStrategies = () => useResource<ZapretStrategy[]>(
+  'strategies',
+  async () => toZapretStrategies((await api.getZapretStrategies()).strategies),
+  ['config', 'runtime'],
+)
+
+const fetchLanMode = () => api.getLanMode
+  ? api.getLanMode()
+  : Promise.reject(new Error('Управление режимом LAN недоступно.'))
+export const useLanMode = () => useResource<LanModeState>(
+  'lan-mode',
+  fetchLanMode,
+  ['config', 'runtime', 'capabilities', 'topology'],
+)
+
+/** Publish the latest LAN mode snapshot returned by switch/confirm/rollback calls. */
+export function publishLanMode(state: LanModeState) {
+  const e = entry('lan-mode', fetchLanMode, ['config', 'runtime', 'capabilities', 'topology'])
+  e.publication += 1
+  set(e, { data: state, error: null, loading: false, updatedAt: Date.now() })
+}
 export const useFlows = () => useResource<ClassifiedFlow[]>('flows', () => api.getClassifiedFlows(), [])
 export const useUpdates = () => useResource<UpdateInfo[]>('updates', () => api.getUpdates(), ['runtime', 'tasks'])
 const fetchSystemUpdate = () => api.getSystemUpdate()

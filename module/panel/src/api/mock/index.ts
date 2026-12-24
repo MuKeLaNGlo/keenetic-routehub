@@ -32,6 +32,7 @@ import type {
   HitLogQuery,
   HitLogResponse,
   JournalEvent,
+  LanModeState,
   ProfileImportCandidate,
   ProfilePauseResponse,
   ProfilePauseUpdate,
@@ -49,6 +50,7 @@ import type {
   StorageSettingsRequest,
   SubscriptionPreview,
   SubscriptionStatus,
+  SwitchLanModeInput,
   SystemLogResponse,
   SystemLogSource,
   SystemStorageReport,
@@ -67,7 +69,15 @@ import type {
   VpnHistoryResponse,
   ZapretAutoSelectResult,
   ZapretCheckResult,
+  ZapretDomainProbeInput,
+  ZapretDomainProbeResponse,
+  ZapretLogsResponse,
+  ZapretProbeScore,
   ZapretServiceId,
+  ZapretStrategiesResponse,
+  ZapretStrategyInfo,
+  ZapretStrategyInput,
+  ZapretValidateResult,
 } from '../contract'
 import { diffConfig } from '@/lib/configDiff'
 import { serverHost, validDnsAddress } from '@/lib/dnsAddress'
@@ -85,10 +95,10 @@ import {
   seedFlows,
   seedGeo,
   seedHitLog,
+  seedLanModeState,
   seedRevisions,
   seedRouterResources,
   seedRuntime,
-  seedStrategies,
   seedSubscriptionStatus,
   seedSystemLogs,
   seedSystemStorage,
@@ -97,10 +107,12 @@ import {
   seedTproxyProbe,
   seedUpdates,
   seedVpnHistory,
+  seedZapretLogs,
+  seedZapretStrategyCatalog,
 } from './seed'
 
-// Bump when the stored shape changes (v2: set fetch status moved from Config to Runtime).
-const STORAGE_KEY = 'routehub-mock-server-v2'
+// Bump when the stored shape changes (v3: TPROXY lanMode + Zapret2 v1.0.9 Pro strategy catalog).
+const STORAGE_KEY = 'routehub-mock-server-v3'
 const OFFLINE_ERROR = 'Нет связи с роутером: запрос не дошёл до демона RouteHub'
 
 interface ServerState {
@@ -119,6 +131,9 @@ interface ServerState {
   hitLog: HitLogEntry[]
   extraSegments: ExtraLanSegment[]
   tproxyProbe: TproxyProbe
+  lanMode: LanModeState
+  zapretStrategies: ZapretStrategyInfo[]
+  zapretLogs: string[]
   alerts: AlertSettings
   flags: ScenarioFlags
   /** Config to restore if a trial expires. */
@@ -156,6 +171,9 @@ function fresh(): ServerState {
     hitLog: seedHitLog(),
     extraSegments: seedExtraSegments(),
     tproxyProbe: seedTproxyProbe(),
+    lanMode: seedLanModeState(),
+    zapretStrategies: seedZapretStrategyCatalog(),
+    zapretLogs: seedZapretLogs(),
     alerts: seedAlertSettings(),
     flags: { ...DEFAULT_FLAGS },
     trialPrev: null,
@@ -180,15 +198,23 @@ const SYSTEM_UPDATE_ACTIVE_STATES: SystemUpdateState[] = [
 
 function mockSystemCandidate(currentVersion: string, channel: SystemUpdateChannel): SystemUpdateAvailable | null {
   if (channel === 'stable') return null
-  if (currentVersion === '0.1.0-alpha.3') return null
+  if (currentVersion === '0.1.0-alpha.11') return null
   return {
-    version: '0.1.0-alpha.3',
-    tag: 'v0.1.0-alpha.3',
+    version: '0.1.0-alpha.11',
+    tag: 'v0.1.0-alpha.11',
     channel: 'prerelease',
     publishedAt: ago(120),
-    notes: '• Исправлена проверка TLS при переключении профиля.\n• Уменьшено потребление памяти коллектором.\n• Улучшена диагностика Zapret 2.',
-    filename: 'routehub-0.1.0-alpha.3-aarch64-3.10.ipk',
-    url: 'https://github.com/MuKeLaNGlo/keenetic-routehub/releases/download/v0.1.0-alpha.3/routehub-0.1.0-alpha.3-aarch64-3.10.ipk',
+    notes: [
+      '## Что нового',
+      '- **Группы выходов на главном экране** — отображается активная группа, рабочий профиль и живая задержка без «Не проверен».',
+      '- **Обновления и хранилище** — список изменений перенесён в компактный блок «Что нового», а очистка диска выделена в отдельную вкладку.',
+      '- **Ускорение переключения резервного VPN** — снижена задержка при переходе между AmneziaWG и VLESS.',
+      '- **Снижено потребление RAM** коллектором телеметрии и кэшем DNS.',
+      '- **Улучшена диагностика Zapret 2** и проверка стратегий для YouTube и Discord.',
+      '- **Исправлены подсказки и курсоры** на всех интерактивных элементах панели.',
+    ].join('\n'),
+    filename: 'routehub-0.1.0-alpha.11-aarch64-3.10.ipk',
+    url: 'https://github.com/MuKeLaNGlo/keenetic-routehub/releases/download/v0.1.0-alpha.11/routehub-0.1.0-alpha.11-aarch64-3.10.ipk',
     sha256: '4f9c2e8a71b03d5f1c9a0e6b4d2f8a1c3e5b7d9f0a2c4e6b8d0f1a3c5e7b9d01',
     size: 12_845_056,
     binarySha256: '8b1d4f6a9c2e0b3d5f7a9c1e3b5d7f9a0c2e4b6d8f0a1c3e5b7d9f1a3c5e7b9d',
@@ -211,6 +237,7 @@ export class MockRouteHub implements RouteHubApi {
       ;(['config', 'runtime', 'events', 'tasks', 'topology', 'capabilities', 'system-storage'] as ChangeTopic[]).forEach((t) => this.emit(t, false))
     })
     this.resumeTrial()
+    this.resumeLanModeTrial()
     // Runtime "ticks": link heartbeat + probe freshness.
     window.setInterval(() => {
       this.s.runtime.link.lastSyncAt = new Date().toISOString()
@@ -343,7 +370,20 @@ export class MockRouteHub implements RouteHubApi {
 
   async getCapabilities() {
     await this.latency(60, 120)
-    return overlayCaps(seedCapabilities(), this.s.flags)
+    const caps = overlayCaps(seedCapabilities(), this.s.flags)
+    const lanMode = this.currentLanMode()
+    if (lanMode.mode === 'tproxy') {
+      caps.interception = {
+        ...caps.interception,
+        mode: 'tproxy',
+        label: 'Полный TPROXY (IPv4 TCP + UDP)',
+        coverage: {
+          ...caps.interception.coverage,
+          v4udp: { state: 'verified', note: 'Активен прозрачный перехват UDP (QUIC, Discord, WebRTC) через TPROXY' },
+        },
+      }
+    }
+    return caps
   }
   async getTopology() {
     await this.latency()
@@ -355,7 +395,20 @@ export class MockRouteHub implements RouteHubApi {
   }
   async getRuntime() {
     await this.latency(80, 200)
-    return overlayRuntime(this.s.runtime, this.s.flags, this.s.config)
+    const out = overlayRuntime(this.s.runtime, this.s.flags, this.s.config)
+    const lanMode = this.currentLanMode()
+    const isTproxy = lanMode.mode === 'tproxy'
+    if (out.zapretTelemetry) {
+      out.zapretTelemetry.lanMode = lanMode.mode
+      out.zapretTelemetry.udpReachable = isTproxy
+    }
+    for (const key of ['youtube', 'discord'] as const) {
+      if (out.zapret[key]) {
+        out.zapret[key].lanMode = lanMode.mode
+        out.zapret[key].udpReachable = isTproxy
+      }
+    }
+    return out
   }
   async getTraffic(period: '5m' | '15m' | '1h') {
     await this.latency(80, 160)
@@ -734,9 +787,168 @@ export class MockRouteHub implements RouteHubApi {
     await this.latency(220, 420)
     this.requireWrite()
     const base = this.s.tproxyProbe ?? seedTproxyProbe()
-    this.s.tproxyProbe = { ...base, checkedAt: new Date().toISOString() }
+    this.s.tproxyProbe = { ...base, ipRule: base.ipRule ?? true, checkedAt: new Date().toISOString() }
+    if (this.s.lanMode) {
+      this.s.lanMode.tproxy = clone(this.s.tproxyProbe)
+    }
     this.save()
     return clone(this.s.tproxyProbe)
+  }
+  private clearLanModeTimer() {
+    const existing = this.timers.get('lan-mode-trial')
+    if (existing !== undefined) {
+      window.clearTimeout(existing)
+      this.timers.delete('lan-mode-trial')
+    }
+  }
+  private currentLanMode(): LanModeState {
+    if (!this.s.lanMode) {
+      this.s.lanMode = seedLanModeState()
+    }
+    const state = this.s.lanMode
+    state.tproxy = clone(this.s.tproxyProbe ?? state.tproxy ?? seedTproxyProbe())
+    if (state.trial?.pending) {
+      const remainingSec = Math.max(0, Math.ceil((Date.parse(state.trial.expiresAt) - Date.now()) / 1000))
+      if (remainingSec <= 0) {
+        const prev = state.trial.previousMode
+        state.mode = prev
+        state.configuredMode = prev
+        state.trial = null
+        this.clearLanModeTimer()
+        this.addEvent({
+          type: 'rollback',
+          severity: 'warn',
+          object: { kind: 'component', name: 'Режим LAN' },
+          title: 'Пробный режим TPROXY истёк — выполнен автооткат на TCP REDIRECT',
+          detail: 'Подтверждение не получено за отведённое время.',
+        })
+        this.save()
+      } else {
+        state.trial.remainingSec = remainingSec
+      }
+    }
+    return state
+  }
+  private resumeLanModeTrial() {
+    const state = this.currentLanMode()
+    if (!state.trial?.pending) return
+    const ms = Math.max(250, Date.parse(state.trial.expiresAt) - Date.now())
+    this.clearLanModeTimer()
+    const timer = window.setTimeout(() => {
+      this.timers.delete('lan-mode-trial')
+      const active = this.s.lanMode
+      if (!active?.trial?.pending) return
+      const prev = active.trial.previousMode
+      active.mode = prev
+      active.configuredMode = prev
+      active.trial = null
+      this.event({
+        type: 'rollback',
+        severity: 'warn',
+        object: { kind: 'component', name: 'Режим LAN' },
+        title: 'Пробный режим TPROXY истёк — выполнен автооткат на TCP REDIRECT',
+        detail: 'Подтверждение не получено за отведённое время.',
+      })
+      this.emit('config')
+      this.emit('runtime')
+      this.emit('capabilities')
+      this.emit('topology')
+    }, ms)
+    this.timers.set('lan-mode-trial', timer)
+  }
+  async getLanMode(): Promise<LanModeState> {
+    await this.latency(60, 140)
+    return clone(this.currentLanMode())
+  }
+  async switchLanMode(input: SwitchLanModeInput): Promise<LanModeState> {
+    await this.latency(180, 340)
+    this.requireWrite()
+    const state = this.currentLanMode()
+    if (input.mode === 'tproxy' && !state.tproxy.supported) {
+      throw new Error('Ядро роутера не поддерживает TPROXY (проверьте модули xt_TPROXY, xt_socket и ip rule).')
+    }
+    if (input.mode === state.mode && !state.trial?.pending) {
+      return clone(state)
+    }
+    this.clearLanModeTimer()
+    if (input.mode === 'tproxy') {
+      const trialSeconds = Math.max(15, Math.min(300, Math.round(input.trialSeconds ?? 60)))
+      const startedMs = Date.now()
+      const previousMode = state.configuredMode
+      state.mode = 'tproxy'
+      state.trial = {
+        pending: true,
+        targetMode: 'tproxy',
+        previousMode,
+        startedAt: new Date(startedMs).toISOString(),
+        expiresAt: new Date(startedMs + trialSeconds * 1000).toISOString(),
+        remainingSec: trialSeconds,
+      }
+      this.resumeLanModeTrial()
+      this.event({
+        type: 'trial',
+        severity: 'info',
+        object: { kind: 'component', name: 'Режим LAN' },
+        title: `Запущена проба TPROXY (${trialSeconds} с)`,
+        detail: 'Проверьте доступ в интернет и подтвердите переключение; иначе роутер автоматически вернёт TCP REDIRECT.',
+      })
+    } else {
+      state.mode = 'redirect-tcp'
+      state.configuredMode = 'redirect-tcp'
+      state.trial = null
+      this.event({
+        type: 'apply',
+        severity: 'ok',
+        object: { kind: 'component', name: 'Режим LAN' },
+        title: 'Перехвату LAN возвращён режим TCP REDIRECT',
+      })
+    }
+    this.emit('config')
+    this.emit('runtime')
+    this.emit('capabilities')
+    this.emit('topology')
+    return clone(state)
+  }
+  async confirmLanMode(): Promise<LanModeState & { revision?: string }> {
+    await this.latency(140, 260)
+    this.requireWrite()
+    const state = this.currentLanMode()
+    this.clearLanModeTimer()
+    state.configuredMode = state.mode
+    state.trial = null
+    this.event({
+      type: 'apply',
+      severity: 'ok',
+      object: { kind: 'component', name: 'Режим LAN' },
+      title: `Режим ${state.mode === 'tproxy' ? 'Полный TPROXY (TCP + UDP)' : 'TCP REDIRECT'} подтверждён`,
+      detail: 'Таймер автоотката отключён, настройки сохранены.',
+    })
+    this.emit('config')
+    this.emit('runtime')
+    this.emit('capabilities')
+    return { ...clone(state), revision: String(this.s.config.revision) }
+  }
+  async rollbackLanMode(): Promise<LanModeState> {
+    await this.latency(140, 260)
+    this.requireWrite()
+    const state = this.currentLanMode()
+    this.clearLanModeTimer()
+    const target = state.trial?.previousMode ?? 'redirect-tcp'
+    state.mode = target
+    state.configuredMode = target
+    state.trial = null
+    this.event({
+      type: 'rollback',
+      severity: 'warn',
+      object: { kind: 'component', name: 'Режим LAN' },
+      title: 'Выполнен откат на TCP REDIRECT',
+      detail: 'Пробное переключение TPROXY отменено пользователем.',
+    })
+    this.emit('config')
+    this.emit('runtime')
+    this.emit('capabilities')
+    this.emit('topology')
+    return clone(state)
   }
   async getTasks() {
     return clone(this.s.tasks)
@@ -837,9 +1049,167 @@ export class MockRouteHub implements RouteHubApi {
     await this.latency()
     return clone(this.s.subs)
   }
-  async getZapretStrategies() {
-    await this.latency()
-    return seedStrategies()
+  private ensureZapretCatalog(): ZapretStrategyInfo[] {
+    if (!Array.isArray(this.s.zapretStrategies) || !this.s.zapretStrategies.length) {
+      this.s.zapretStrategies = seedZapretStrategyCatalog()
+    }
+    return this.s.zapretStrategies
+  }
+  private ensureZapretLogs(): string[] {
+    if (!Array.isArray(this.s.zapretLogs)) {
+      this.s.zapretLogs = seedZapretLogs()
+    }
+    return this.s.zapretLogs
+  }
+  async getZapretStrategies(): Promise<ZapretStrategiesResponse> {
+    await this.latency(70, 150)
+    const catalog = this.ensureZapretCatalog()
+    const usage = new Map<string, string[]>()
+    for (const svc of this.s.config.zapret) {
+      if (!svc.enabled) continue
+      const list = usage.get(svc.strategyId) ?? []
+      list.push(svc.id)
+      usage.set(svc.strategyId, list)
+    }
+    const strategies = catalog.map((item) => ({
+      ...clone(item),
+      inUseBy: usage.get(item.id) ?? [],
+    }))
+    return {
+      strategies,
+      bundledVersion: '1.0.9',
+      luaBundleVersion: '2026.11',
+      blobCount: 14,
+    }
+  }
+  async validateZapretStrategy(args: string): Promise<ZapretValidateResult> {
+    await this.latency(120, 260)
+    return validateMockZapretArgs(args)
+  }
+  async createZapretStrategy(input: ZapretStrategyInput): Promise<ZapretStrategyInfo> {
+    await this.latency(160, 300)
+    this.requireWrite()
+    const catalog = this.ensureZapretCatalog()
+    const name = input.name.trim()
+    if (!name) throw new Error('Укажите название стратегии.')
+    const check = validateMockZapretArgs(input.args)
+    if (!check.valid) throw new Error(check.error ?? 'Синтаксическая ошибка аргументов nfqws2.')
+    const rawId = (input.id?.trim() || slugifyStrategyId(name))
+    if (!/^[a-z0-9][a-z0-9_-]{1,47}$/.test(rawId)) {
+      throw new Error('ID стратегии должен содержать 2–48 символов: латинские строчные буквы, цифры, дефис или подчёркивание.')
+    }
+    if (catalog.some((item) => item.id === rawId)) {
+      throw new Error(`Стратегия с ID «${rawId}» уже существует.`)
+    }
+    const created: ZapretStrategyInfo = {
+      id: rawId,
+      name,
+      description: input.description?.trim() || undefined,
+      builtIn: false,
+      editable: true,
+      services: input.services.length ? [...new Set(input.services)] : ['youtube', 'discord'],
+      protos: input.protos?.length ? [...new Set(input.protos)] : ['tcp'],
+      requiresConnbytes: Boolean(input.requiresConnbytes),
+      args: input.args.trim(),
+      inUseBy: [],
+      updatedAt: new Date().toISOString(),
+    }
+    catalog.push(created)
+    this.ensureZapretLogs().push(`${new Date().toISOString()} [INFO]  strategy: created custom profile ${created.id} (${check.blocks} blocks)`)
+    this.event({
+      type: 'zapret',
+      severity: 'ok',
+      object: { kind: 'zapret', id: created.id, name: created.name },
+      title: `Создана пользовательская стратегия Zapret «${created.name}»`,
+    })
+    this.emit('config')
+    this.emit('runtime')
+    return clone(created)
+  }
+  async updateZapretStrategy(id: string, input: ZapretStrategyInput): Promise<ZapretStrategyInfo> {
+    await this.latency(160, 300)
+    this.requireWrite()
+    const catalog = this.ensureZapretCatalog()
+    const target = catalog.find((item) => item.id === id)
+    if (!target) throw new Error('Стратегия не найдена.')
+    if (target.builtIn || !target.editable) {
+      throw new Error('Встроенные пресеты нельзя изменять. Клонируйте пресет в пользовательскую стратегию.')
+    }
+    const name = input.name.trim()
+    if (!name) throw new Error('Укажите название стратегии.')
+    const check = validateMockZapretArgs(input.args)
+    if (!check.valid) throw new Error(check.error ?? 'Синтаксическая ошибка аргументов nfqws2.')
+    target.name = name
+    target.description = input.description?.trim() || undefined
+    target.services = input.services.length ? [...new Set(input.services)] : ['youtube', 'discord']
+    target.protos = input.protos?.length ? [...new Set(input.protos)] : ['tcp']
+    target.requiresConnbytes = Boolean(input.requiresConnbytes)
+    target.args = input.args.trim()
+    target.updatedAt = new Date().toISOString()
+    this.ensureZapretLogs().push(`${new Date().toISOString()} [INFO]  strategy: updated custom profile ${target.id} (${check.blocks} blocks)`)
+    this.event({
+      type: 'zapret',
+      severity: 'ok',
+      object: { kind: 'zapret', id: target.id, name: target.name },
+      title: `Обновлена стратегия Zapret «${target.name}»`,
+    })
+    this.emit('config')
+    this.emit('runtime')
+    return clone(target)
+  }
+  async deleteZapretStrategy(id: string): Promise<{ ok?: boolean; deleted?: boolean; id?: string }> {
+    await this.latency(140, 260)
+    this.requireWrite()
+    const catalog = this.ensureZapretCatalog()
+    const target = catalog.find((item) => item.id === id)
+    if (!target) throw new Error('Стратегия не найдена.')
+    if (target.builtIn || !target.editable) {
+      throw new Error('Встроенную стратегию нельзя удалить.')
+    }
+    const usedBy = this.s.config.zapret.filter((svc) => svc.strategyId === id).map((svc) => svc.id)
+    if (usedBy.length) {
+      throw new Error(`Стратегия используется сервисом: ${usedBy.join(', ')}. Сначала выберите другую стратегию.`)
+    }
+    this.s.zapretStrategies = catalog.filter((item) => item.id !== id)
+    this.ensureZapretLogs().push(`${new Date().toISOString()} [INFO]  strategy: removed custom profile ${id}`)
+    this.event({
+      type: 'zapret',
+      severity: 'info',
+      object: { kind: 'zapret', id, name: target.name },
+      title: `Удалена пользовательская стратегия «${target.name}»`,
+    })
+    this.emit('config')
+    this.emit('runtime')
+    return { ok: true, deleted: true, id }
+  }
+  async probeZapretDomain(input: ZapretDomainProbeInput): Promise<ZapretDomainProbeResponse> {
+    await this.latency(480, 880)
+    this.requireWrite()
+    const domain = input.domain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '')
+    if (!domain || !domain.includes('.')) {
+      throw new Error('Укажите корректный домен (например, youtube.com, discord.com или claude.ai).')
+    }
+    const catalog = this.ensureZapretCatalog()
+    const pool = input.strategyIds?.length
+      ? catalog.filter((item) => input.strategyIds!.includes(item.id))
+      : catalog
+    const includeUdp = Boolean(input.testUdp ?? input.includeUdp)
+    const results = buildMockDomainScores(domain, pool, includeUdp, this.s.flags)
+    const recommendedId = results.find((r) => r.recommended)?.strategyId
+    this.ensureZapretLogs().push(
+      `${new Date().toISOString()} [INFO]  probe-domain: ${domain} (q315, ${results.length} strategies, udp=${includeUdp ? 'on' : 'off'}) -> best=${recommendedId ?? 'none'}`,
+    )
+    this.save()
+    return { domain, recommendedId, results }
+  }
+  async getZapretLogs(lines = 100): Promise<ZapretLogsResponse> {
+    await this.latency(80, 180)
+    const all = this.ensureZapretLogs()
+    const limit = Math.max(10, Math.min(2000, Math.round(lines)))
+    const truncated = all.length > limit
+    const slice = truncated ? all.slice(all.length - limit) : [...all]
+    const sizeBytes = all.reduce((sum, line) => sum + line.length + 1, 0)
+    return { lines: slice, truncated, sizeBytes }
   }
   async getClassifiedFlows() {
     await this.latency()
@@ -1704,8 +2074,9 @@ export class MockRouteHub implements RouteHubApi {
     await this.latency()
     const f = this.s.flags
     const viaVpn = strategyId.startsWith('vpn')
-    const strategy = seedStrategies().find((s) => s.id === strategyId && s.service === service)
-    if (phase === 'selected' && (!strategy || strategy.readiness === 'needs-kernel-module')) {
+    const catalog = this.ensureZapretCatalog()
+    const strategy = catalog.find((s) => s.id === strategyId)
+    if (phase === 'selected' && !strategy) {
       throw new Error('Выбранная стратегия недоступна на этой установке')
     }
     const items = zapretCheckItems(service)
@@ -1726,44 +2097,52 @@ export class MockRouteHub implements RouteHubApi {
   async zapretAutoSelect(service: ZapretServiceId, preferredStrategyId: string): Promise<Task> {
     await this.latency()
     const flags = this.s.flags
-    const candidates = seedStrategies().filter((strategy) => strategy.service === service && strategy.readiness !== 'needs-kernel-module')
-    const priority = (strategy: typeof candidates[number]) => strategy.id === preferredStrategyId ? 0 : strategy.readiness === 'ready' ? 1 : 2
+    const candidates = this.ensureZapretCatalog().filter((strategy) => strategy.services.includes(service))
+    const priority = (strategy: ZapretStrategyInfo) => strategy.id === preferredStrategyId ? 0 : strategy.builtIn ? 1 : 2
     candidates.sort((left, right) => priority(left) - priority(right))
     const task = this.startTask('zapret-check', `Подбор Zapret · ${service === 'youtube' ? 'YouTube' : 'Discord'}`, service, candidates.map((strategy) => strategy.name))
 
     const search = async () => {
-      const result: ZapretAutoSelectResult = { service, strategyId: null, lastCandidateId: null, items: [] }
+      const domain = service === 'youtube' ? 'youtube.com' : 'discord.com'
+      const allScores = buildMockDomainScores(domain, candidates, this.currentLanMode().mode === 'tproxy', flags)
+      const scoreById = new Map(allScores.map((s) => [s.strategyId, s]))
+      const collectedScores: ZapretProbeScore[] = []
+      const result: ZapretAutoSelectResult = { service, strategyId: null, lastCandidateId: null, items: [], scores: [] }
       for (const [index, strategy] of candidates.entries()) {
         if (task.state !== 'running') return
         const step = task.steps[index]
         step.state = 'running'
         this.emit('tasks')
-        await sleep(720)
+        await sleep(520)
         const taskIndex = this.s.tasks.findIndex((item) => item.id === task.id)
         if (taskIndex === -1 || this.s.tasks[taskIndex].state !== 'running') return
-        // Another tab may have replaced the in-memory state while the probe ran.
         this.s.tasks[taskIndex] = task
+        const score = scoreById.get(strategy.id)
+        if (score) collectedScores.push(score)
         const items = zapretCheckItems(service).map((item) => simulateZapretItem(item, strategy.id, strategy.protos.includes('udp'), flags, true))
         const required = items.filter((item) => item.proto.includes('TCP'))
         const passed = required.filter((item) => item.state === 'ok').length
         result.lastCandidateId = strategy.id
         result.items = items
-        const matched = required.length > 0 && passed === required.length
+        const matched = score ? (score.tlsOk && score.body16kStatus === 'ok') : (required.length > 0 && passed === required.length)
         step.state = matched ? 'done' : 'error'
-        step.detail = `Обязательные проверки TCP: ${passed} из ${required.length}`
-        if (matched) {
-          result.strategyId = strategy.id
-          for (const skipped of task.steps.slice(index + 1)) skipped.state = 'skipped'
-          break
-        }
+        step.detail = score
+          ? `TLS: ${score.tlsOk ? 'OK' : 'ошибка'} · 16 КБ: ${score.body16kStatus === 'ok' ? 'OK' : score.body16kStatus === 'stalled' ? 'зависание' : 'ошибка'} · балл ${score.score}`
+          : `Обязательные проверки TCP: ${passed} из ${required.length}`
         this.emit('tasks')
       }
+      collectedScores.sort((a, b) => a.tier - b.tier || b.score - a.score)
+      const winner = collectedScores.find((s) => s.tlsOk && s.body16kStatus === 'ok')
+      for (const entry of collectedScores) entry.recommended = Boolean(winner && entry.strategyId === winner.strategyId)
+      result.scores = collectedScores
+      result.strategyId = winner?.strategyId ?? null
       task.result = result
       task.state = result.strategyId ? 'done' : 'error'
       task.finishedAt = new Date().toISOString()
       task.summary = result.strategyId
-        ? 'Найдена стратегия, прошедшая обязательные проверки TCP'
-        : 'Ни одна доступная стратегия не прошла обязательные проверки TCP'
+        ? `Найдена лучшая стратегия (очередь 315): ${winner?.strategyName ?? result.strategyId}`
+        : 'Ни одна доступная стратегия не прошла 3-этапную проверку'
+      this.ensureZapretLogs().push(`${new Date().toISOString()} [INFO]  auto-tune: ${service} finished on q315 -> best=${result.strategyId ?? 'none'}`)
       this.emit('tasks')
     }
     void search()
@@ -2231,8 +2610,8 @@ function simulateZapretItem(item: ZapretItem, strategyId: string, handlesUdp: bo
       detail: viaVpn ? 'UDP через VPN: не испытано на этой установке' : 'Недоступно: нужен модуль xt_u32',
     }
   }
-  if (strategyId === 'zs-yt-fake' && flags.zapretYtPartial && (item.id === 'media' || item.id === 'comments')) {
-    return { ...item, state: 'fail', detail: 'TLS прошёл, ответ не получен (сброс потока)' }
+  if (strategyId === 'youtube-2026-multisplit' && flags.zapretYtPartial && (item.id === 'media' || item.id === 'comments')) {
+    return { ...item, state: 'fail', detail: 'TLS прошёл, ответ завис на 16 КБ (ТСПУ)' }
   }
   const ms = item.id === 'quic' ? 48 : 80 + rnd(160)
   return { ...item, state: 'ok', ms, detail: `${ms} мс` }
@@ -2323,7 +2702,7 @@ function fromBase64(b64: string): Uint8Array {
 async function encryptDemoBackup(payload: DemoBackupPayload, password: string) {
   const plain = new TextEncoder().encode(JSON.stringify(payload))
   const createdAt = new Date().toISOString()
-  const appVersion = '0.1.0-alpha.8'
+  const appVersion = '0.1.0-alpha.10'
   if (globalThis.crypto?.subtle) {
     const salt = crypto.getRandomValues(new Uint8Array(16))
     const iv = crypto.getRandomValues(new Uint8Array(12))
@@ -2410,4 +2789,158 @@ async function decryptDemoBackup(raw: unknown, password: string): Promise<DemoBa
     if (err instanceof Error && err.message.includes('WebCrypto')) throw err
     throw new Error('Неверный пароль или повреждённый файл резервной копии.')
   }
+}
+
+function slugifyStrategyId(name: string): string {
+  const cleaned = name
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32)
+  return `custom-${cleaned || Date.now().toString(36)}`
+}
+
+function validateMockZapretArgs(raw: string): ZapretValidateResult {
+  const args = raw.trim()
+  if (!args) {
+    return { valid: false, blocks: 0, error: 'Укажите хотя бы один параметр nfqws2 (например, --filter-tcp=443 --lua-desync=multisplit:pos=1,midsld).' }
+  }
+  if (/[;&|`$<>]/.test(args)) {
+    return { valid: false, blocks: 0, error: 'Запрещены shell-символы (;, &, |, `, $, <, >).' }
+  }
+  let quote: '"' | "'" | null = null
+  for (const ch of args) {
+    if (quote) {
+      if (ch === quote) quote = null
+    } else if (ch === '"' || ch === "'") {
+      quote = ch
+    }
+  }
+  if (quote) {
+    return { valid: false, blocks: 0, error: `Незакрытая кавычка (${quote}) в аргументах.` }
+  }
+  const tokens = args.split(/\s+/).filter(Boolean)
+  if (!tokens[0]?.startsWith('--')) {
+    return { valid: false, blocks: 0, error: 'Аргументы nfqws2 должны начинаться с флага --…' }
+  }
+  const hasDesync = tokens.some((t) => t.startsWith('--lua-desync=') || t.startsWith('--dpi-desync='))
+  if (!hasDesync) {
+    return { valid: false, blocks: 0, error: 'Не указан метод обхода (--lua-desync=…).' }
+  }
+  const blocks = tokens.filter((t) => t === '--new').length + 1
+  return { valid: true, blocks }
+}
+
+function buildMockDomainScores(
+  domain: string,
+  pool: ZapretStrategyInfo[],
+  includeUdp: boolean,
+  flags: ScenarioFlags,
+): ZapretProbeScore[] {
+  const isCloudflare = /claude|chatgpt|openai|cloudflare|discord/i.test(domain)
+  const isYoutube = /youtube|youtu\.be|googlevideo/i.test(domain)
+  const isDiscord = /discord/i.test(domain)
+  let hash = 0
+  for (let i = 0; i < domain.length; i += 1) {
+    hash = ((hash << 5) - hash + domain.charCodeAt(i)) | 0
+  }
+  const absHash = Math.abs(hash)
+
+  const results = pool.map((strategy, idx): ZapretProbeScore => {
+    const id = strategy.id
+    if (flags.zapretQueueFail) {
+      return {
+        strategyId: id,
+        strategyName: strategy.name,
+        tier: 4,
+        score: 0,
+        recommended: false,
+        tlsOk: false,
+        body16kStatus: 'failed',
+        udpStatus: includeUdp ? 'timeout' : 'skipped',
+        queueVerified: false,
+        error: 'Очередь NFQUEUE 315 не обслуживается (nfqws2 недоступен)',
+      }
+    }
+
+    // Simulate realistic 16KB ТСПУ stall on one strategy so the 3-stage scorecard clearly differentiates it
+    const stalls16k =
+      (id === 'youtube-2026-fakedsplit' && (isCloudflare || isYoutube))
+      || (id === 'youtube-2026-multisplit' && flags.zapretYtPartial)
+      || (id === 'discord-2026-fake-syndata' && isCloudflare)
+
+    const tlsFailed = id === 'discord-2026-tls-stun' && isYoutube && !isDiscord
+
+    const supportsUdp = strategy.protos.includes('udp')
+    const udpStatus: ZapretProbeScore['udpStatus'] = !includeUdp
+      ? 'skipped'
+      : supportsUdp && !tlsFailed
+        ? 'ok'
+        : 'timeout'
+
+    if (tlsFailed) {
+      return {
+        strategyId: id,
+        strategyName: strategy.name,
+        tier: 4,
+        score: 12,
+        recommended: false,
+        tlsOk: false,
+        body16kStatus: 'failed',
+        udpStatus,
+        queueVerified: true,
+        error: 'TLS ClientHello сброшен (RST от DPI)',
+      }
+    }
+
+    const baseTls = 48 + ((absHash + idx * 19) % 55)
+    if (stalls16k) {
+      return {
+        strategyId: id,
+        strategyName: strategy.name,
+        tier: 3,
+        score: 38,
+        recommended: false,
+        tlsOk: true,
+        tlsHandshakeMs: baseTls,
+        body16kStatus: 'stalled',
+        bodyBytes: 16_384,
+        bodyDownloadMs: 4200,
+        udpStatus,
+        queueVerified: true,
+        error: 'Поток завис после 16 КБ (ТСПУ TCP-window throttle)',
+      }
+    }
+
+    const bonus =
+      (isCloudflare && id === 'cloudflare-16kb-2026' ? 24 : 0)
+      + (isYoutube && id === 'youtube-2026-multisplit' ? 22 : 0)
+      + (isDiscord && id === 'discord-2026-tls-stun' ? 22 : 0)
+      + (id === 'universal-ru-2026' ? 10 : 0)
+      + (!strategy.builtIn ? 12 : 0)
+      + (udpStatus === 'ok' ? 8 : 0)
+
+    const tlsHandshakeMs = Math.max(28, baseTls - Math.round(bonus / 2))
+    const bodyDownloadMs = Math.max(95, 220 + ((absHash + idx * 31) % 140) - bonus * 2)
+    const score = Math.min(99, Math.max(62, 74 + bonus - Math.round((tlsHandshakeMs + bodyDownloadMs) / 45)))
+    return {
+      strategyId: id,
+      strategyName: strategy.name,
+      tier: udpStatus === 'timeout' ? 2 : 1,
+      score,
+      recommended: false,
+      tlsOk: true,
+      tlsHandshakeMs,
+      body16kStatus: 'ok',
+      bodyBytes: 32_768,
+      bodyDownloadMs,
+      udpStatus,
+      queueVerified: true,
+    }
+  })
+
+  results.sort((a, b) => a.tier - b.tier || b.score - a.score)
+  const winner = results.find((r) => r.tlsOk && r.body16kStatus === 'ok')
+  if (winner) winner.recommended = true
+  return results
 }

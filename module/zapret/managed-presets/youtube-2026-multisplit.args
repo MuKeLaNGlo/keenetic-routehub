@@ -1,0 +1,16 @@
+# YouTube 2026: multi-block TLS multisplit+seqovl + QUIC initial fake.
+--lua-init=@/opt/lib/routehub/zapret2/lua/zapret-lib.lua.gz
+--lua-init=@/opt/lib/routehub/zapret2/lua/zapret-antidpi.lua.gz
+--blob=tls_google:@/opt/lib/routehub/zapret2/fake/tls_clienthello_www_google_com.bin
+--blob=quic_google:@/opt/lib/routehub/zapret2/fake/quic_initial_www_google_com.bin
+--filter-tcp=443
+--filter-l7=tls
+--payload=tls_client_hello
+--out-range=-d1
+--lua-desync=multisplit:pos=1,midsld:seqovl=1:seqovl_pattern=tls_google
+--new
+--filter-udp=443
+--filter-l7=quic
+--payload=quic_initial
+--out-range=-n6
+--lua-desync=fake:blob=quic_google:repeats=6

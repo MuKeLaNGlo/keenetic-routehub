@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react'
 import { api } from '@/api'
-import type { Profile, Runtime, Task } from '@/api/contract'
+import type { ExitGroup, Profile, Runtime, Task } from '@/api/contract'
 import { draftStore } from '@/state/draft'
 import { refetch } from '@/state/resource'
 import { waitForTask } from '@/state/wait-for-task'
@@ -56,15 +56,24 @@ async function applyPrimaryProfile(target: Target, workingPrimaryAtStart?: strin
       return fail('Роутер загружает конфигурацию', ['Повторите выбор, когда будет загружена текущая ревизия.'])
     }
     const profile = before.profiles.find(({ id }) => id === target.id)
-    if (!profile) {
+    const group = !profile ? before.exitGroups.find(({ id }) => id === target.id) : undefined
+    if (!profile && !group) {
       void refresh()
-      return fail('Профиль недоступен', ['Используйте профиль из сохранённой конфигурации.'])
+      return fail('Выход недоступен', ['Используйте профиль или группу из сохранённой конфигурации.'])
     }
-    target = { id: profile.id, label: profileLabel(profile) }
-    const reason = profileUnavailable(profile, runtime)
-    if (reason) {
-      void refresh()
-      return fail('Профиль недоступен', [reason])
+    if (profile) {
+      target = { id: profile.id, label: profileLabel(profile) }
+      const reason = profileUnavailable(profile, runtime)
+      if (reason) {
+        void refresh()
+        return fail('Профиль недоступен', [reason])
+      }
+    } else if (group) {
+      target = { id: group.id, label: `Группа · ${group.name}` }
+      if (!group.memberIds.length) {
+        void refresh()
+        return fail('Группа недоступна', ['В группе нет профилей-кандидатов.'])
+      }
     }
     if (before.primaryProfileId === target.id) {
       await refresh()
@@ -123,9 +132,11 @@ function isBusy(state: PrimaryProfileSwitch | null): boolean {
 
 export function usePrimaryProfileSwitch(canWrite: boolean) {
   const state = useSyncExternalStore(subscribe, getSnapshot)
-  function start(profile: Profile): boolean {
+  function start(item: Profile | ExitGroup): boolean {
     if (!canWrite || isBusy(current)) return false
-    const target = { id: profile.id, label: profileLabel(profile) }
+    const target = 'memberIds' in item
+      ? { id: item.id, label: `Группа · ${item.name}` }
+      : { id: item.id, label: profileLabel(item) }
     const workingPrimaryAtStart = draftStore.get()?.working.primaryProfileId
     publish({ target, phase: 'checking' })
     void applyPrimaryProfile(target, workingPrimaryAtStart)

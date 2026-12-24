@@ -1223,6 +1223,7 @@ dependencies = [
  "hex",
  "hickory-proto",
  "ipnet",
+ "libc",
  "mirage-awgtun",
  "routehub-imports",
  "smoltcp",

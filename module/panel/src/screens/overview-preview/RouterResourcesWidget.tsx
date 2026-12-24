@@ -95,7 +95,7 @@ function LiveRouterResources() {
         )}
         <div className="mt-3 grid gap-3 border-t border-border pt-3 sm:grid-cols-2">
           <div>
-            <h3 className="text-[12px] font-medium text-muted-foreground" title="Резидентная память процессов на роутере">Память процессов (RSS)</h3>
+            <h3 className="text-[12px] font-medium text-muted-foreground" title="Резидентная память процессов на роутере">Память процессов</h3>
             <dl className="mt-1 grid gap-1 text-[12px]">
               <div className="flex justify-between gap-2"><dt>RouteHub и веб-панель</dt><dd className="tabular font-medium">{displayBytes(data?.routeHubRss)}</dd></div>
               <div className="flex justify-between gap-2"><dt>Ядро Xray</dt><dd className="tabular font-medium">{displayBytes(data?.xrayRss)}</dd></div>
@@ -128,7 +128,7 @@ function LiveRouterResources() {
           {conntrack && (
             <div className="min-w-0 sm:col-span-2">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-[12px] font-medium text-muted-foreground">Conntrack</h3>
+                <h3 className="text-[12px] font-medium text-muted-foreground">Активные соединения (Conntrack)</h3>
                 <div className="flex items-center gap-2">
                   <span className="tabular text-[11.5px] text-muted-foreground">
                     {conntrack.count.toLocaleString('ru-RU')} / {conntrack.max.toLocaleString('ru-RU')}

@@ -63,9 +63,12 @@ function LiveVpnHistory() {
   const activeSample = hoveredIdx != null ? bars[hoveredIdx] : undefined
   const activeProfileName = useMemo(() => {
     if (!activeSample) return null
-    const found = config?.profiles.find((p) => p.id === activeSample.profileId)
-    return found ? (found.alias ?? found.name) : activeSample.profileId
-  }, [activeSample, config?.profiles])
+    const foundProfile = config?.profiles.find((p) => p.id === activeSample.profileId)
+    if (foundProfile) return foundProfile.alias ?? foundProfile.name
+    const foundGroup = config?.exitGroups.find((g) => g.id === activeSample.profileId)
+    if (foundGroup) return `Группа · ${foundGroup.name}`
+    return activeSample.profileId
+  }, [activeSample, config?.profiles, config?.exitGroups])
 
   const uptimePct = data?.uptime24hPct ?? null
   const uptimeTone = uptimePct == null ? 'muted' : uptimePct >= 99 ? 'ok' : uptimePct >= 95 ? 'warn' : 'bad'
@@ -75,7 +78,7 @@ function LiveVpnHistory() {
     <section className="mt-5" aria-labelledby="preview-vpn-history">
       <div className="mb-1 flex min-h-9 flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <h2 id="preview-vpn-history" className="text-[15px] font-semibold">24ч стабильность VPN</h2>
+          <h2 id="preview-vpn-history" className="text-[15px] font-semibold">Стабильность VPN за 24 ч</h2>
           {uptimePct != null && (
             <StatusBadge tone={uptimeTone} icon={<Activity />} className="tabular h-5 px-2 text-[11px]">
               {uptimePct.toFixed(1)}%
@@ -102,9 +105,14 @@ function LiveVpnHistory() {
           </div>
         ) : (
           <div className="space-y-1.5">
+            <p className="sr-only" tabIndex={0}>
+              История доступности VPN за 24 часа: {uptimePct != null ? `${uptimePct.toFixed(1)}%` : 'нет данных'}
+              {data?.avgLatencyMs != null ? `, средний пинг ${Math.round(data.avgLatencyMs)} мс` : ''}
+              {data ? `, ${data.outages24h === 0 ? 'без сбоев' : count(data.outages24h, ['сбой', 'сбоя', 'сбоев'])}` : ''}.
+            </p>
             <div
-              role="img"
-              aria-label={`История доступности VPN за 24 часа: ${uptimePct != null ? `${uptimePct.toFixed(1)}%` : 'нет данных'}`}
+              role="group"
+              aria-label={`График доступности VPN за 24 часа: ${uptimePct != null ? `${uptimePct.toFixed(1)}%` : 'нет данных'}`}
               className="flex h-12 items-end gap-[2px] border-b border-border/80 pb-0.5"
               onMouseLeave={() => setHoveredIdx(null)}
             >
@@ -121,11 +129,11 @@ function LiveVpnHistory() {
                   <button
                     key={`${sample.at}-${index}`}
                     type="button"
+                    tabIndex={-1}
+                    onClick={() => setHoveredIdx((curr) => (curr === index ? null : index))}
                     onMouseEnter={() => setHoveredIdx(index)}
-                    onFocus={() => setHoveredIdx(index)}
-                    onBlur={() => setHoveredIdx((curr) => (curr === index ? null : curr))}
                     aria-label={`${clockLabel(sample.at)}: ${sample.ok ? `${sample.latencyMs ?? '—'} мс` : 'нет ответа'}`}
-                    className="group flex h-full min-w-0 flex-1 items-end focus-visible:outline-none"
+                    className="group flex h-full min-w-0 flex-1 cursor-pointer items-end focus-visible:outline-none"
                   >
                     <span
                       className={cn(
@@ -154,7 +162,7 @@ function LiveVpnHistory() {
               ) : (
                 <>
                   <span>24 ч назад</span>
-                  <span>Наведите на столбец для подробностей</span>
+                  <span>Наведите или нажмите на столбец</span>
                   <span>Сейчас</span>
                 </>
               )}

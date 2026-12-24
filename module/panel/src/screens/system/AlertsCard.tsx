@@ -24,9 +24,9 @@ const COOLDOWN_OPTIONS = [
 const EVENT_ROWS: { key: keyof AlertEventsSettings; label: string; hint: string }[] = [
   { key: 'vpnDown', label: 'Падение VPN', hint: 'Активный профиль перестал отвечать на проверки.' },
   { key: 'vpnRecovered', label: 'Восстановление VPN', hint: 'Связь через VPN восстановилась после сбоя.' },
-  { key: 'failover', label: 'Переключение Failover', hint: 'Группа выходов переключилась на резервный профиль или вернулась на основной.' },
+  { key: 'failover', label: 'Переключение резервного VPN', hint: 'Группа выходов переключилась на резервный профиль или вернулась на основной.' },
   { key: 'xrayCrash', label: 'Перезапуск Xray', hint: 'Ядро Xray аварийно завершилось и было перезапущено.' },
-  { key: 'conntrackHigh', label: 'Высокий Conntrack', hint: 'Таблица соединений роутера заполнена выше порога.' },
+  { key: 'conntrackHigh', label: 'Много активных соединений', hint: 'Таблица соединений роутера заполнена выше порога.' },
   { key: 'tempHigh', label: 'Перегрев', hint: 'Температура процессора роутера превысила безопасный порог.' },
   { key: 'updateAvailable', label: 'Новые обновления', hint: 'Найдена новая версия RouteHub в выбранном канале.' },
 ]
@@ -210,7 +210,7 @@ export function AlertsCard({ compact = false }: { compact?: boolean }) {
               </StatusBadge>
             </div>
             <p className="text-[12.5px] text-muted-foreground">
-              Отправка оповещений при сбоях VPN, переключении failover, перегреве и переполнении Conntrack.
+              Отправка оповещений при сбоях VPN, переключении резервного профиля, перегреве и большом числе активных соединений.
             </p>
           </div>
           <Switch
@@ -223,8 +223,8 @@ export function AlertsCard({ compact = false }: { compact?: boolean }) {
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
           <div className="min-w-0">
-            <div className="text-[13px] font-medium">Пауза между повторами (cooldown)</div>
-            <div className="text-[12px] text-muted-foreground">Защита от спама одинаковыми событиями.</div>
+            <div className="text-[13px] font-medium">Пауза между повторами</div>
+            <div className="text-[12px] text-muted-foreground">Защита от частых повторных уведомлений.</div>
           </div>
           <SimpleSelect
             aria-label="Пауза между повторами уведомлений"
@@ -239,7 +239,7 @@ export function AlertsCard({ compact = false }: { compact?: boolean }) {
       </Panel>
 
       {/* Channels: Telegram + Webhook */}
-      <div className="grid gap-3 @min-[700px]:grid-cols-2">
+      <div className="grid items-start gap-3 @min-[700px]:grid-cols-2">
         <Panel className="space-y-3 p-4">
           <div className="flex items-center justify-between gap-2">
             <div>
@@ -254,67 +254,71 @@ export function AlertsCard({ compact = false }: { compact?: boolean }) {
             />
           </div>
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <Label htmlFor="alerts-tg-token">Токен бота (Bot Token)</Label>
-              {draft.telegram.botTokenConfigured && !clearBotToken && (
-                <div className="flex items-center gap-1.5">
-                  <StatusBadge tone="ok" className="h-4.5 px-1.5 text-[10.5px]">Токен сохранён</StatusBadge>
+          {draft.telegram.enabled && (
+            <div className="space-y-3 border-t border-border pt-3">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <Label htmlFor="alerts-tg-token">Токен бота (Bot Token)</Label>
+                  {draft.telegram.botTokenConfigured && !clearBotToken && (
+                    <div className="flex items-center gap-1">
+                      <StatusBadge tone="ok" className="h-4.5 px-1.5 text-[10.5px]">Токен сохранён</StatusBadge>
+                      <button
+                        type="button"
+                        disabled={!editable}
+                        onClick={() => { setClearBotToken(true); setBotTokenInput('') }}
+                        title="Очистить сохранённый токен"
+                        aria-label="Очистить сохранённый токен"
+                        className="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-bad disabled:opacity-40"
+                      >
+                        <Trash2 className="size-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
+                  {clearBotToken && (
+                    <StatusBadge tone="warn" className="h-4.5 px-1.5 text-[10.5px]">Будет очищен</StatusBadge>
+                  )}
+                </div>
+                <div className="relative">
+                  <Input
+                    id="alerts-tg-token"
+                    type={showBotToken ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    spellCheck={false}
+                    value={botTokenInput}
+                    disabled={!editable}
+                    placeholder={draft.telegram.botTokenConfigured && !clearBotToken ? 'Токен сохранён' : '123456:ABC-DEF…'}
+                    onChange={(e) => {
+                      setBotTokenInput(e.target.value)
+                      if (clearBotToken) setClearBotToken(false)
+                    }}
+                    className="h-9 pr-10 font-mono text-[12.5px]"
+                  />
                   <button
                     type="button"
                     disabled={!editable}
-                    onClick={() => { setClearBotToken(true); setBotTokenInput('') }}
-                    title="Очистить сохранённый токен"
-                    aria-label="Очистить сохранённый токен"
-                    className="inline-flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-bad disabled:opacity-40"
+                    onClick={() => setShowBotToken((v) => !v)}
+                    aria-label={showBotToken ? 'Скрыть токен' : 'Показать токен'}
+                    className="absolute inset-y-0 right-0.5 my-auto inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
                   >
-                    <Trash2 className="size-3" aria-hidden="true" />
+                    {showBotToken ? <EyeOff className="size-4" aria-hidden="true" /> : <Eye className="size-4" aria-hidden="true" />}
                   </button>
                 </div>
-              )}
-              {clearBotToken && (
-                <StatusBadge tone="warn" className="h-4.5 px-1.5 text-[10.5px]">Будет очищен</StatusBadge>
-              )}
-            </div>
-            <div className="relative">
-              <Input
-                id="alerts-tg-token"
-                type={showBotToken ? 'text' : 'password'}
-                autoComplete="new-password"
-                spellCheck={false}
-                value={botTokenInput}
-                disabled={!editable}
-                placeholder={draft.telegram.botTokenConfigured && !clearBotToken ? 'Токен сохранён' : '123456:ABC-DEF…'}
-                onChange={(e) => {
-                  setBotTokenInput(e.target.value)
-                  if (clearBotToken) setClearBotToken(false)
-                }}
-                className="h-9 pr-9 font-mono text-[12.5px]"
-              />
-              <button
-                type="button"
-                disabled={!editable}
-                onClick={() => setShowBotToken((v) => !v)}
-                aria-label={showBotToken ? 'Скрыть токен' : 'Показать токен'}
-                className="absolute inset-y-0 right-1 my-auto inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:text-foreground"
-              >
-                {showBotToken ? <EyeOff className="size-3.5" aria-hidden="true" /> : <Eye className="size-3.5" aria-hidden="true" />}
-              </button>
-            </div>
-          </div>
+              </div>
 
-          <div className="space-y-1.5">
-            <Label htmlFor="alerts-tg-chat">Chat ID</Label>
-            <Input
-              id="alerts-tg-chat"
-              value={draft.telegram.chatId}
-              disabled={!editable}
-              placeholder="-1001234567890 или 123456789"
-              spellCheck={false}
-              onChange={(e) => update((next) => { next.telegram.chatId = e.target.value })}
-              className="h-9 font-mono text-[12.5px]"
-            />
-          </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="alerts-tg-chat">ID чата (Chat ID)</Label>
+                <Input
+                  id="alerts-tg-chat"
+                  value={draft.telegram.chatId}
+                  disabled={!editable}
+                  placeholder="-1001234567890 или 123456789"
+                  spellCheck={false}
+                  onChange={(e) => update((next) => { next.telegram.chatId = e.target.value })}
+                  className="h-9 font-mono text-[12.5px]"
+                />
+              </div>
+            </div>
+          )}
         </Panel>
 
         <Panel className="space-y-3 p-4">
@@ -331,68 +335,72 @@ export function AlertsCard({ compact = false }: { compact?: boolean }) {
             />
           </div>
 
-          <div className="space-y-1.5">
-            <Label htmlFor="alerts-wh-url">Webhook URL</Label>
-            <Input
-              id="alerts-wh-url"
-              type="url"
-              value={draft.webhook.url}
-              disabled={!editable}
-              placeholder="https://hooks.example.com/routehub"
-              spellCheck={false}
-              onChange={(e) => update((next) => { next.webhook.url = e.target.value })}
-              className="h-9 font-mono text-[12.5px]"
-            />
-          </div>
+          {draft.webhook.enabled && (
+            <div className="space-y-3 border-t border-border pt-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="alerts-wh-url">Адрес Webhook (URL)</Label>
+                <Input
+                  id="alerts-wh-url"
+                  type="url"
+                  value={draft.webhook.url}
+                  disabled={!editable}
+                  placeholder="https://hooks.example.com/routehub"
+                  spellCheck={false}
+                  onChange={(e) => update((next) => { next.webhook.url = e.target.value })}
+                  className="h-9 font-mono text-[12.5px]"
+                />
+              </div>
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <Label htmlFor="alerts-wh-secret">Секрет подписи (опционально)</Label>
-              {draft.webhook.secretConfigured && !clearWebhookSecret && (
-                <div className="flex items-center gap-1.5">
-                  <StatusBadge tone="ok" className="h-4.5 px-1.5 text-[10.5px]">Секрет сохранён</StatusBadge>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <Label htmlFor="alerts-wh-secret">Секрет подписи (опционально)</Label>
+                  {draft.webhook.secretConfigured && !clearWebhookSecret && (
+                    <div className="flex items-center gap-1">
+                      <StatusBadge tone="ok" className="h-4.5 px-1.5 text-[10.5px]">Секрет сохранён</StatusBadge>
+                      <button
+                        type="button"
+                        disabled={!editable}
+                        onClick={() => { setClearWebhookSecret(true); setWebhookSecretInput('') }}
+                        title="Очистить сохранённый секрет"
+                        aria-label="Очистить сохранённый секрет"
+                        className="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-bad disabled:opacity-40"
+                      >
+                        <Trash2 className="size-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
+                  {clearWebhookSecret && (
+                    <StatusBadge tone="warn" className="h-4.5 px-1.5 text-[10.5px]">Будет очищен</StatusBadge>
+                  )}
+                </div>
+                <div className="relative">
+                  <Input
+                    id="alerts-wh-secret"
+                    type={showWebhookSecret ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    spellCheck={false}
+                    value={webhookSecretInput}
+                    disabled={!editable}
+                    placeholder={draft.webhook.secretConfigured && !clearWebhookSecret ? 'Секрет сохранён' : 'Не задан'}
+                    onChange={(e) => {
+                      setWebhookSecretInput(e.target.value)
+                      if (clearWebhookSecret) setClearWebhookSecret(false)
+                    }}
+                    className="h-9 pr-10 font-mono text-[12.5px]"
+                  />
                   <button
                     type="button"
                     disabled={!editable}
-                    onClick={() => { setClearWebhookSecret(true); setWebhookSecretInput('') }}
-                    title="Очистить сохранённый секрет"
-                    aria-label="Очистить сохранённый секрет"
-                    className="inline-flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-bad disabled:opacity-40"
+                    onClick={() => setShowWebhookSecret((v) => !v)}
+                    aria-label={showWebhookSecret ? 'Скрыть секрет' : 'Показать секрет'}
+                    className="absolute inset-y-0 right-0.5 my-auto inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
                   >
-                    <Trash2 className="size-3" aria-hidden="true" />
+                    {showWebhookSecret ? <EyeOff className="size-4" aria-hidden="true" /> : <Eye className="size-4" aria-hidden="true" />}
                   </button>
                 </div>
-              )}
-              {clearWebhookSecret && (
-                <StatusBadge tone="warn" className="h-4.5 px-1.5 text-[10.5px]">Будет очищен</StatusBadge>
-              )}
+              </div>
             </div>
-            <div className="relative">
-              <Input
-                id="alerts-wh-secret"
-                type={showWebhookSecret ? 'text' : 'password'}
-                autoComplete="new-password"
-                spellCheck={false}
-                value={webhookSecretInput}
-                disabled={!editable}
-                placeholder={draft.webhook.secretConfigured && !clearWebhookSecret ? 'Секрет сохранён' : 'Не задан'}
-                onChange={(e) => {
-                  setWebhookSecretInput(e.target.value)
-                  if (clearWebhookSecret) setClearWebhookSecret(false)
-                }}
-                className="h-9 pr-9 font-mono text-[12.5px]"
-              />
-              <button
-                type="button"
-                disabled={!editable}
-                onClick={() => setShowWebhookSecret((v) => !v)}
-                aria-label={showWebhookSecret ? 'Скрыть секрет' : 'Показать секрет'}
-                className="absolute inset-y-0 right-1 my-auto inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:text-foreground"
-              >
-                {showWebhookSecret ? <EyeOff className="size-3.5" aria-hidden="true" /> : <Eye className="size-3.5" aria-hidden="true" />}
-              </button>
-            </div>
-          </div>
+          )}
         </Panel>
       </div>
 
@@ -433,12 +441,15 @@ export function AlertsCard({ compact = false }: { compact?: boolean }) {
           <WriteButton
             variant="outline"
             disabled={busy || dirty}
-            reason={dirty ? 'Сначала сохраните настройки уведомлений' : undefined}
+            reason={dirty ? 'Сохраните изменения перед тестом' : undefined}
             onClick={() => void handleTest()}
           >
             {testing ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Send aria-hidden="true" />}
             {testing ? 'Отправляем тест…' : 'Отправить тест'}
           </WriteButton>
+        )}
+        {dirty && api.testAlertSettings && (
+          <span className="text-[12px] text-muted-foreground">Сохраните изменения перед тестом</span>
         )}
         {!canWrite && <ReadOnlyHint className="sm:ml-auto" />}
       </div>

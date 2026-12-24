@@ -1,10 +1,11 @@
-# Discord TLS and QUIC, variant 2. RouteHub restricts the hostlist.
---lua-init=@/opt/lib/routehub/zapret2/lua/zapret-lib.lua
---lua-init=@/opt/lib/routehub/zapret2/lua/zapret-antidpi.lua
+# Discord TLS and QUIC, variant 2 (2026 hostfakesplit). RouteHub restricts the hostlist.
+--lua-init=@/opt/lib/routehub/zapret2/lua/zapret-lib.lua.gz
+--lua-init=@/opt/lib/routehub/zapret2/lua/zapret-antidpi.lua.gz
+--blob=quic_vk:@/opt/lib/routehub/zapret2/fake/quic_initial_vk_com.bin
 --filter-tcp=443
 --filter-udp=443
 --filter-l7=tls,quic
 --payload=tls_client_hello
---lua-desync=multidisorder:pos=1,midsld
+--lua-desync=hostfakesplit:host=vk.com:midhost=midsld:tcp_md5
 --payload=quic_initial
---lua-desync=fake:blob=fake_default_quic:repeats=2
+--lua-desync=fake:blob=quic_vk:repeats=6

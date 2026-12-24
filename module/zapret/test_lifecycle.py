@@ -19,13 +19,22 @@ import sys
 family = Path(sys.argv[0]).name
 root = Path(os.environ["TEST_ROOT"])
 db = root / family
-table = json.loads(db.read_text()) if db.exists() else {"OUTPUT": [["-j", "ACCEPT"]]}
+table = json.loads(db.read_text()) if db.exists() else {"OUTPUT": [["-j", "ACCEPT"]], "INPUT": [["-j", "ACCEPT"]]}
 assert sys.argv[1:4] == ["-w", "-t", "mangle"]
 op, chain, *rule = sys.argv[4:]
 if op == "-n":
-    assert sys.argv[5:10] == ["-v", "-x", "--line-numbers", "-L", "RH_ZAPRET_OUT"]
-    assert ["-j", "NFQUEUE"] == table["RH_ZAPRET_OUT"][0][-4:-2]
-    print("1 0 0 NFQUEUE")
+    assert sys.argv[5:9] == ["-v", "-x", "--line-numbers", "-L"]
+    target_chain = sys.argv[9]
+    if target_chain == "RH_ZAPRET_OUT":
+        assert ["-j", "NFQUEUE"] == table["RH_ZAPRET_OUT"][0][-4:-2]
+        print("1 0 0 NFQUEUE")
+    elif target_chain == "OUTPUT":
+        for idx, r in enumerate(table["OUTPUT"], 1):
+            if "-j" in r and r[r.index("-j") + 1] == "NFQUEUE":
+                proto = r[r.index("-p") + 1] if "-p" in r else "all"
+                q = r[r.index("--queue-num") + 1]
+                mark = r[r.index("--mark") + 1]
+                print(f"{idx} 2 120 NFQUEUE {proto} -- * * 0.0.0.0/0 0.0.0.0/0 mark match {mark} NFQUEUE num {q}")
     sys.exit(0)
 if op == "-S":
     if chain in table:
@@ -134,11 +143,11 @@ class ZapretLifecycle(unittest.TestCase):
 
     def rules(self, family):
         p = self.root / family
-        return json.loads(p.read_text()) if p.exists() else {"OUTPUT": [["-j", "ACCEPT"]]}
+        return json.loads(p.read_text()) if p.exists() else {"OUTPUT": [["-j", "ACCEPT"]], "INPUT": [["-j", "ACCEPT"]]}
 
     def assert_cleanup(self):
-        self.assertEqual(self.rules("iptables"), {"OUTPUT": [["-j", "ACCEPT"]]})
-        self.assertEqual(self.rules("ip6tables"), {"OUTPUT": [["-j", "ACCEPT"]]})
+        self.assertEqual(self.rules("iptables"), {"OUTPUT": [["-j", "ACCEPT"]], "INPUT": [["-j", "ACCEPT"]]})
+        self.assertEqual(self.rules("ip6tables"), {"OUTPUT": [["-j", "ACCEPT"]], "INPUT": [["-j", "ACCEPT"]]})
         self.assertEqual(self.queue.read_text(), "")
         self.assertFalse((self.run / "child").exists())
 
@@ -161,14 +170,17 @@ class ZapretLifecycle(unittest.TestCase):
             rules = self.rules(family)
             self.assertEqual(len(rules["OUTPUT"]), 2)
             self.assertEqual(rules["OUTPUT"][1], ["-m", "mark", "--mark", "0x51000/0xff000", "-j", CHAIN])
-            self.assertEqual(len(rules[CHAIN]), 4 if family == "iptables" else 3)
-            for rule in rules[CHAIN]:
+            nfq_rules = [r for r in rules[CHAIN] if "NFQUEUE" in r]
+            self.assertEqual(len(nfq_rules), 4 if family == "iptables" else 3)
+            for rule in nfq_rules:
                 if "0x100000/0x100000" in rule:
                     self.assertNotIn("--queue-bypass", rule)
                 else:
                     self.assertIn("--queue-bypass", rule)
                 self.assertIn("0x40000000/0x40000000", rule)
                 self.assertIn("1:15", rule)
+            self.assertIn(["-j", "CONNMARK", "--save-mark", "--nfmask", "0xff000", "--ctmask", "0xff000"], rules[CHAIN])
+            self.assertIn("RH_ZAPRET_IN", rules)
 
         self.assertEqual(self.call("diagnostic"), "running queue=314 packets=0")
         (self.root / "ip6tables").unlink()
@@ -246,12 +258,13 @@ class ZapretLifecycle(unittest.TestCase):
         for family in ("iptables", "ip6tables"):
             rules = self.rules(family)
             self.assertEqual(rules["OUTPUT"][-1], ["-m", "mark", "--mark", "0x51000/0xff000", "-j", CHAIN])
-            self.assertEqual(len(rules[CHAIN]), 3 if family == "iptables" else 2)
+            self.assertEqual(len(rules[CHAIN]), 5 if family == "iptables" else 4)
+            voice_rules = [r for r in rules[CHAIN] if "--dports" in r]
+            self.assertEqual(len(voice_rules), 1)
+            self.assertIn("50000:50100", voice_rules[0])
             for rule in rules[CHAIN]:
                 self.assertIn("--limit", rule)
-                self.assertIn("443", rule)
                 self.assertNotIn("connbytes", rule)
-                self.assertNotIn("--dports", rule)
                 diag = "0x100000/0x100000" in rule
                 self.assertEqual("--queue-bypass" in rule, not diag)
 

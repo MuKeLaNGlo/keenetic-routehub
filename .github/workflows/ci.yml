@@ -40,7 +40,7 @@ jobs:
           cargo test --locked --manifest-path crates/native-awg/Cargo.toml --lib
       - name: Shell and packaging script checks
         run: |
-          python3 -m py_compile module/packaging/build_ipk.py
+          python3 -m py_compile module/packaging/fetch_zapret2.py module/packaging/build_ipk.py
           for script in \
             module/packaging/S98routehub \
             module/packaging/S98routehub-internal \
@@ -57,9 +57,17 @@ jobs:
             module/dns/61-routehub-dns.sh \
             module/zapret/routehub-zapret \
             module/zapret/90-routehub-zapret \
+            module/tests/tproxy_lifecycle.sh \
+            module/tests/redirect_tcp_noquic.sh \
             module-rust/tools/build-arm64.sh; do
             sh -n "$script"
           done
           if [ -f module/packaging/routehub-update-helper ]; then
             sh -n module/packaging/routehub-update-helper
           fi
+          shellcheck -s sh \
+            module/redirect/routehub-transparent \
+            module/zapret/routehub-zapret \
+            module/packaging/routehub-update-helper
+          sh module/tests/tproxy_lifecycle.sh
+          sh module/tests/redirect_tcp_noquic.sh

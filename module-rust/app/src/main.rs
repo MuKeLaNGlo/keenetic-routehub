@@ -11,6 +11,7 @@ mod geo_cache;
 mod hit_log;
 mod imports_api;
 mod lan;
+mod lan_mode_api;
 mod managed_awg;
 mod runtime;
 mod runtime_dir;
@@ -26,6 +27,8 @@ mod upstream_http;
 mod vpn_health;
 mod xray;
 mod zapret;
+mod zapret_api;
+mod zapret_strategies;
 
 use anyhow::{Context, Result, bail, ensure};
 use config::Plan;
