@@ -27,9 +27,19 @@ const TRAFFIC_WINDOW: Duration = Duration::from_secs(3600);
 const TRAFFIC_LIMIT: usize = 721;
 const CONNTRACK_ALERT_PCT: f64 = 85.0;
 const TEMP_ALERT_C: f64 = 80.0;
+const DISK_LOW_ABS_BYTES: u64 = 12 * 1024 * 1024;
+const DISK_LOW_REL_CAP_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(crate) fn is_disk_low(cap: &Capacity) -> bool {
+    cap.available < DISK_LOW_ABS_BYTES
+        || (cap.total > 0
+            && cap.available.saturating_mul(10) < cap.total
+            && cap.available < DISK_LOW_REL_CAP_BYTES)
+}
 
 pub struct Telemetry {
     data_dir: PathBuf,
+    install_root: PathBuf,
     xray_pid: AtomicU32,
     resources: Mutex<Option<ResourceSnapshot>>,
     traffic: Mutex<TrafficState>,
@@ -38,8 +48,11 @@ pub struct Telemetry {
 
 impl Telemetry {
     pub fn with_alerts(data_dir: PathBuf, alerts: Option<Arc<AlertDispatcher>>) -> Self {
+        let install_root =
+            crate::updater::detect_install_root_path(&data_dir).unwrap_or_else(|| data_dir.clone());
         Self {
             data_dir,
+            install_root,
             xray_pid: AtomicU32::new(0),
             resources: Mutex::new(None),
             traffic: Mutex::new(TrafficState::default()),
@@ -105,6 +118,11 @@ impl Telemetry {
         let (ram, shared_ram) =
             ram_capacity(&fs::read_to_string("/proc/meminfo").unwrap_or_default());
         let disk = disk(&self.data_dir);
+        let install_disk = if self.install_root == self.data_dir {
+            disk.clone()
+        } else {
+            crate::storage::disk(&self.install_root)
+        };
         let route_hub_rss = process_rss(Path::new("/proc/self/status"));
         let pid = self.xray_pid.load(Ordering::Relaxed);
         let xray_rss = (pid > 0)
@@ -130,6 +148,20 @@ impl Telemetry {
                     AlertKind::TempHigh,
                     format!("Высокая температура роутера ({temp:.1} °C)"),
                     "Проверьте охлаждение и нагрузку на процессор.",
+                );
+            }
+            if let Some(cap) = &install_disk
+                && is_disk_low(cap)
+            {
+                let avail_mib = cap.available as f64 / (1024.0 * 1024.0);
+                let total_mib = cap.total as f64 / (1024.0 * 1024.0);
+                dispatcher.notify(
+                    AlertKind::DiskLow,
+                    format!("Мало свободного места на диске ({avail_mib:.1} МиБ)"),
+                    format!(
+                        "Доступно {avail_mib:.1} МиБ из {total_mib:.1} МиБ ({}). Очистите хранилище в разделе «Система».",
+                        self.install_root.display()
+                    ),
                 );
             }
         }
@@ -542,5 +574,40 @@ mod tests {
         fs::write(thermal.join("thermal_zone0/temp"), "54320\n").unwrap();
         fs::write(thermal.join("thermal_zone1/temp"), "61850\n").unwrap();
         assert_eq!(read_temperature_from(&thermal), Some(61.9));
+    }
+
+    #[test]
+    fn disk_low_threshold_triggers_on_absolute_or_relative_low_space() {
+        let mib = 1024 * 1024;
+        // Below 12 MiB triggers regardless of total size
+        assert!(is_disk_low(&Capacity {
+            used: 8 * mib,
+            total: 20 * mib,
+            available: 11 * mib,
+        }));
+        // Exactly 12 MiB on 20 MiB (>10% free) does NOT trigger
+        assert!(!is_disk_low(&Capacity {
+            used: 8 * mib,
+            total: 20 * mib,
+            available: 12 * mib,
+        }));
+        // <10% free AND <64 MiB triggers (e.g. 50 MiB of 600 MiB = 8.3%)
+        assert!(is_disk_low(&Capacity {
+            used: 550 * mib,
+            total: 600 * mib,
+            available: 50 * mib,
+        }));
+        // <10% free BUT >=64 MiB does NOT trigger (e.g. 64 MiB of 1000 MiB)
+        assert!(!is_disk_low(&Capacity {
+            used: 936 * mib,
+            total: 1000 * mib,
+            available: 64 * mib,
+        }));
+        // >=10% free AND <64 MiB (>=12 MiB) does NOT trigger (e.g. 20 MiB of 200 MiB = 10%)
+        assert!(!is_disk_low(&Capacity {
+            used: 180 * mib,
+            total: 200 * mib,
+            available: 20 * mib,
+        }));
     }
 }

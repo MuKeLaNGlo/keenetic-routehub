@@ -87,9 +87,11 @@ function LiveVpnHistory() {
         </div>
         {data && (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-muted-foreground">
-            <span className="tabular">
+            <span
+              className="tabular"
+              title={data.p95LatencyMs != null ? `95-й перцентиль (P95): ${Math.round(data.p95LatencyMs)} мс` : undefined}
+            >
               Пинг: <strong className="font-medium text-foreground">{data.avgLatencyMs != null ? `${Math.round(data.avgLatencyMs)} мс` : '—'}</strong>
-              {data.p95LatencyMs != null && <> · P95 {Math.round(data.p95LatencyMs)} мс</>}
             </span>
             <StatusBadge tone={outagesTone} className="tabular h-5 px-2 text-[10.5px]">
               {data.outages24h === 0 ? 'Без сбоев' : count(data.outages24h, ['сбой', 'сбоя', 'сбоев'])}

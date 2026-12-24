@@ -122,9 +122,9 @@ export default function ProfilesTab({ compact = false }: { compact?: boolean }) 
         actions={compact ? undefined : selectionActions}
       >
         <div className={cn('mb-3 flex flex-col gap-2 sm:flex-row sm:items-center', compact && 'sm:flex-wrap')}>
-          <div className="relative sm:w-72">
+          <div className="relative min-w-[11rem] sm:flex-1 sm:max-w-72">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder={compact ? 'Имя или протокол' : 'Имя, протокол, транспорт, группа'} className={cn('pl-8', compact && 'h-9 bg-card')} aria-label="Поиск профилей" />
+            <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder={compact ? 'Поиск по имени или протоколу' : 'Имя, протокол, транспорт, группа'} className={cn('pl-8', compact && 'h-9 bg-card')} aria-label="Поиск профилей" />
           </div>
           <div className={compact ? 'min-w-0' : '-mx-4 overflow-x-auto px-4 sm:mx-0 sm:px-0'}>
             <Segmented
@@ -134,7 +134,7 @@ export default function ProfilesTab({ compact = false }: { compact?: boolean }) 
                 if (linkedSub && v !== 'subscription') setQuery({ sub: null })
               }}
               options={[
-                { value: 'all', label: 'Все' },
+                { value: 'all', label: `Все${compact ? ` · ${visibleProfiles.length}` : ''}` },
                 { value: 'subscription', label: 'По подписке', disabled: !config.subscriptions.length },
                 { value: 'problems', label: `Проблемы${problemCount ? ` · ${problemCount}` : ''}` },
               ]}
@@ -154,14 +154,8 @@ export default function ProfilesTab({ compact = false }: { compact?: boolean }) 
               aria-label="Подписка профилей"
             />
           )}
+          {compact && <div className="sm:ml-auto">{selectionActions}</div>}
         </div>
-
-        {compact && (
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-            <span className="text-xs text-muted-foreground">{count(list.length, ['профиль', 'профиля', 'профилей'])}</span>
-            {selectionActions}
-          </div>
-        )}
 
         {missingRefs.length > 0 && (
           <Notice tone="warn" title="Есть ссылки на профили, исчезнувшие из подписки" className="mb-3">
@@ -267,8 +261,11 @@ function ProfileRow({ profile: p, groups, canProbe, onProbe, onOpen, compact }: 
           <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
             <span className="min-w-0 text-[13px] font-medium [overflow-wrap:anywhere]">{profileLabel(p)}</span>
             {p.xrayGroup && <StatusBadge tone="info">Авто{p.groupSize ? ` · ${p.groupSize}` : ''}</StatusBadge>}
-            {primarySaved && <StatusBadge tone="ok">Основной</StatusBadge>}
-            {activeInPrimaryGroup && primaryGroup && <StatusBadge tone="ok">Активен · {primaryGroup.name}</StatusBadge>}
+            {primarySaved ? (
+              <StatusBadge tone="ok">Основной</StatusBadge>
+            ) : activeInPrimaryGroup && primaryGroup ? (
+              <StatusBadge tone="ok">Активен · {primaryGroup.name}</StatusBadge>
+            ) : null}
             {isPrimary && !primarySaved && <StatusBadge tone="draft">Основной в черновике</StatusBadge>}
             {paused && <StatusBadge tone="warn" icon={<PauseCircle />}>Пауза{pauseCountdown ? ` · ${pauseCountdown}` : ''}</StatusBadge>}
             {!paused && disabledProfile && <StatusBadge tone="muted" icon={<PauseCircle />}>На паузе</StatusBadge>}
@@ -276,9 +273,6 @@ function ProfileRow({ profile: p, groups, canProbe, onProbe, onOpen, compact }: 
           </span>
           <span className="block text-[11.5px] text-muted-foreground [overflow-wrap:anywhere]">
             {profileFormatSummary(p)}
-            {p.protocol === 'awg' && p.adapter.engine === 'awg-routehub' && (p.awgMtu != null || p.awgKeepaliveSec != null) && (
-              <> · {[p.awgMtu != null ? `MTU ${p.awgMtu}` : null, p.awgKeepaliveSec != null ? `Keepalive ${p.awgKeepaliveSec} с` : null].filter(Boolean).join(', ')}</>
-            )}
           </span>
         </span>
         <span className="shrink-0 text-[12px]" title={probe.note}><ProbeBadge probe={probe} compact /></span>

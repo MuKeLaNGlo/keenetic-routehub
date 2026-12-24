@@ -42,7 +42,7 @@ const ZAPRET_DOMAINS: Record<ZapretServiceId, string[]> = {
 const PROTECTED: { test: (t: string) => boolean; why: string }[] = [
   { test: (t) => t === 'my.keenetic.net' || t === '192.168.1.1', why: 'Управление роутером' },
   { test: (t) => t.endsWith('.local') || t.endsWith('.lan') || t.endsWith('.home.arpa'), why: 'Локальное имя — обслуживает штатный резолвер' },
-  { test: (t) => /\.in-addr\.arpa$/.test(t), why: 'Обратный запрос к частному адресу' },
+  { test: (t) => t.endsWith('.in-addr.arpa'), why: 'Обратный запрос к частному адресу' },
 ]
 
 export const isIp = (s: string) => /^\d{1,3}(\.\d{1,3}){3}$/.test(s) || s.includes(':')

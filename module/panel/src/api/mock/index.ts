@@ -36,6 +36,8 @@ import type {
   ProfileImportCandidate,
   ProfilePauseResponse,
   ProfilePauseUpdate,
+  QuickDomainRuleRequest,
+  QuickDomainRuleResponse,
   Revision,
   RouteHubApi,
   RouterResources,
@@ -378,6 +380,15 @@ export class MockRouteHub implements RouteHubApi {
           v4udp: { state: 'verified', note: 'Активен прозрачный перехват UDP (QUIC, Discord, WebRTC) через TPROXY' },
         },
       }
+      caps.gameRouting = {
+        ...caps.gameRouting,
+        udpRouteAtOpen: { available: true },
+      }
+    } else {
+      caps.gameRouting = {
+        ...caps.gameRouting,
+        udpRouteAtOpen: { available: false, reason: 'Включите гибридный TPROXY в разделе «Сети» для маршрутизации UDP-игр.' },
+      }
     }
     return caps
   }
@@ -420,7 +431,8 @@ export class MockRouteHub implements RouteHubApi {
   }
   async getAlertSettings(): Promise<AlertSettings> {
     await this.latency(60, 140)
-    const alerts = this.s.alerts ?? seedAlertSettings()
+    const defaults = seedAlertSettings()
+    const alerts = this.s.alerts ?? defaults
     return clone({
       ...alerts,
       telegram: {
@@ -432,6 +444,10 @@ export class MockRouteHub implements RouteHubApi {
         enabled: alerts.webhook.enabled,
         url: alerts.webhook.url,
         secretConfigured: alerts.webhook.secretConfigured,
+      },
+      events: {
+        ...defaults.events,
+        ...alerts.events,
       },
     })
   }
@@ -465,6 +481,8 @@ export class MockRouteHub implements RouteHubApi {
         xrayCrash: Boolean(patch.events.xrayCrash),
         conntrackHigh: Boolean(patch.events.conntrackHigh),
         tempHigh: Boolean(patch.events.tempHigh),
+        diskLow: Boolean(patch.events.diskLow),
+        geoUpdateFailed: Boolean(patch.events.geoUpdateFailed),
         updateAvailable: Boolean(patch.events.updateAvailable),
       },
     }
@@ -649,7 +667,7 @@ export class MockRouteHub implements RouteHubApi {
         if (params?.onlyBlocked && entry.outcome !== 'blocked') return false
         if (client && entry.client.toLowerCase() !== client) return false
         if (needle) {
-          const hay = `${entry.domain} ${entry.client} ${entry.answer ?? ''} ${entry.upstream ?? ''} ${entry.qtype}`.toLowerCase()
+          const hay = `${entry.domain} ${entry.client} ${entry.deviceName ?? ''} ${entry.answer ?? ''} ${entry.upstream ?? ''} ${entry.qtype} ${entry.matchedRuleName ?? ''}`.toLowerCase()
           if (!hay.includes(needle)) return false
         }
         return true
@@ -686,7 +704,7 @@ export class MockRouteHub implements RouteHubApi {
           if (!matchesDevice) return false
         }
         if (search) {
-          const hay = `${entry.domain} ${entry.clientIp} ${entry.deviceName ?? ''} ${entry.outboundTag} ${entry.matchedRuleName ?? ''}`.toLowerCase()
+          const hay = `${entry.domain} ${entry.resolvedDomain ?? ''} ${entry.clientIp} ${entry.deviceName ?? ''} ${entry.outboundTag} ${entry.matchedRuleName ?? ''}`.toLowerCase()
           if (!hay.includes(search)) return false
         }
         return true
@@ -705,6 +723,83 @@ export class MockRouteHub implements RouteHubApi {
     this.s.hitLog = []
     this.save()
     return { cleared }
+  }
+  async quickDomainRule(req: QuickDomainRuleRequest): Promise<QuickDomainRuleResponse> {
+    await this.latency(120, 240)
+    this.requireWrite()
+    const domain = req.domain.trim().replace(/^\*\./, '').replace(/\.$/, '').toLowerCase()
+    if (!domain || !domain.includes('.')) {
+      throw new Error('Укажите корректный домен для быстрого правила.')
+    }
+    const next = clone(this.s.config)
+    const targetPolicy = next.policies.find((p) => p.kind === 'global') ?? next.policies[0]
+    if (!targetPolicy) throw new Error('Общая политика не найдена.')
+
+    if (req.action === 'zapret') {
+      const runtime = overlayRuntime(this.s.runtime, this.s.flags, next)
+      const zapretActive =
+        next.zapret.some((z) => z.enabled) &&
+        runtime.services.zapret.state !== 'stopped' &&
+        runtime.services.zapret.state !== 'failed'
+      if (!zapretActive) {
+        throw new Error('Zapret не активен: включите сервис YouTube или Discord перед добавлением правила')
+      }
+    }
+
+    const uplinkId = 'isp-main'
+    const actionLabelMap: Record<QuickDomainRuleRequest['action'], string> = {
+      vpn: 'VPN',
+      direct: 'напрямую',
+      zapret: 'Zapret',
+      block: 'блок',
+    }
+    const ruleAction = req.action === 'vpn'
+      ? { kind: 'vpn' as const, target: { type: 'primary' as const } }
+      : req.action === 'direct'
+        ? { kind: 'direct' as const, uplinkId }
+        : req.action === 'zapret'
+          ? { kind: 'zapret' as const, strategyId: next.zapret[0]?.strategyId ?? 'youtube-2026-multisplit', exit: 'direct' as const }
+          : { kind: 'block' as const }
+    const ruleName = `${domain} → ${actionLabelMap[req.action]}`
+
+    // Remove any existing conflicting quick rule for the same domain before prepending
+    targetPolicy.rules = targetPolicy.rules.filter(
+      (r) => !r.matches.some((m) => (m.type === 'suffix' || m.type === 'domain') && m.value.toLowerCase() === domain),
+    )
+    targetPolicy.rules.unshift({
+      id: uid('qrule'),
+      name: ruleName,
+      matches: [{ type: 'suffix', value: domain }],
+      families: ['v4', 'v6'],
+      protos: ['tcp', 'udp'],
+      action: ruleAction,
+      enabled: true,
+      source: { type: 'manual', label: 'Быстрое правило', at: new Date().toISOString() },
+    })
+
+    // Update mock hit-log & dns-log entries for immediate visual feedback
+    for (const entry of this.s.hitLog) {
+      if (entry.domain.toLowerCase() === domain || entry.resolvedDomain?.toLowerCase() === domain) {
+        entry.action = req.action
+        entry.matchedRuleName = ruleName
+      }
+    }
+    for (const entry of this.s.dnsLog) {
+      if (entry.domain.toLowerCase() === domain) {
+        entry.routeAction = req.action
+        entry.matchedRuleName = ruleName
+      }
+    }
+
+    this.commit(next, 'Быстрое правило', ruleName, 'ok', true)
+    return {
+      ok: true,
+      domain,
+      action: req.action,
+      ruleName,
+      hotReloaded: true,
+      revision: this.s.config.revision,
+    }
   }
   async updateAwgParams(profileId: string, params: AwgParamsUpdate): Promise<AwgParamsResponse> {
     await this.latency(140, 260)
@@ -972,9 +1067,28 @@ export class MockRouteHub implements RouteHubApi {
         unchanged += 1
       } else {
         updated += 1
+        const prevVersion = item.version
+        const prevTotal = item.tags || (item.kind === 'geosite' ? 1400 : 245)
+        const added = item.kind === 'geosite' ? 18 : 6
+        const removed = item.kind === 'geosite' ? 4 : 2
+        const total = Math.max(0, prevTotal + added - removed)
         item.status = 'ready'
         item.version = today
+        item.tags = total
         item.updatedAt = nowIso
+        item.lastDiff = { added, removed, total, prevTotal }
+        item.history = [
+          {
+            at: nowIso,
+            fromVersion: prevVersion && prevVersion !== '—' ? prevVersion : undefined,
+            toVersion: today,
+            added,
+            removed,
+            total,
+            outcome: 'applied' as const,
+          },
+          ...(item.history ?? []),
+        ].slice(0, 10)
         if (!item.sizeBytes || item.sizeBytes <= 0) {
           item.sizeBytes = item.kind === 'geosite' ? 2_293_760 : 5_242_880
           item.sizeKb = Math.round(item.sizeBytes / 1024)
@@ -2669,7 +2783,7 @@ function stepItems(task: Task, items: { id: string; label: string; proto: string
     const st = task.steps[i]
     const ms = st?.detail?.match(/^(\d+) мс/)
     const state: ServiceCheckItem['state'] =
-      st?.state === 'done' ? 'ok' : st?.state === 'error' ? 'fail' : st?.state === 'skipped' ? (/^Недоступно/.test(st.detail ?? '') ? 'unavailable' : 'untested') : 'interrupted'
+      st?.state === 'done' ? 'ok' : st?.state === 'error' ? 'fail' : st?.state === 'skipped' ? ((st.detail ?? '').startsWith('Недоступно') ? 'unavailable' : 'untested') : 'interrupted'
     return { ...it, state, ms: ms ? Number(ms[1]) : undefined, detail: st?.detail }
   })
 }

@@ -126,12 +126,10 @@ export function AutostartTab({ compact = false }: { compact?: boolean }) {
 
   if (compact) {
     return (
-      <div className="space-y-3.5">
+      <div className="space-y-4">
         {!can && <ReadOnlyHint />}
-        <div className="grid items-start gap-3.5 @min-[620px]:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]">
-          <Section title="Службы при загрузке" className="mb-0 md:mb-0">{services}</Section>
-          <Section title="Политика до готовности VPN" className="mb-0 md:mb-0">{policies}</Section>
-        </div>
+        <Section title="Службы при загрузке" className="mb-0 md:mb-0">{services}</Section>
+        <Section title="Политика до готовности VPN" className="mb-0 md:mb-0">{policies}</Section>
         <details className="rounded-xl border border-border bg-card px-3.5">
           <summary className="min-h-10 cursor-pointer rounded py-2.5 text-[13px] font-medium focus-visible:outline-2 focus-visible:outline-ring">Порядок запуска</summary>
           <div className="pb-3.5"><StartupDetails autostart={a} /></div>
@@ -209,62 +207,60 @@ function RouterAutostart({ autostart: a, profiles, can, set, check }: {
   }
 
   return (
-    <div className="space-y-3.5">
+    <div className="space-y-4">
       <ReadOnlyHint />
-      <div className="grid items-start gap-3.5 @min-[620px]:grid-cols-2">
-        <Section title="Службы при загрузке" className="mb-0 md:mb-0">
-          <div className="divide-y overflow-hidden rounded-xl ring-1 ring-border">
-            <Row title="VPN" hint="Используется для правил с основным профилем.">
-              <SavingSwitch checked={a.vpn} disabled={!can || busy} aria-label="Запускать VPN при загрузке" onSave={(value) => set('VPN', (current) => { current.vpn = value })} />
-            </Row>
-            <div className="bg-card px-3.5 py-3">
-              <span className="mb-1.5 block text-[13.5px] font-medium">Профиль при запуске</span>
-              <SimpleSelect
-                aria-label="Профиль для автозапуска"
-                className="w-full"
-                disabled={!can || !a.vpn || busy}
-                value={a.profileId ?? ''}
-                options={[
-                  { value: '', label: 'Последний использованный профиль' },
-                  ...profiles
-                    .filter((p) => p.lifecycle !== 'missing-upstream' || p.id === a.profileId)
-                    .map((p) => ({
-                      value: p.id,
-                      label: p.lifecycle === 'missing-upstream' ? `${p.alias || p.name} (исчез из подписки)` : (p.alias || p.name),
-                    })),
-                ]}
-                onChange={(profileId) => void set('профиль для запуска', (current) => { current.profileId = profileId })}
-              />
-            </div>
-            {([['zapretYouTube', 'YouTube'], ['zapretDiscord', 'Discord']] as const).map(([field, service]) => (
-              <Row key={field} title={`Zapret для ${service}`}>
-                <SavingSwitch
-                  checked={a[field] === true}
-                  disabled={!can || busy}
-                  aria-label={`Запускать Zapret для ${service} при загрузке`}
-                  onSave={(value) => set(`Zapret для ${service}`, (current) => {
-                    current[field] = value
-                    current.zapret = !!(current.zapretYouTube || current.zapretDiscord)
-                  })}
-                />
-              </Row>
-            ))}
+      <Section title="Службы при загрузке" className="mb-0 md:mb-0">
+        <div className="divide-y overflow-hidden rounded-xl ring-1 ring-border">
+          <Row title="VPN" hint="Используется для правил с основным профилем.">
+            <SavingSwitch checked={a.vpn} disabled={!can || busy} aria-label="Запускать VPN при загрузке" onSave={(value) => set('VPN', (current) => { current.vpn = value })} />
+          </Row>
+          <div className="bg-card px-3.5 py-3">
+            <span className="mb-1.5 block text-[13.5px] font-medium">Профиль при запуске</span>
+            <SimpleSelect
+              aria-label="Профиль для автозапуска"
+              className="w-full"
+              disabled={!can || !a.vpn || busy}
+              value={a.profileId ?? ''}
+              options={[
+                { value: '', label: 'Последний использованный профиль' },
+                ...profiles
+                  .filter((p) => p.lifecycle !== 'missing-upstream' || p.id === a.profileId)
+                  .map((p) => ({
+                    value: p.id,
+                    label: p.lifecycle === 'missing-upstream' ? `${p.alias || p.name} (исчез из подписки)` : (p.alias || p.name),
+                  })),
+              ]}
+              onChange={(profileId) => void set('профиль для запуска', (current) => { current.profileId = profileId })}
+            />
           </div>
-        </Section>
-        <Section title="Проверка автозапуска" className="mb-0 md:mb-0">
-          <Panel className="space-y-3 p-3.5">
-            <p className="text-[12.5px] text-muted-foreground">Проверяет сохранённые параметры профиля и готовность настроенных стратегий Zapret.</p>
-            <WriteButton variant="outline" disabled={!can || busy} onClick={() => void test()}>{busy ? 'Проверяем…' : 'Проверить настройки'}</WriteButton>
-            {current?.error && <Notice tone="bad" title="Проверка не выполнена">{current.error}</Notice>}
-            {current?.checks && <ul className="space-y-1" aria-live="polite">{current.checks.map((item) => (
-              <li key={item.id} className="flex flex-wrap items-start gap-1.5 text-[12.5px]">
-                <StatusBadge tone={item.status === 'ready' ? 'ok' : item.status === 'disabled' ? 'muted' : 'warn'}>{bootCheckLabels[item.id] || item.id}</StatusBadge>
-                <span className="min-w-0 flex-1">{item.message}</span>
-              </li>
-            ))}</ul>}
-          </Panel>
-        </Section>
-      </div>
+          {([['zapretYouTube', 'YouTube'], ['zapretDiscord', 'Discord']] as const).map(([field, service]) => (
+            <Row key={field} title={`Zapret для ${service}`}>
+              <SavingSwitch
+                checked={a[field] === true}
+                disabled={!can || busy}
+                aria-label={`Запускать Zapret для ${service} при загрузке`}
+                onSave={(value) => set(`Zapret для ${service}`, (current) => {
+                  current[field] = value
+                  current.zapret = !!(current.zapretYouTube || current.zapretDiscord)
+                })}
+              />
+            </Row>
+          ))}
+        </div>
+      </Section>
+      <Section title="Проверка автозапуска" className="mb-0 md:mb-0">
+        <Panel className="space-y-3 p-3.5">
+          <p className="text-[12.5px] text-muted-foreground">Проверяет сохранённые параметры профиля и готовность настроенных стратегий Zapret.</p>
+          <WriteButton variant="outline" disabled={!can || busy} onClick={() => void test()}>{busy ? 'Проверяем…' : 'Проверить настройки'}</WriteButton>
+          {current?.error && <Notice tone="bad" title="Проверка не выполнена">{current.error}</Notice>}
+          {current?.checks && <ul className="space-y-1" aria-live="polite">{current.checks.map((item) => (
+            <li key={item.id} className="flex flex-wrap items-start gap-1.5 text-[12.5px]">
+              <StatusBadge tone={item.status === 'ready' ? 'ok' : item.status === 'disabled' ? 'muted' : 'warn'}>{bootCheckLabels[item.id] || item.id}</StatusBadge>
+              <span className="min-w-0 flex-1">{item.message}</span>
+            </li>
+          ))}</ul>}
+        </Panel>
+      </Section>
     </div>
   )
 }

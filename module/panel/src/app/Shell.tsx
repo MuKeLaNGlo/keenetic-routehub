@@ -90,14 +90,16 @@ function LinkPill() {
       >
         {state === 'offline' ? <WifiOff className="size-3.5" /> : <Wifi className="size-3.5" />}
         <span className="hidden sm:inline">{label}</span>
-        {state === 'online' && rt && <span className="tabular hidden text-muted-foreground lg:inline">· {rt.link.latencyMs} мс</span>}
       </TooltipTrigger>
       <TooltipContent className="flex-col items-start">
         <span className="font-medium">Связь панели с роутером: {label.toLowerCase()}</span>
         {rt && (
-          <span>
-            Последняя синхронизация <TimeAgo at={rt.link.lastSyncAt} />
-          </span>
+          <>
+            {state === 'online' && <span className="tabular">Задержка {rt.link.latencyMs} мс</span>}
+            <span>
+              Последняя синхронизация <TimeAgo at={rt.link.lastSyncAt} />
+            </span>
+          </>
         )}
         {error && <span>{error}</span>}
       </TooltipContent>
@@ -116,11 +118,11 @@ function RevisionPill() {
         render={<a href={href('/system', { tab: 'revisions' })} className="pressable hidden h-7 items-center gap-1.5 rounded-full px-2.5 text-[12.5px] text-muted-foreground ring-1 ring-border ring-inset hover:text-foreground sm:inline-flex" />}
       >
         <span className="tabular font-medium text-foreground">r{server.revision}</span>
-        <span className="hidden lg:inline">· применено <TimeAgo at={rt.lastApply.at} /></span>
         {lagging && <StatusDot tone="warn" />}
       </TooltipTrigger>
       <TooltipContent className="flex-col items-start">
         <span>Сохранённая ревизия r{server.revision}</span>
+        <span>Применено <TimeAgo at={rt.lastApply.at} /></span>
         <span>Демон работает с r{rt.loadedRevision}{lagging ? ' — ещё не загрузил новую' : ''}</span>
       </TooltipContent>
     </Tooltip>
@@ -167,7 +169,7 @@ function TopBar({ onMore, moreOpen }: { onMore: () => void; moreOpen: boolean })
         <RouterIdentity compact />
       </div>
       <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[13.5px]">
-        <span className="truncate font-medium">{item.label}</span>
+        <span className="truncate font-medium md:hidden">{item.label}</span>
         <span role="status" className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
           {saving && <><Loader2 className="size-3.5 motion-safe:animate-spin" aria-hidden="true" /><span className="sr-only sm:not-sr-only">Сохраняем…</span></>}
         </span>

@@ -57,7 +57,7 @@ function SetRow({ set: s, config, compact, rulesPath }: { set: NamedSet; config:
         <div className="min-w-0 flex-1">
           <span className="block text-sm font-medium [overflow-wrap:anywhere]">{s.name}</span>
           <div className="mt-1 flex flex-wrap items-center gap-1.5">
-            <SetBadges set={s} />
+            <SetBadges set={s} compact />
             <span className="text-xs text-muted-foreground tabular-nums">{count(entries, ['запись', 'записи', 'записей'])}</span>
           </div>
         </div>
@@ -86,7 +86,7 @@ function SetRow({ set: s, config, compact, rulesPath }: { set: NamedSet; config:
   )
 }
 
-export function SetBadges({ set: s }: { set: NamedSet }) {
+export function SetBadges({ set: s, compact = false }: { set: NamedSet; compact?: boolean }) {
   const src = s.source
   const { data: rt } = useRuntime()
   const st = src.type === 'url' ? rt?.sets[s.id] : undefined
@@ -94,9 +94,11 @@ export function SetBadges({ set: s }: { set: NamedSet }) {
     <>
       <StatusBadge tone="muted">{s.kind === 'domains' ? 'домены' : 'подсети'}</StatusBadge>
       {src.type === 'manual' ? (
-        <StatusBadge tone="muted" dashed>
-          ручной список
-        </StatusBadge>
+        !compact && (
+          <StatusBadge tone="muted" dashed>
+            ручной список
+          </StatusBadge>
+        )
       ) : st ? (
         <StatusBadge tone={SOURCE_STATE[st.status].tone} dashed={SOURCE_STATE[st.status].dashed}>
           {SOURCE_STATE[st.status].label}

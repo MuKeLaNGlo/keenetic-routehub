@@ -67,9 +67,9 @@ export function ChangePassword({ changePassword }: ChangePasswordProps) {
   }
 
   return (
-    <Panel className="w-full max-w-[34rem] space-y-4 p-4 sm:p-5">
+    <Panel className="w-full space-y-4 rounded-2xl p-4 sm:p-5">
       <h2 className="text-[15px] font-semibold" id={headingId}>Пароль для входа</h2>
-      <form className="max-w-[24rem] space-y-4" aria-labelledby={headingId} aria-busy={pending} noValidate onSubmit={(event) => void submit(event)}>
+      <form className="max-w-md space-y-4" aria-labelledby={headingId} aria-busy={pending} noValidate onSubmit={(event) => void submit(event)}>
         <PasswordField
           name="current-password"
           label="Текущий пароль"

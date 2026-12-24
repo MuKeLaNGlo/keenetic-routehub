@@ -59,7 +59,7 @@ export interface Capabilities {
   perSsidPolicy: Availability
   perDeviceDns: Availability
   zapret: Availability
-  gameRouting: { routeAtOpen: Availability; lateSignalPriority: Availability; intelliQos: Availability; strictPriority: Availability }
+  gameRouting: { routeAtOpen: Availability; udpRouteAtOpen?: Availability; lateSignalPriority: Availability; intelliQos: Availability; strictPriority: Availability }
   ipv6: Availability
   trialApply: Availability
   liveObservation: Availability
@@ -264,6 +264,24 @@ export interface GeoSourceInput {
   frequency: number
 }
 
+export interface GeoSourceDiff {
+  added: number
+  removed: number
+  total: number
+  prevTotal: number
+}
+
+export interface GeoSourceHistoryEntry {
+  at: IsoTime
+  fromVersion?: string
+  toVersion?: string
+  added: number
+  removed: number
+  total: number
+  outcome: 'applied' | 'rolledBack' | 'failed'
+  error?: string
+}
+
 export interface GeoSource {
   id: Id
   kind: 'geosite' | 'geoip'
@@ -288,6 +306,8 @@ export interface GeoSource {
   categories?: string[]
   usedTags: string[]
   usedByCount?: number
+  lastDiff?: GeoSourceDiff
+  history?: GeoSourceHistoryEntry[]
 }
 
 /* ───────────────────────────── config: exits ─────────────────────────── */
@@ -652,6 +672,10 @@ export interface DnsLogEntry {
   latencyMs: number
   upstream?: string
   answer?: string
+  deviceId?: string
+  deviceName?: string
+  routeAction?: string
+  matchedRuleName?: string
 }
 
 export interface DnsTopBlocked {
@@ -1384,6 +1408,8 @@ export interface AlertEventsSettings {
   xrayCrash: boolean
   conntrackHigh: boolean
   tempHigh: boolean
+  diskLow: boolean
+  geoUpdateFailed: boolean
   updateAvailable: boolean
 }
 
@@ -1448,10 +1474,29 @@ export interface ConnectionObservation {
 
 export type HitLogAction = 'vpn' | 'direct' | 'block' | 'zapret' | 'other'
 
+export type QuickDomainAction = 'vpn' | 'direct' | 'zapret' | 'block'
+
+export interface QuickDomainRuleRequest {
+  domain: string
+  action: QuickDomainAction
+  deviceMac?: string
+}
+
+export interface QuickDomainRuleResponse {
+  ok: boolean
+  domain: string
+  action: string
+  ruleName: string
+  hotReloaded: boolean
+  revision: number
+}
+
 export interface HitLogEntry {
   id: string
   at: IsoTime
   domain: string
+  resolvedDomain?: string
+  resolvedDomainAmbiguous?: boolean
   port: number
   proto: Proto
   clientIp: string
@@ -1655,6 +1700,7 @@ export interface RouteHubApi {
   clearDnsLog?(): Promise<{ cleared: boolean }>
   getHitLog?(params?: HitLogQuery): Promise<HitLogResponse>
   clearHitLog?(): Promise<{ cleared: number }>
+  quickDomainRule?(req: QuickDomainRuleRequest): Promise<QuickDomainRuleResponse>
   updateAwgParams?(profileId: Id, params: AwgParamsUpdate): Promise<AwgParamsResponse>
   setProfilePause?(profileId: Id, params: ProfilePauseUpdate): Promise<ProfilePauseResponse>
   getExtraSegments?(): Promise<ExtraSegmentsResponse>

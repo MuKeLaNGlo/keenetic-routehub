@@ -3,7 +3,7 @@ import { subscriptionPreviewFailure } from '@/lib/subscriptions'
 import type {
   AlertSettings, AlertTestResult, ApplyPlan, ApplyResult, AwgParamsResponse, AwgParamsUpdate, Capabilities, ChangeTopic, CheckComparison, Config, ConnectionObservation, DnsBlocklistState, DnsCheckResult, DnsLogResponse, DnsState,
   EncryptedBackupExportRequest, EncryptedBackupRestoreRequest, EncryptedBackupRestoreResult, EngineInfo, ExitGroupRuntime, ExtraLanSegment, ExtraSegmentsResponse,
-  GeoSource, GeoSourceInput, GeoSourceStatus, GeoUpdateResult, HitLogQuery, HitLogResponse, JournalEvent, LanModeState, ProfileImportCandidate, ProfileImportOptions, ProfilePauseResponse, ProfilePauseUpdate, ProbeResult, ProfileProbeUpdate, Proto, Revision, RouteHubApi,
+  GeoSource, GeoSourceDiff, GeoSourceHistoryEntry, GeoSourceInput, GeoSourceStatus, GeoUpdateResult, HitLogQuery, HitLogResponse, JournalEvent, LanModeState, ProfileImportCandidate, ProfileImportOptions, ProfilePauseResponse, ProfilePauseUpdate, ProbeResult, ProfileProbeUpdate, Proto, QuickDomainRuleRequest, QuickDomainRuleResponse, Revision, RouteHubApi,
   RouterResources, RuleImportOptions, RuleImportPreview, Runtime, SaveExtraSegmentsResponse, ServiceCheckItem, ServiceLogStorage, StorageCleanupRequest, StorageCleanupResult, StorageSettingsRequest, SubscriptionInput, SubscriptionPreview, SubscriptionStatus, SupportReport,
   SwitchLanModeInput, SystemLogResponse, SystemLogSource, SystemStorageReport, SystemUpdateActionResponse, SystemUpdateChannel, SystemUpdateStatus,
   Task, TaskKind, Topology, TproxyProbe, TraceQuery, TraceResult, TrafficPeriod, TrafficSeries, UpdateComponent, UpdateInfo, VpnHistoryResponse,
@@ -304,6 +304,8 @@ function normalizeAlertSettings(raw: RawAlertPublicView): AlertSettings {
       xrayCrash: raw.events?.xrayCrash ?? true,
       conntrackHigh: raw.events?.conntrackHigh ?? true,
       tempHigh: raw.events?.tempHigh ?? true,
+      diskLow: raw.events?.diskLow ?? true,
+      geoUpdateFailed: raw.events?.geoUpdateFailed ?? true,
       updateAvailable: raw.events?.updateAvailable ?? true,
     },
     ...(raw.lastDelivery !== undefined ? { lastDelivery: raw.lastDelivery } : {}),
@@ -858,6 +860,13 @@ export class HttpRouteHub implements RouteHubApi {
     return json<{ cleared: number }>('/api/panel/hit-log/clear', 'POST', {})
   }
 
+  async quickDomainRule(req: QuickDomainRuleRequest): Promise<QuickDomainRuleResponse> {
+    const result = await json<QuickDomainRuleResponse>('/api/panel/rules/quick-domain', 'POST', req)
+    this.cacheUntil = 0
+    this.publish('config', 'runtime', 'events')
+    return result
+  }
+
   async updateAwgParams(profileId: string, params: AwgParamsUpdate): Promise<AwgParamsResponse> {
     const revision = params.revision ?? this.snapshot?.plan.revision
     const body = revision ? { ...params, revision } : params
@@ -1032,6 +1041,8 @@ export class HttpRouteHub implements RouteHubApi {
       countries?: string[]
       sites?: string[]
       usedBy?: string[] | number
+      lastDiff?: GeoSourceDiff
+      history?: GeoSourceHistoryEntry[]
     }
     const { sources } = await json<{ sources?: RawGeoSource[] }>('/api/geoip')
     const normalizeStatus = (raw: string | undefined, hasVersion: boolean): GeoSourceStatus => {
@@ -1093,6 +1104,8 @@ export class HttpRouteHub implements RouteHubApi {
         ...(categories.length ? { categories } : {}),
         usedTags: [...new Set(uses.map((rule) => rule.geoIP || rule.geoSite || '').filter(Boolean))],
         usedByCount,
+        ...(item.lastDiff ? { lastDiff: item.lastDiff } : {}),
+        ...(Array.isArray(item.history) && item.history.length ? { history: item.history } : {}),
       }
     })
   }
@@ -2144,6 +2157,8 @@ export class HttpRouteHub implements RouteHubApi {
         xrayCrash: Boolean(patch.events.xrayCrash),
         conntrackHigh: Boolean(patch.events.conntrackHigh),
         tempHigh: Boolean(patch.events.tempHigh),
+        diskLow: Boolean(patch.events.diskLow),
+        geoUpdateFailed: Boolean(patch.events.geoUpdateFailed),
         updateAvailable: Boolean(patch.events.updateAvailable),
       },
     }

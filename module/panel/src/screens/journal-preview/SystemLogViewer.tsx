@@ -225,7 +225,11 @@ export function SystemLogViewer({ active = true }: { active?: boolean }) {
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/40 px-3.5 py-2 text-[12px]">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <FileText className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-              <Mono className="truncate text-[12px] text-foreground">{activeData?.path ?? `${source}.log`}</Mono>
+              <span className="min-w-0 truncate" title={activeData?.path}>
+                <Mono className="text-[12px] text-foreground">
+                  {activeData?.path ? (activeData.path.split('/').pop() || activeData.path) : `${source}.log`}
+                </Mono>
+              </span>
               {activeData && (
                 <span className="tabular text-muted-foreground">
                   · {bytes(activeData.totalBytes)} · {lines.length} {plural(lines.length, ['строка', 'строки', 'строк'])}

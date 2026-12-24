@@ -286,7 +286,7 @@ function validateMatch(m: Match): string | null {
   if (m.type === 'domain' || m.type === 'suffix') {
     const mode = m.type === 'domain' ? 'exact' : domainMode(m)
     if (mode === 'regex' || mode === 'keyword') {
-      return new TextEncoder().encode(v).length <= 2048 && !/[\u0000\r\n]/u.test(v) ? null : 'Укажите выражение на одной строке до 2048 байт'
+      return new TextEncoder().encode(v).length <= 2048 && !v.includes('\0') && !/[\r\n]/.test(v) ? null : 'Укажите выражение на одной строке до 2048 байт'
     }
     return validRoutingName(mode === 'wildcard' ? v.replace(/^\*\./, '') : v) ? null : 'Не похоже на домен'
   }

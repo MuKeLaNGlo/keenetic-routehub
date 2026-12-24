@@ -37,6 +37,7 @@ const CHANNEL_CAPACITY: usize = 32;
 pub const COOLDOWN_SECS: u64 = 300;
 const MIN_COOLDOWN_SECS: u64 = 60;
 const MAX_COOLDOWN_SECS: u64 = 3600;
+const COOLDOWN_SECS_DISK_LOW_MIN: u64 = 1800;
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn default_true() -> bool {
@@ -57,6 +58,8 @@ pub enum AlertKind {
     ConntrackHigh,
     TempHigh,
     UpdateAvailable,
+    DiskLow,
+    GeoUpdateFailed,
 }
 
 impl AlertKind {
@@ -69,6 +72,8 @@ impl AlertKind {
             Self::ConntrackHigh => "conntrackHigh",
             Self::TempHigh => "tempHigh",
             Self::UpdateAvailable => "updateAvailable",
+            Self::DiskLow => "diskLow",
+            Self::GeoUpdateFailed => "geoUpdateFailed",
         }
     }
 }
@@ -94,7 +99,7 @@ pub struct WebhookConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase")]
 pub struct AlertEvents {
     #[serde(default = "default_true")]
     pub vpn_down: bool,
@@ -110,6 +115,10 @@ pub struct AlertEvents {
     pub temp_high: bool,
     #[serde(default = "default_true")]
     pub update_available: bool,
+    #[serde(default = "default_true")]
+    pub disk_low: bool,
+    #[serde(default = "default_true")]
+    pub geo_update_failed: bool,
 }
 
 impl Default for AlertEvents {
@@ -122,6 +131,8 @@ impl Default for AlertEvents {
             conntrack_high: true,
             temp_high: true,
             update_available: true,
+            disk_low: true,
+            geo_update_failed: true,
         }
     }
 }
@@ -136,12 +147,14 @@ impl AlertEvents {
             AlertKind::ConntrackHigh => self.conntrack_high,
             AlertKind::TempHigh => self.temp_high,
             AlertKind::UpdateAvailable => self.update_available,
+            AlertKind::DiskLow => self.disk_low,
+            AlertKind::GeoUpdateFailed => self.geo_update_failed,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase")]
 pub struct AlertsConfig {
     pub enabled: bool,
     pub telegram: TelegramConfig,
@@ -485,7 +498,12 @@ impl AlertDispatcher {
             .cooldowns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cooldown = Duration::from_secs(cfg.cooldown_sec);
+        let min_cooldown = if kind == AlertKind::DiskLow {
+            COOLDOWN_SECS_DISK_LOW_MIN
+        } else {
+            0
+        };
+        let cooldown = Duration::from_secs(cfg.cooldown_sec.max(min_cooldown));
         if cooldowns
             .get(&kind)
             .is_some_and(|last| now.saturating_duration_since(*last) < cooldown)
@@ -914,5 +932,51 @@ mod tests {
             ..Default::default()
         };
         good.validate().unwrap();
+    }
+
+    #[test]
+    fn alerts_config_backward_compat_and_disk_low_min_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ALERTS_FILE);
+        // Simulate an alerts.json from an older or newer version with missing new event keys AND unknown fields.
+        let legacy_json = json!({
+            "enabled": true,
+            "futureField": 42,
+            "telegram": {
+                "enabled": true,
+                "botToken": "12345:ABCDEF",
+                "chatId": "999"
+            },
+            "events": {
+                "vpnDown": true,
+                "futureEvent": false
+            },
+            "cooldownSec": 60
+        });
+        std::fs::write(&path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (dispatcher, _rx) = AlertDispatcher::load(dir.path());
+        let cfg = dispatcher.config();
+        assert!(cfg.enabled);
+        assert!(cfg.events.disk_low);
+        assert!(cfg.events.geo_update_failed);
+        assert_eq!(cfg.cooldown_sec, 60);
+
+        // DiskLow MUST enforce >= 1800s cooldown even when global cooldown_sec is 60s.
+        let t0 = Instant::now();
+        assert!(dispatcher.should_dispatch_at(AlertKind::DiskLow, t0));
+        assert!(!dispatcher.should_dispatch_at(AlertKind::DiskLow, t0 + Duration::from_secs(1799)));
+        assert!(dispatcher.should_dispatch_at(AlertKind::DiskLow, t0 + Duration::from_secs(1800)));
+
+        // GeoUpdateFailed uses normal cooldown_sec (60s).
+        assert!(dispatcher.should_dispatch_at(AlertKind::GeoUpdateFailed, t0));
+        assert!(
+            !dispatcher
+                .should_dispatch_at(AlertKind::GeoUpdateFailed, t0 + Duration::from_secs(59))
+        );
+        assert!(
+            dispatcher.should_dispatch_at(AlertKind::GeoUpdateFailed, t0 + Duration::from_secs(60))
+        );
     }
 }

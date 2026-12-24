@@ -5,7 +5,8 @@ import { api } from '@/api'
 import type { Config, LanModeState, Runtime, SubscriptionStatus, SystemUpdateStatus, Topology, UpdateInfo } from '@/api/contract'
 import { useCountdown, WriteButton } from '@/components/rh/controls'
 import { Page, Panel } from '@/components/rh/layout'
-import { StatusBadge, StatusDot } from '@/components/rh/status'
+import { PreviewHeader } from '@/components/rh/preview-header'
+import { StatusDot } from '@/components/rh/status'
 import { count } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { publishLanMode, useCaps, useLanMode, useRuntime, useServerConfig, useSubscriptionStatus, useSystemUpdate, useTopology, useUpdates } from '@/state/resource'
@@ -291,7 +292,6 @@ export default function OverviewPreview() {
   const error = resources.find((resource) => resource.error)?.error ?? null
   const data = runtime.error ? undefined : runtime.data
   const activeLanMode = lanMode.error ? undefined : lanMode.data
-  const isTproxy = activeLanMode ? activeLanMode.mode === 'tproxy' : caps.data?.interception.mode === 'tproxy'
   const notices = getNotices({
     runtime: data,
     config: config.error ? undefined : config.data,
@@ -303,19 +303,11 @@ export default function OverviewPreview() {
 
   return (
     <Page className="overview-preview pb-24 md:pb-14">
-      <header className="mb-5 flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
-        <div className="min-w-0">
-          <h1 className="overview-preview__title">Обзор</h1>
-          {caps.data && <p className="mt-1 text-[13px] text-muted-foreground">{caps.data.device.name} <span className="mx-0.5" aria-hidden="true">·</span> {caps.data.device.model}</p>}
-        </div>
-        {(activeLanMode || caps.data) && (
-          <a href={href('/networks-preview')} className={cn('rounded-full', linkFocus)}>
-            <StatusBadge tone={activeLanMode?.trial?.pending ? 'warn' : isTproxy ? 'ok' : 'info'}>
-              {isTproxy ? 'TPROXY TCP+UDP' : 'TCP REDIRECT'}
-            </StatusBadge>
-          </a>
-        )}
-      </header>
+      <PreviewHeader
+        title="Обзор"
+        subtitle={caps.data && <>{caps.data.device.name} <span className="mx-0.5" aria-hidden="true">·</span> {caps.data.device.model}</>}
+        className="mb-5"
+      />
 
       {activeLanMode?.trial?.pending && <LanTrialStrip lanMode={activeLanMode} />}
 

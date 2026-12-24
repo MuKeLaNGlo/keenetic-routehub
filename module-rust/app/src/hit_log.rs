@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     io::{Read, Seek, SeekFrom},
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -10,12 +11,12 @@ use std::{
     time::Duration,
 };
 
-use chrono::{NaiveDateTime, SecondsFormat, Utc};
+use chrono::{Local, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use routehub_policy::{Destination, Neighbor, Plan as Policy};
 use serde::Serialize;
 use tokio::time::{self, MissedTickBehavior};
 
-use crate::config::Plan;
+use crate::{config::Plan, dns::DnsControl};
 
 pub const ACCESS_LOG_FILENAME: &str = "xray-access.log";
 const RING_CAPACITY: usize = 500;
@@ -43,6 +44,10 @@ pub struct HitLogEntry {
     pub matched_rule_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_rule_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_domain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_domain_ambiguous: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -159,6 +164,10 @@ impl HitLog {
                             .matched_rule_name
                             .as_deref()
                             .is_some_and(|rule| rule.to_ascii_lowercase().contains(needle))
+                        || entry
+                            .resolved_domain
+                            .as_deref()
+                            .is_some_and(|dom| dom.to_ascii_lowercase().contains(needle))
                 })
             })
             .take(limit)
@@ -177,6 +186,20 @@ impl HitLog {
         plan: &Plan,
         policy: &Policy,
         neighbors: &[Neighbor],
+        dns: Option<&DnsControl>,
+    ) {
+        self.ingest_lines_with_lookup(lines, plan, policy, neighbors, |client, ip| {
+            dns.and_then(|ctrl| ctrl.lookup_ip(client, ip))
+        });
+    }
+
+    pub(crate) fn ingest_lines_with_lookup(
+        &self,
+        lines: &[String],
+        plan: &Plan,
+        policy: &Policy,
+        neighbors: &[Neighbor],
+        lookup_ip: impl Fn(Option<IpAddr>, IpAddr) -> Option<(String, bool)>,
     ) {
         if lines.is_empty() {
             return;
@@ -211,6 +234,20 @@ impl HitLog {
                 .cloned()
                 .unwrap_or((None, None));
             let action = classify_action(&parsed.outbound_tag, plan).to_owned();
+            let (resolved_domain, resolved_domain_ambiguous) =
+                if let Ok(target_ip) = parsed.domain.parse::<IpAddr>() {
+                    let client_addr = parsed.client_ip.parse::<IpAddr>().ok();
+                    let found = lookup_ip(client_addr, target_ip)
+                        .or_else(|| client_addr.and_then(|_| lookup_ip(None, target_ip)));
+                    match found {
+                        Some((domain, ambiguous)) => (Some(domain), ambiguous.then_some(true)),
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+            // NEVER feed resolved_domain into policy.evaluate() — always evaluate with actual
+            // parsed.domain so matched_rule_name accurately reflects what Xray matched.
             let dest = Destination {
                 host: parsed.domain.clone(),
                 network: parsed.proto.clone(),
@@ -238,6 +275,8 @@ impl HitLog {
                 action,
                 matched_rule_id,
                 matched_rule_name,
+                resolved_domain,
+                resolved_domain_ambiguous,
             });
         }
         if parsed_entries.is_empty() {
@@ -281,6 +320,10 @@ fn split_host_port(value: &str) -> Option<(&str, u16)> {
 }
 
 fn parse_xray_timestamp(prefix: &str) -> Option<String> {
+    parse_xray_timestamp_in_tz(prefix, &Local)
+}
+
+fn parse_xray_timestamp_in_tz<Tz: TimeZone>(prefix: &str, tz: &Tz) -> Option<String> {
     let trimmed = prefix.trim();
     if trimmed.is_empty() {
         return None;
@@ -292,7 +335,13 @@ fn parse_xray_timestamp(prefix: &str) -> Option<String> {
         "%Y-%m-%d %H:%M:%S",
     ] {
         if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
-            return Some(naive.and_utc().to_rfc3339_opts(SecondsFormat::Millis, true));
+            let dt = tz
+                .from_local_datetime(&naive)
+                .earliest()
+                .or_else(|| tz.from_local_datetime(&naive).latest())
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(Utc::now);
+            return Some(dt.to_rfc3339_opts(SecondsFormat::Millis, true));
         }
     }
     None
@@ -354,6 +403,7 @@ pub(crate) fn classify_action(outbound_tag: &str, plan: &Plan) -> &'static str {
         "direct" => "direct",
         "@block" | "block" => "block",
         "zapret" => "zapret",
+        "@vpn" => "vpn",
         tag if tag.starts_with("@rh/member/")
             || tag.starts_with("@rh/group/")
             || plan.profiles.iter().any(|p| p.id == tag)
@@ -460,8 +510,13 @@ pub(crate) async fn run_tailer(app: Arc<crate::server::App>) {
         } else {
             Vec::new()
         };
-        app.hit_log
-            .ingest_lines(&lines, &snapshot.plan, &snapshot.policy, &neighbors);
+        app.hit_log.ingest_lines(
+            &lines,
+            &snapshot.plan,
+            &snapshot.policy,
+            &neighbors,
+            Some(&app.dns),
+        );
     }
 }
 
@@ -479,7 +534,10 @@ mod tests {
             "2026/12/23 21:00:01.250000 from 192.168.1.42:54321 accepted tcp:YouTube.com.:443 [lan-transparent -> vpn-nl]",
         )
         .unwrap();
-        assert_eq!(parsed.at, "2026-12-23T21:00:01.250Z");
+        assert_eq!(
+            parsed.at,
+            parse_xray_timestamp_in_tz("2026/12/23 21:00:01.250000", &Local).unwrap()
+        );
         assert_eq!(parsed.client_ip, "192.168.1.42");
         assert_eq!(parsed.proto, "tcp");
         assert_eq!(parsed.domain, "youtube.com");
@@ -595,7 +653,7 @@ mod tests {
                 10000 + i
             ));
         }
-        log.ingest_lines(&lines, &plan, &policy, &[]);
+        log.ingest_lines(&lines, &plan, &policy, &[], None);
         let snap = log.snapshot(500, None, None, None);
         assert!(snap.enabled);
         assert!(!snap.pending_restart);
@@ -633,6 +691,8 @@ mod tests {
             action: "direct".into(),
             matched_rule_id: None,
             matched_rule_name: None,
+            resolved_domain: None,
+            resolved_domain_ambiguous: None,
         };
         let value = serde_json::to_value(&minimal).unwrap();
         let obj = value.as_object().unwrap();
@@ -640,12 +700,16 @@ mod tests {
         assert!(!obj.contains_key("deviceName"));
         assert!(!obj.contains_key("matchedRuleId"));
         assert!(!obj.contains_key("matchedRuleName"));
+        assert!(!obj.contains_key("resolvedDomain"));
+        assert!(!obj.contains_key("resolvedDomainAmbiguous"));
 
         let enriched = HitLogEntry {
             device_id: Some("aa:bb:cc:dd:ee:ff".into()),
             device_name: Some("Phone".into()),
             matched_rule_id: Some("r1".into()),
             matched_rule_name: Some("VPN rule".into()),
+            resolved_domain: Some("cdn.example.com".into()),
+            resolved_domain_ambiguous: Some(true),
             ..minimal
         };
         let enriched_val = serde_json::to_value(&enriched).unwrap();
@@ -654,5 +718,87 @@ mod tests {
         assert_eq!(enriched_obj["deviceName"], "Phone");
         assert_eq!(enriched_obj["matchedRuleId"], "r1");
         assert_eq!(enriched_obj["matchedRuleName"], "VPN rule");
+        assert_eq!(enriched_obj["resolvedDomain"], "cdn.example.com");
+        assert_eq!(enriched_obj["resolvedDomainAmbiguous"], true);
+    }
+
+    #[test]
+    fn xray_timestamp_converts_fixed_offset_to_utc_deterministically() {
+        let plus3 = chrono::FixedOffset::east_opt(3 * 3600).unwrap();
+        let minus5 = chrono::FixedOffset::west_opt(5 * 3600).unwrap();
+        assert_eq!(
+            parse_xray_timestamp_in_tz("2026/12/23 21:00:01.250000", &plus3).as_deref(),
+            Some("2026-12-23T18:00:01.250Z")
+        );
+        assert_eq!(
+            parse_xray_timestamp_in_tz("2026/12/23 21:00:01.250000", &minus5).as_deref(),
+            Some("2026-12-24T02:00:01.250Z")
+        );
+    }
+
+    #[test]
+    fn hit_log_reverse_ip_enrichment_never_fakes_matched_rule_and_is_searchable() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = HitLog::new(dir.path().join(ACCESS_LOG_FILENAME), false);
+        let plan = Plan {
+            profiles: vec![Profile {
+                id: "vpn-nl".into(),
+                protocol: "vless".into(),
+                uri: "vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443".into(),
+                ..Default::default()
+            }],
+            rules: vec![Rule {
+                name: "Domain Only Rule".into(),
+                domain: "video.example".into(),
+                target: "vpn-nl".into(),
+                ..Default::default()
+            }],
+            ..Plan::default()
+        };
+        let policy = plan.policy(false, None, &GeoCache::default()).unwrap();
+
+        let lines = vec![
+            "2026/12/23 21:00:01 from 192.168.1.42:55000 accepted tcp:93.184.216.34:443 [lan-transparent -> direct]".to_owned(),
+            "2026/12/23 21:00:02 from 192.168.1.99:55001 accepted tcp:93.184.216.34:443 [lan-transparent -> direct]".to_owned(),
+        ];
+        log.ingest_lines_with_lookup(&lines, &plan, &policy, &[], |client, ip| {
+            let target: IpAddr = "93.184.216.34".parse().unwrap();
+            if ip != target {
+                return None;
+            }
+            match client {
+                Some(c) if c == "192.168.1.42".parse::<IpAddr>().unwrap() => {
+                    Some(("video.example".into(), false))
+                }
+                None => Some(("shared.example".into(), true)),
+                _ => None,
+            }
+        });
+
+        let snap = log.snapshot(10, None, None, None);
+        assert_eq!(snap.entries.len(), 2);
+
+        // Client .99 missed client-scoped key and fell back to (None, ip) with ambiguity=true
+        assert_eq!(snap.entries[0].client_ip, "192.168.1.99");
+        assert_eq!(
+            snap.entries[0].resolved_domain.as_deref(),
+            Some("shared.example")
+        );
+        assert_eq!(snap.entries[0].resolved_domain_ambiguous, Some(true));
+
+        // Client .42 matched client-scoped key ("video.example", false),
+        // AND matched_rule_name MUST remain None (never evaluated with resolved_domain!)
+        assert_eq!(snap.entries[1].client_ip, "192.168.1.42");
+        assert_eq!(
+            snap.entries[1].resolved_domain.as_deref(),
+            Some("video.example")
+        );
+        assert_eq!(snap.entries[1].resolved_domain_ambiguous, None);
+        assert_eq!(snap.entries[1].matched_rule_name, None);
+
+        // Search filter matches resolved_domain
+        let found = log.snapshot(10, Some("video.example"), None, None);
+        assert_eq!(found.entries.len(), 1);
+        assert_eq!(found.entries[0].client_ip, "192.168.1.42");
     }
 }

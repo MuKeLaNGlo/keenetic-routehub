@@ -13,6 +13,9 @@ import {
   Plus,
   Upload,
   ChevronDown,
+  Shield,
+  Globe,
+  RotateCcw,
 } from 'lucide-react'
 import type { Config, Device, DeviceKind, DeviceMode, DevicePolicy, Policy, Rule, Topology } from '@/api/contract'
 import { useCaps, useCanWrite, useRuntime } from '@/state/resource'
@@ -29,6 +32,8 @@ import { RuleList, InheritedRuleRow, RuleEditor, emptyRule } from '@/components/
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { cn } from '@/lib/utils'
 import { deviceName, newId } from '@/lib/entities'
 import { devicePolicyView, inheritedRules } from '@/lib/policy'
 import { InlineSetting } from '@/screens/inline-setting'
@@ -100,7 +105,7 @@ function DeviceLadder({ device }: { device: Device }) {
 }
 
 /** Ensure the device has a DevicePolicy entry and return it (mutating draft). */
-function ensureDp(c: Config, deviceId: string): DevicePolicy {
+export function ensureDp(c: Config, deviceId: string): DevicePolicy {
   let dp = c.devicePolicies.find((p) => p.deviceId === deviceId)
   if (!dp) {
     dp = { deviceId, mode: 'inherit-actual' }
@@ -110,7 +115,7 @@ function ensureDp(c: Config, deviceId: string): DevicePolicy {
 }
 
 /** Ensure the device has its own policy (for local rules / disabled parent rules). */
-function ensureOwnPolicy(c: Config, deviceId: string, name: string): Policy {
+export function ensureOwnPolicy(c: Config, deviceId: string, name: string): Policy {
   const dp = ensureDp(c, deviceId)
   let pol = c.policies.find((p) => p.id === dp.policyId)
   if (!pol) {
@@ -119,6 +124,53 @@ function ensureOwnPolicy(c: Config, deviceId: string, name: string): Policy {
     dp.policyId = pol.id
   }
   return pol
+}
+
+export type QuickDevicePreset = 'default' | 'all-vpn' | 'direct-only' | 'gaming'
+
+export const QUICK_DEVICE_PRESETS: { id: QuickDevicePreset; label: string; shortLabel: string; hint: string }[] = [
+  { id: 'default', label: 'По умолчанию', shortLabel: 'По умолчанию', hint: 'Использовать общие правила сети без переопределений' },
+  { id: 'all-vpn', label: 'Весь VPN', shortLabel: 'Весь VPN', hint: 'Направлять весь трафик устройства через основной VPN' },
+  { id: 'direct-only', label: 'Только напрямую', shortLabel: 'Напрямую', hint: 'Отправлять весь трафик устройства напрямую, минуя VPN' },
+  { id: 'gaming', label: 'Игры', shortLabel: 'Игры', hint: 'Наследовать общие правила + разрешить личные и игровые пресеты' },
+]
+
+export function activeQuickPreset(dp: DevicePolicy | undefined): QuickDevicePreset | null {
+  if (!dp || dp.mode === 'inherit-actual') return 'default'
+  if (dp.mode === 'fixed-exit' && dp.fixedExit?.kind === 'vpn') return 'all-vpn'
+  if (dp.mode === 'fixed-exit' && dp.fixedExit?.kind === 'direct') return 'direct-only'
+  if (dp.mode === 'local-overrides') return 'gaming'
+  return null
+}
+
+export function applyQuickPresetMutation(
+  c: Config,
+  deviceId: string,
+  name: string,
+  preset: QuickDevicePreset,
+  opts: { uplinkId: string; singleNetwork: boolean; actualPolicyId?: string },
+) {
+  const item = ensureDp(c, deviceId)
+  if (preset === 'default') {
+    item.mode = 'inherit-actual'
+    return
+  }
+  if (preset === 'all-vpn') {
+    item.mode = 'fixed-exit'
+    item.fixedExit = { kind: 'vpn', target: { type: 'primary' } }
+    return
+  }
+  if (preset === 'direct-only') {
+    item.mode = 'fixed-exit'
+    item.fixedExit = { kind: 'direct', uplinkId: opts.uplinkId }
+    return
+  }
+  // 'gaming' => local-overrides with inherit defaultAction (preserving own.rules!)
+  item.mode = 'local-overrides'
+  if (opts.singleNetwork) delete item.sourcePolicyId
+  else if (!item.sourcePolicyId && opts.actualPolicyId) item.sourcePolicyId = opts.actualPolicyId
+  const own = ensureOwnPolicy(c, deviceId, name)
+  own.defaultAction = { kind: 'inherit' }
 }
 
 const reveal = { initial: { opacity: 0, height: 0 }, animate: { opacity: 1, height: 'auto' }, exit: { opacity: 0, height: 0 }, transition: { type: 'spring', bounce: 0, duration: 0.35 } } as const
@@ -137,6 +189,7 @@ function DeviceDetail({ device: d, topo }: { device: Device; topo: Topology }) {
   const [tab, setTab] = useState(ruleParam ? 'rules' : 'settings')
   const [editingSetting, setEditingSetting] = useState<'alias' | 'mode' | null>(null)
   const [confirmReset, setConfirmReset] = useState(false)
+  const [pendingPreset, setPendingPreset] = useState<QuickDevicePreset | null>(null)
   const [deviceSaving, setDeviceSaving] = useState(false)
   const newRule = useMemo(() => ruleParam === 'new' ? emptyRule(newId('r')) : null, [ruleParam])
 
@@ -154,6 +207,11 @@ function DeviceDetail({ device: d, topo }: { device: Device; topo: Topology }) {
   const reserved = [...new Set(d.addresses.filter(({ family, confirmed }) => family === 'v4' && confirmed).map(({ addr }) => addr))].sort()
   const bindingChanged = !!dp?.ipv4Bindings && d.binding === 'confirmed' && reserved.length > 0 && JSON.stringify([...dp.ipv4Bindings].sort()) !== JSON.stringify(reserved)
   const usesOwn = mode === 'local-overrides' || mode === 'independent'
+  const ownRulesCount = own?.rules.length ?? 0
+  const hasVpnExit = config.profiles.some((p) => p.lifecycle !== 'missing-upstream') || config.exitGroups.length > 0
+  const uplinkId = caps?.ispUplinks[0]?.id ?? 'isp-main'
+  const currentPreset = activeQuickPreset(dp)
+  const unverifiedBinding = d.binding !== 'confirmed'
   const inherited = mode === 'local-overrides' ? inheritedRules(config, view.sourcePolicy?.id, own?.disabledParentRuleIds ?? []) : []
 
   const sourceOptions = config.policies
@@ -161,6 +219,34 @@ function DeviceDetail({ device: d, topo }: { device: Device; topo: Topology }) {
     .map((p) => ({ value: p.id, label: p.name, group: p.kind === 'template' ? 'Шаблоны' : p.kind === 'global' ? 'Общие' : 'Сети' }))
 
   const editingRule: Rule | null = newRule ?? own?.rules.find((r) => r.id === ruleParam) ?? null
+  function commitQuickPreset(preset: QuickDevicePreset) {
+    if (!canRoute || deviceSaving) return
+    if (preset === 'all-vpn' && !hasVpnExit) return
+    const meta = QUICK_DEVICE_PRESETS.find((p) => p.id === preset)!
+    setDeviceSaving(true)
+    void edit(`Быстрый режим «${name}»: ${meta.label}`, (c) => {
+      applyQuickPresetMutation(c, d.id, name, preset, {
+        uplinkId,
+        singleNetwork,
+        actualPolicyId: view?.actualPolicy?.id,
+      })
+    }).finally(() => {
+      setDeviceSaving(false)
+      setPendingPreset(null)
+    })
+  }
+
+  function requestQuickPreset(preset: QuickDevicePreset) {
+    if (preset === currentPreset || !canRoute || deviceSaving) return
+    if (preset === 'all-vpn' && !hasVpnExit) return
+    const willDeactivateOwn = usesOwn && ownRulesCount > 0 && preset !== 'gaming'
+    if (willDeactivateOwn) {
+      setPendingPreset(preset)
+      return
+    }
+    commitQuickPreset(preset)
+  }
+
   function setMode(next: DeviceMode) {
     if (next === mode || !canRoute || deviceSaving) return
     edit(`Режим политики «${name}»: ${MODE_META[next].label}`, (c) => {
@@ -488,9 +574,70 @@ function DeviceDetail({ device: d, topo }: { device: Device; topo: Topology }) {
     />
   )
 
+  const presetIcon: Record<QuickDevicePreset, ReactNode> = {
+    default: <RotateCcw className="size-3.5" aria-hidden="true" />,
+    'all-vpn': <Shield className="size-3.5" aria-hidden="true" />,
+    'direct-only': <Globe className="size-3.5" aria-hidden="true" />,
+    gaming: <Gamepad2 className="size-3.5" aria-hidden="true" />,
+  }
+
   return (
     <div className="min-w-0 space-y-3">
       <CompactDeviceSummary device={d} topo={topo} tracePath={tracePath} />
+
+      {/* 4-preset quick mode bar */}
+      <div className="space-y-2 rounded-xl border border-border bg-card p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[12px] font-medium text-muted-foreground">Быстрый режим</span>
+          {unverifiedBinding && (
+            <StatusBadge tone="warn" dashed className="h-5 px-2 text-[10.5px]">
+              IPv4 не закреплён в Keenetic
+            </StatusBadge>
+          )}
+        </div>
+        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4" role="group" aria-label="Быстрый режим маршрутизации устройства">
+          {QUICK_DEVICE_PRESETS.map((preset) => {
+            const active = currentPreset === preset.id
+            const noVpn = preset.id === 'all-vpn' && !hasVpnExit
+            const disabledPreset = !canRoute || deviceSaving || noVpn
+            const reason = noVpn
+              ? 'Сначала добавьте профиль VPN в разделе «Выходы VPN»'
+              : unverifiedBinding && singleNetwork
+                ? 'Закрепите постоянный IPv4 (DHCP) для этого устройства в KeeneticOS'
+                : preset.hint
+            return (
+              <Tooltip key={preset.id}>
+                <TooltipTrigger
+                  render={
+                    <button
+                      type="button"
+                      disabled={disabledPreset}
+                      aria-pressed={active}
+                      onClick={() => requestQuickPreset(preset.id)}
+                      className={cn(
+                        'pressable inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/60 disabled:cursor-not-allowed disabled:opacity-45',
+                        active
+                          ? 'border-foreground/45 bg-foreground text-background'
+                          : 'border-border bg-background text-foreground hover:bg-muted',
+                      )}
+                    >
+                      {presetIcon[preset.id]}
+                      <span className="truncate">{preset.label}</span>
+                    </button>
+                  }
+                />
+                <TooltipContent className="max-w-60">{reason}</TooltipContent>
+              </Tooltip>
+            )
+          })}
+        </div>
+        {unverifiedBinding && (
+          <p className="text-[11.5px] leading-relaxed text-muted-foreground">
+            Keenetic не подтвердил постоянную привязку IPv4 к этому устройству. Закрепите адрес в DHCP-резерве KeeneticOS, чтобы личный режим действовал надёжно.
+          </p>
+        )}
+      </div>
+
       <Tabs value={ruleParam ? 'rules' : tab} onValueChange={(value) => { showSetting(null); setTab(value) }} className="min-w-0 gap-3">
         <div className="border-b border-border">
           <TabsList variant="line" aria-label="Настройки устройства" className="h-9 max-w-full p-0">
@@ -565,6 +712,29 @@ function DeviceDetail({ device: d, topo }: { device: Device; topo: Topology }) {
         </TabsContent>
       </Tabs>
       {ruleEditor}
+      <Modal
+        open={pendingPreset !== null}
+        onClose={() => { if (!deviceSaving) setPendingPreset(null) }}
+        dismissible={!deviceSaving}
+        size="sm"
+        title="Отключить личные правила устройства?"
+        description={`У «${name}» настроено личных правил: ${ownRulesCount}.`}
+        footer={(
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" disabled={deviceSaving} onClick={() => setPendingPreset(null)}>Отмена</Button>
+            <WriteButton
+              disabled={deviceSaving || !pendingPreset}
+              onClick={() => { if (pendingPreset) commitQuickPreset(pendingPreset) }}
+            >
+              Переключить режим
+            </WriteButton>
+          </div>
+        )}
+      >
+        <p className="text-[13px] leading-relaxed text-muted-foreground">
+          В выбранном режиме личные правила устройства перестанут применяться, но <strong>не будут удалены</strong> — вы сможете вернуть их, снова выбрав «Игры» или «Унаследовать и дополнить».
+        </p>
+      </Modal>
       <Modal
         open={confirmReset}
         onClose={() => setConfirmReset(false)}

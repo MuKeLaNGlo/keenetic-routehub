@@ -1,21 +1,29 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { FolderPlus, Globe, Loader2, RefreshCw, Search, Shield, Sparkles, Trash2, X } from 'lucide-react'
+import { Ban, FolderPlus, Globe, Loader2, MoreHorizontal, RefreshCw, Search, Shield, Sparkles, Trash2, Waves, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/api'
-import type { Action, Config, HitLogAction, HitLogEntry, HitLogResponse, NamedSet } from '@/api/contract'
+import type { Action, Config, HitLogAction, HitLogEntry, HitLogResponse, NamedSet, QuickDomainAction } from '@/api/contract'
 import { Mono, Segmented, SimpleSelect, WriteButton } from '@/components/rh/controls'
 import { EmptyState, Notice, Panel, SkeletonBlock } from '@/components/rh/layout'
 import { StatusBadge, type Tone } from '@/components/rh/status'
-import { Button, buttonVariants } from '@/components/ui/button'
+import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
-import { isValidDomain } from '@/lib/dnsAddress'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { isValidDomain, isValidIpAddress } from '@/lib/dnsAddress'
 import { deviceName, newId } from '@/lib/entities'
 import { dateTime } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useDraft } from '@/state/draft'
-import { useCanWrite, useCaps, useTopology } from '@/state/resource'
-import { href } from '@/state/router'
+import { refetch, useCanWrite, useCaps, useRuntime, useTopology } from '@/state/resource'
+import { href, navigate } from '@/state/router'
 
 type ActionFilter = 'all' | 'vpn' | 'direct' | 'block' | 'zapret'
 
@@ -25,6 +33,13 @@ const ACTION_META: Record<HitLogAction, { label: string; tone: Tone }> = {
   block: { label: 'Блок', tone: 'bad' },
   zapret: { label: 'Zapret', tone: 'warn' },
   other: { label: 'Другое', tone: 'muted' },
+}
+
+const QUICK_ACTION_LABEL: Record<QuickDomainAction, string> = {
+  vpn: 'VPN',
+  direct: 'напрямую',
+  zapret: 'Zapret',
+  block: 'блок',
 }
 
 function clockSeconds(iso: string): string {
@@ -74,6 +89,7 @@ function resolveOutboundLabel(tag: string | undefined, config?: Pick<Config, 'pr
 export function HitLogPanel({ active }: { active: boolean }) {
   const { config, edit } = useDraft()
   const { data: caps } = useCaps()
+  const { data: rt } = useRuntime()
   const { data: topology } = useTopology()
   const canWrite = useCanWrite()
 
@@ -177,11 +193,14 @@ export function HitLogPanel({ active }: { active: boolean }) {
   const entries = data?.entries ?? []
   const journalEmpty = hasActiveFilters ? unfilteredCount === 0 : entries.length === 0
   const targetDomainSet = manualDomainSets.find((s) => s.id === effectiveSetId)
-  const setButtonTooltip = targetDomainSet
-    ? `Добавить в набор «${targetDomainSet.name}»`
-    : 'Добавить в новый набор «Из журнала доменов»'
+  const setMenuLabel = targetDomainSet
+    ? `В набор «${targetDomainSet.name}»`
+    : 'В набор…'
   const uplinkId = caps?.ispUplinks[0]?.id ?? 'isp-main'
   const globalPolicy = config?.policies.find((p) => p.kind === 'global')
+  const zapretRunning = caps?.zapret.available !== false
+    && (rt?.services.zapret.state === 'running' || Object.values(rt?.zapret ?? {}).some((svc) => svc.engine === 'running'))
+  const showZapretFinder = caps?.zapret.available !== false && caps?.features?.zapretPro?.available !== false
 
   const handleClear = async () => {
     if (!api.clearHitLog || clearing || !canWrite) return
@@ -200,35 +219,62 @@ export function HitLogPanel({ active }: { active: boolean }) {
     }
   }
 
-  const addQuickRule = async (entry: HitLogEntry, mode: 'vpn' | 'direct') => {
-    if (!canWrite || !globalPolicy || mutatingKey) return
+  const effectiveDomainFor = (entry: HitLogEntry): { display: string; ipSubtext?: string; clean: string; valid: boolean } => {
+    const rawIsIp = isValidIpAddress(entry.domain.trim())
+    if (rawIsIp && entry.resolvedDomain?.trim()) {
+      const clean = normalizeDomain(entry.resolvedDomain)
+      return {
+        display: entry.resolvedDomain.trim(),
+        ipSubtext: entry.domain,
+        clean,
+        valid: isValidDomain(clean),
+      }
+    }
     const clean = normalizeDomain(entry.domain)
-    if (!isValidDomain(clean)) {
+    return {
+      display: entry.domain,
+      clean,
+      valid: isValidDomain(clean),
+    }
+  }
+
+  const addQuickRule = async (entry: HitLogEntry, mode: QuickDomainAction) => {
+    if (!canWrite || mutatingKey) return
+    const target = effectiveDomainFor(entry)
+    if (!target.valid) {
       toast.error('Некорректный домен для создания правила')
       return
     }
-    const action: Action = mode === 'vpn'
-      ? { kind: 'vpn', target: { type: 'primary' } }
-      : { kind: 'direct', uplinkId }
-    const duplicate = globalPolicy.rules.some((rule) =>
-      rule.action.kind === action.kind
-      && rule.matches.some((m) => (m.type === 'suffix' || m.type === 'domain') && normalizeDomain(m.value) === clean),
-    )
-    if (duplicate) {
-      toast.info(`Правило для «${clean}» (${mode === 'vpn' ? 'через VPN' : 'напрямую'}) уже существует`)
+    if (mode === 'zapret' && !zapretRunning) {
+      toast.error('Zapret сейчас не запущен')
       return
     }
     const key = `${entry.id}:${mode}`
     setMutatingKey(key)
     try {
-      const label = mode === 'vpn' ? `${clean} → VPN` : `${clean} → напрямую`
+      if (api.quickDomainRule) {
+        const res = await api.quickDomainRule({ domain: target.clean, action: mode })
+        await refetch('config')
+        void load({ silent: true })
+        toast.success(`Правило применено: ${res.ruleName || `${target.clean} → ${QUICK_ACTION_LABEL[mode]}`}`)
+        return
+      }
+      if (!globalPolicy) return
+      const action: Action = mode === 'vpn'
+        ? { kind: 'vpn', target: { type: 'primary' } }
+        : mode === 'direct'
+          ? { kind: 'direct', uplinkId }
+          : mode === 'block'
+            ? { kind: 'block' }
+            : { kind: 'zapret', strategyId: config?.zapret[0]?.strategyId ?? '', exit: 'direct' }
+      const label = `${target.clean} → ${QUICK_ACTION_LABEL[mode]}`
       const ok = await edit(`Правило из журнала: ${label}`, (draft) => {
-        const target = draft.policies.find((p) => p.id === globalPolicy.id)
-        if (!target) return
-        target.rules.unshift({
+        const policy = draft.policies.find((p) => p.id === globalPolicy.id)
+        if (!policy) return
+        policy.rules.unshift({
           id: newId('rule'),
           name: label,
-          matches: [{ type: 'suffix', value: clean }],
+          matches: [{ type: 'suffix', value: target.clean }],
           families: ['v4', 'v6'],
           protos: ['tcp', 'udp'],
           action,
@@ -236,9 +282,11 @@ export function HitLogPanel({ active }: { active: boolean }) {
           source: { type: 'manual', label: 'Живой журнал доменов', at: new Date().toISOString() },
         })
       })
-      if (ok) {
-        toast.success(`Добавлено правило: ${label}`)
-      }
+      if (ok) toast.success(`Добавлено правило: ${label}`)
+    } catch (err) {
+      toast.error('Не удалось добавить правило', {
+        description: err instanceof Error ? err.message : String(err),
+      })
     } finally {
       setMutatingKey(null)
     }
@@ -246,21 +294,21 @@ export function HitLogPanel({ active }: { active: boolean }) {
 
   const addToSet = async (entry: HitLogEntry) => {
     if (!canWrite || !config || mutatingKey) return
-    const clean = normalizeDomain(entry.domain)
-    if (!isValidDomain(clean)) {
+    const target = effectiveDomainFor(entry)
+    if (!target.valid) {
       toast.error('Некорректный домен для добавления в набор')
       return
     }
     const targetSet = manualDomainSets.find((s) => s.id === effectiveSetId)
-    if (targetSet && targetSet.entries.some((item) => normalizeDomain(item) === clean)) {
-      toast.info(`«${clean}» уже есть в наборе «${targetSet.name}»`)
+    if (targetSet && targetSet.entries.some((item) => normalizeDomain(item) === target.clean)) {
+      toast.info(`«${target.clean}» уже есть в наборе «${targetSet.name}»`)
       return
     }
     const key = `${entry.id}:set`
     setMutatingKey(key)
     try {
       const setName = targetSet?.name ?? 'Из журнала доменов'
-      const ok = await edit(`Набор «${setName}»: добавлен домен ${clean}`, (draft) => {
+      const ok = await edit(`Набор «${setName}»: добавлен домен ${target.clean}`, (draft) => {
         let set = targetSet ? draft.sets.find((s) => s.id === targetSet.id) : undefined
         if (!set) {
           set = {
@@ -272,12 +320,12 @@ export function HitLogPanel({ active }: { active: boolean }) {
           }
           draft.sets.push(set)
         }
-        if (!set.entries.some((item) => normalizeDomain(item) === clean)) {
-          set.entries.push(clean)
+        if (!set.entries.some((item) => normalizeDomain(item) === target.clean)) {
+          set.entries.push(target.clean)
         }
       })
       if (ok) {
-        toast.success(`«${clean}» добавлен в набор «${setName}»`)
+        toast.success(`«${target.clean}» добавлен в набор «${setName}»`)
       }
     } finally {
       setMutatingKey(null)
@@ -386,7 +434,7 @@ export function HitLogPanel({ active }: { active: boolean }) {
 
           {manualDomainSets.length > 1 && (
             <div className="flex items-center gap-1.5 text-[12px] text-muted-foreground">
-              <span>Набор для кнопки «Набор»:</span>
+              <span>Набор по умолчанию:</span>
               <SimpleSelect
                 aria-label="Целевой набор доменов"
                 size="sm"
@@ -443,14 +491,13 @@ export function HitLogPanel({ active }: { active: boolean }) {
               <tbody className="divide-y divide-border/80">
                 {entries.map((entry) => {
                   const meta = ACTION_META[entry.action] ?? ACTION_META.other
-                  const cleanDomain = normalizeDomain(entry.domain)
-                  const validDomain = isValidDomain(cleanDomain)
-                  const showZapretFinder = caps?.zapret.available !== false && caps?.features?.zapretPro?.available !== false
+                  const target = effectiveDomainFor(entry)
                   const outboundLabel = resolveOutboundLabel(entry.outboundTag, config)
                   const busyVpn = mutatingKey === `${entry.id}:vpn`
                   const busyDirect = mutatingKey === `${entry.id}:direct`
-                  const busySet = mutatingKey === `${entry.id}:set`
+                  const busyRow = Boolean(mutatingKey?.startsWith(`${entry.id}:`))
                   const anyBusy = Boolean(mutatingKey)
+                  const canCreateRule = target.valid && Boolean(api.quickDomainRule || globalPolicy)
                   return (
                     <tr key={entry.id} className="hover:bg-surface-2/60">
                       <td className="px-3.5 py-2 align-middle whitespace-nowrap">
@@ -465,15 +512,34 @@ export function HitLogPanel({ active }: { active: boolean }) {
                       <td className="max-w-[20rem] px-3 py-2 align-middle">
                         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                           <Mono className="min-w-0 font-medium text-foreground [overflow-wrap:anywhere]">
-                            {entry.domain}
+                            {target.display}
                           </Mono>
+                          {target.ipSubtext && entry.resolvedDomainAmbiguous && (
+                            <Tooltip>
+                              <TooltipTrigger
+                                render={
+                                  <span
+                                    tabIndex={0}
+                                    aria-label="Общий IP (CDN): домен определён по недавнему DNS-запросу"
+                                    className="inline-flex cursor-help items-center rounded bg-warn/15 px-1 font-mono text-[10.5px] font-semibold text-warn"
+                                  >
+                                    ~
+                                  </span>
+                                }
+                              />
+                              <TooltipContent className="max-w-64">
+                                Общий IP (CDN): домен определён по недавнему DNS-запросу
+                              </TooltipContent>
+                            </Tooltip>
+                          )}
                           <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">
                             {entry.proto.toUpperCase()}/{entry.port}
                           </span>
                         </div>
-                        {entry.matchedRuleName && (
-                          <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
-                            Правило: {entry.matchedRuleName}
+                        {(target.ipSubtext || entry.matchedRuleName) && (
+                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+                            {target.ipSubtext && <Mono className="text-[11px] text-muted-foreground/85">{target.ipSubtext}</Mono>}
+                            {entry.matchedRuleName && <span className="truncate">Правило: {entry.matchedRuleName}</span>}
                           </div>
                         )}
                       </td>
@@ -506,9 +572,9 @@ export function HitLogPanel({ active }: { active: boolean }) {
                             variant="outline"
                             className="px-1.5"
                             title="Создать правило: направлять через VPN"
-                            aria-label={`Направлять ${entry.domain} через VPN`}
-                            disabled={!validDomain || !globalPolicy || anyBusy}
-                            reason={!validDomain ? 'Нельзя создать правило для этого адреса' : undefined}
+                            aria-label={`Направлять ${target.display} через VPN`}
+                            disabled={!canCreateRule || anyBusy}
+                            reason={!target.valid ? 'Нельзя создать правило для этого адреса' : undefined}
                             onClick={() => void addQuickRule(entry, 'vpn')}
                           >
                             {busyVpn ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Shield aria-hidden="true" />}
@@ -520,39 +586,67 @@ export function HitLogPanel({ active }: { active: boolean }) {
                             variant="outline"
                             className="px-1.5"
                             title="Создать правило: направлять напрямую"
-                            aria-label={`Направлять ${entry.domain} напрямую`}
-                            disabled={!validDomain || !globalPolicy || anyBusy}
-                            reason={!validDomain ? 'Нельзя создать правило для этого адреса' : undefined}
+                            aria-label={`Направлять ${target.display} напрямую`}
+                            disabled={!canCreateRule || anyBusy}
+                            reason={!target.valid ? 'Нельзя создать правило для этого адреса' : undefined}
                             onClick={() => void addQuickRule(entry, 'direct')}
                           >
                             {busyDirect ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Globe aria-hidden="true" />}
                             Прямо
                           </WriteButton>
-                          <WriteButton
-                            type="button"
-                            size="xs"
-                            variant="outline"
-                            className="px-1.5"
-                            title={setButtonTooltip}
-                            aria-label={`${setButtonTooltip}: ${entry.domain}`}
-                            disabled={!validDomain || !config || anyBusy}
-                            reason={!validDomain ? 'Нельзя добавить этот адрес в набор' : undefined}
-                            onClick={() => void addToSet(entry)}
-                          >
-                            {busySet ? <Loader2 className="animate-spin" aria-hidden="true" /> : <FolderPlus aria-hidden="true" />}
-                            Набор
-                          </WriteButton>
-                          {showZapretFinder && validDomain && (
-                            <a
-                              href={href('/zapret-preview', { view: 'finder', domain: cleanDomain })}
-                              title="Подобрать стратегию Zapret для этого домена"
-                              aria-label={`Подобрать стратегию Zapret для ${entry.domain}`}
-                              className={cn(buttonVariants({ variant: 'outline', size: 'xs' }), 'px-1.5')}
-                            >
-                              <Sparkles aria-hidden="true" />
-                              Zapret
-                            </a>
-                          )}
+                          <DropdownMenu>
+                            <DropdownMenuTrigger
+                              render={
+                                <Button
+                                  type="button"
+                                  size="icon-xs"
+                                  variant="outline"
+                                  disabled={!target.valid || anyBusy}
+                                  aria-label={`Другие действия для ${target.display}`}
+                                  title="Ещё действия"
+                                >
+                                  {busyRow && !busyVpn && !busyDirect ? (
+                                    <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                                  ) : (
+                                    <MoreHorizontal className="size-3.5" aria-hidden="true" />
+                                  )}
+                                </Button>
+                              }
+                            />
+                            <DropdownMenuContent align="end" className="min-w-44">
+                              <DropdownMenuItem
+                                disabled={!canWrite || !canCreateRule || !zapretRunning}
+                                onClick={() => void addQuickRule(entry, 'zapret')}
+                              >
+                                <Waves className="size-3.5 text-warn" aria-hidden="true" />
+                                <span>{zapretRunning ? 'Через Zapret' : 'Zapret (не запущен)'}</span>
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                variant="destructive"
+                                disabled={!canWrite || !canCreateRule}
+                                onClick={() => void addQuickRule(entry, 'block')}
+                              >
+                                <Ban className="size-3.5" aria-hidden="true" />
+                                <span>Заблокировать</span>
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                disabled={!canWrite || !config || !target.valid}
+                                onClick={() => void addToSet(entry)}
+                              >
+                                <FolderPlus className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                                <span className="truncate">{setMenuLabel}</span>
+                              </DropdownMenuItem>
+                              {showZapretFinder && target.valid && (
+                                <DropdownMenuItem
+                                  onClick={() => navigate(href('/zapret-preview', { view: 'finder', domain: target.clean }))}
+                                >
+                                  <Sparkles className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                                  <span>Подобрать Zapret</span>
+                                </DropdownMenuItem>
+                              )}
+                            </DropdownMenuContent>
+                          </DropdownMenu>
                         </div>
                       </td>
                     </tr>

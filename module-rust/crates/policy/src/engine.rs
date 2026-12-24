@@ -228,6 +228,17 @@ pub fn compile(config: &Config, options: &Options) -> Result<Plan, String> {
                 if !address.is_ipv4() || port == 0 {
                     return Err(format!("некорректное игровое назначение {:?}", game.name));
                 }
+                let network = if game.protocol.is_empty() {
+                    "tcp"
+                } else {
+                    game.protocol.as_str()
+                };
+                if !matches!(network, "tcp" | "udp" | "tcp,udp") {
+                    return Err(format!(
+                        "неизвестный транспорт в игровом маршруте {:?}",
+                        game.name
+                    ));
+                }
                 game_rules.push(PlannedRule {
                     name: format!("Игра · {}", game.name),
                     target: "direct".into(),
@@ -236,7 +247,7 @@ pub fn compile(config: &Config, options: &Options) -> Result<Plan, String> {
                         original: None,
                     },
                     scope: Some(scope.clone()),
-                    network: "tcp".into(),
+                    network: network.into(),
                     port,
                     game_preset_id: game.preset_id.clone(),
                 });
@@ -422,7 +433,8 @@ impl Plan {
                 .scope
                 .as_ref()
                 .is_some_and(|scope| Some(scope.mac.as_ref()) != mac.as_deref())
-                || (!rule.network.is_empty() && rule.network != input.network)
+                || (!rule.network.is_empty()
+                    && !rule.network.split(',').any(|p| p == input.network))
                 || (rule.port != 0 && rule.port != input.port)
             {
                 continue;
@@ -743,5 +755,159 @@ mod tests {
             })
             .unwrap();
         assert_eq!(external.target, "vpn-nl");
+    }
+
+    #[test]
+    fn game_routes_support_tcp_udp_and_dual_protocol_and_default_empty_to_tcp() {
+        use crate::{Binding, Device, GameRoute};
+
+        let mut opts = Options::default();
+        opts.targets.insert("vpn-nl".into(), "vless".into());
+        opts.lan = Some("192.168.1.0/24".parse().unwrap());
+        opts.inventory = Some(vec![Binding {
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            address: "192.168.1.50".into(),
+            fixed: true,
+        }]);
+        opts.game_routes.insert(
+            "aa:bb:cc:dd:ee:ff".into(),
+            vec![
+                GameRoute {
+                    preset_id: "legacy-tcp".into(),
+                    name: "Legacy".into(),
+                    destination: "203.0.113.10:27015".parse().unwrap(),
+                    protocol: String::new(),
+                },
+                GameRoute {
+                    preset_id: "udp-only".into(),
+                    name: "Voice UDP".into(),
+                    destination: "203.0.113.11:50000".parse().unwrap(),
+                    protocol: "udp".into(),
+                },
+                GameRoute {
+                    preset_id: "dual".into(),
+                    name: "Match".into(),
+                    destination: "203.0.113.12:3074".parse().unwrap(),
+                    protocol: "tcp,udp".into(),
+                },
+            ],
+        );
+
+        let plan = compile(
+            &Config {
+                default_target: "vpn-nl".into(),
+                devices: vec![Device {
+                    mac: "aa:bb:cc:dd:ee:ff".into(),
+                    addresses: vec!["192.168.1.50".into()],
+                    mode: "inherit".into(),
+                    ..Device::default()
+                }],
+                ..Config::default()
+            },
+            &opts,
+        )
+        .unwrap();
+
+        // Empty protocol defaults to TCP only
+        assert_eq!(
+            plan.evaluate(&Destination {
+                host: "203.0.113.10".into(),
+                network: "tcp".into(),
+                port: 27015,
+                client_ip: "192.168.1.50".into(),
+                ..Destination::default()
+            })
+            .unwrap()
+            .target,
+            "direct"
+        );
+        assert_eq!(
+            plan.evaluate(&Destination {
+                host: "203.0.113.10".into(),
+                network: "udp".into(),
+                port: 27015,
+                client_ip: "192.168.1.50".into(),
+                ..Destination::default()
+            })
+            .unwrap()
+            .target,
+            "vpn-nl"
+        );
+
+        // UDP-only matches UDP, not TCP
+        let udp_dec = plan
+            .evaluate(&Destination {
+                host: "203.0.113.11".into(),
+                network: "udp".into(),
+                port: 50000,
+                client_ip: "192.168.1.50".into(),
+                ..Destination::default()
+            })
+            .unwrap();
+        assert_eq!(udp_dec.target, "direct");
+        assert_eq!(udp_dec.game_preset_id, "udp-only");
+        assert_eq!(
+            plan.evaluate(&Destination {
+                host: "203.0.113.11".into(),
+                network: "tcp".into(),
+                port: 50000,
+                client_ip: "192.168.1.50".into(),
+                ..Destination::default()
+            })
+            .unwrap()
+            .target,
+            "vpn-nl"
+        );
+
+        // tcp,udp matches both TCP and UDP
+        for net in ["tcp", "udp"] {
+            let dec = plan
+                .evaluate(&Destination {
+                    host: "203.0.113.12".into(),
+                    network: net.into(),
+                    port: 3074,
+                    client_ip: "192.168.1.50".into(),
+                    ..Destination::default()
+                })
+                .unwrap();
+            assert_eq!(dec.target, "direct");
+            assert_eq!(dec.game_preset_id, "dual");
+        }
+
+        // Xray rule emission preserves network values
+        let xray = plan.xray_rules("lan-tproxy");
+        let networks: Vec<&str> = xray
+            .iter()
+            .filter(|r| r["outboundTag"] == "direct" && r.get("port").is_some())
+            .filter_map(|r| r["network"].as_str())
+            .collect();
+        assert_eq!(networks, vec!["tcp", "udp", "tcp,udp"]);
+
+        // Invalid protocol is rejected
+        opts.game_routes.insert(
+            "aa:bb:cc:dd:ee:ff".into(),
+            vec![GameRoute {
+                preset_id: "bad".into(),
+                name: "Bad".into(),
+                destination: "203.0.113.13:1000".parse().unwrap(),
+                protocol: "icmp".into(),
+            }],
+        );
+        assert!(
+            compile(
+                &Config {
+                    default_target: "vpn-nl".into(),
+                    devices: vec![Device {
+                        mac: "aa:bb:cc:dd:ee:ff".into(),
+                        addresses: vec!["192.168.1.50".into()],
+                        mode: "inherit".into(),
+                        ..Device::default()
+                    }],
+                    ..Config::default()
+                },
+                &opts,
+            )
+            .is_err()
+        );
     }
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Check, Cpu, Loader2, Network, Plus, RefreshCw, Trash2, X } from 'lucide-react'
+import { Check, ChevronDown, Cpu, Loader2, Network, Plus, RefreshCw, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/api'
 import type { ExtraLanSegment, TproxyProbe } from '@/api/contract'
@@ -339,6 +339,33 @@ export function ExtraSegmentsCard() {
           )}
 
           {showMultiSegment && (
+            segments.length === 0 && !dirty ? (
+              <details className="group rounded-xl border border-border bg-card">
+                <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-2 rounded-xl px-4 py-2.5 text-[13.5px] font-medium hover:bg-surface-2 [&::-webkit-details-marker]:hidden">
+                  <span className="flex items-center gap-2">
+                    <Network className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                    <span>Дополнительные сегменты LAN</span>
+                    <span className="text-[12px] font-normal text-muted-foreground">· не настроены</span>
+                  </span>
+                  <ChevronDown className="size-3.5 shrink-0 text-muted-foreground group-open:rotate-180" aria-hidden="true" />
+                </summary>
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border px-4 py-3">
+                  <p className="min-w-0 flex-1 text-[12px] leading-relaxed text-muted-foreground">
+                    Подключите дополнительные мосты Keenetic (гостевая сеть, IoT, рабочая подсеть) помимо основного <Mono className="text-[11.5px]">br0</Mono>.
+                  </p>
+                  <WriteButton
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={saving}
+                    onClick={addRow}
+                  >
+                    <Plus aria-hidden="true" />
+                    Добавить сегмент
+                  </WriteButton>
+                </div>
+              </details>
+            ) : (
             <Panel className="space-y-3 rounded-xl p-4">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 space-y-1">
@@ -461,6 +488,7 @@ export function ExtraSegmentsCard() {
                 </WriteButton>
               </div>
             </Panel>
+            )
           )}
         </>
       )}

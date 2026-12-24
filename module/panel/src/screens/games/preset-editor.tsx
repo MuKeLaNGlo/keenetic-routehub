@@ -89,7 +89,9 @@ export function GamePresetEditor({ preset, seed, config, caps, topology, onClose
   const clients = topology?.devices ?? []
   const canWrite = caps?.access === 'write' && caps.features?.gamePresets?.available === true
   const clientFor = (id: string) => clients.find((device) => device.id === id)
-  const protocolBlock = signatures.some(({ protocol }) => protocol !== 'tcp') ? 'Для UDP доступно наблюдение. Выберите маршрут по политике устройства.' : undefined
+  const protocolBlock = !caps?.gameRouting.udpRouteAtOpen?.available && signatures.some(({ protocol }) => protocol !== 'tcp')
+    ? 'Для UDP доступно наблюдение. Включите гибридный TPROXY в разделе «Сети» или выберите маршрут по политике устройства.'
+    : undefined
   const blockedDevice = scope.map((id) => {
     const device = clientFor(id)
     const reason = directBlock(device, config, topology)

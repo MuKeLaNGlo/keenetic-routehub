@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { Thermometer } from 'lucide-react'
+import { ChevronDown, Thermometer } from 'lucide-react'
 import { api } from '@/api'
 import type { ResourceCapacity, RouterResources } from '@/api/contract'
 import { Panel } from '@/components/rh/layout'
@@ -93,14 +93,7 @@ function LiveRouterResources() {
             {data?.sharedRam != null && <p>Временные файлы и общая память · {bytes(data.sharedRam)}</p>}
           </div>
         )}
-        <div className="mt-3 grid gap-3 border-t border-border pt-3 sm:grid-cols-2">
-          <div>
-            <h3 className="text-[12px] font-medium text-muted-foreground" title="Резидентная память процессов на роутере">Память процессов</h3>
-            <dl className="mt-1 grid gap-1 text-[12px]">
-              <div className="flex justify-between gap-2"><dt>RouteHub и веб-панель</dt><dd className="tabular font-medium">{displayBytes(data?.routeHubRss)}</dd></div>
-              <div className="flex justify-between gap-2"><dt>Ядро Xray</dt><dd className="tabular font-medium">{displayBytes(data?.xrayRss)}</dd></div>
-            </dl>
-          </div>
+        <div className="mt-3 space-y-3 border-t border-border pt-3">
           <div className="min-w-0">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-[12px] font-medium text-muted-foreground">Накопитель</h3>
@@ -126,9 +119,9 @@ function LiveRouterResources() {
             )}
           </div>
           {conntrack && (
-            <div className="min-w-0 sm:col-span-2">
+            <div className="min-w-0">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-[12px] font-medium text-muted-foreground">Активные соединения (Conntrack)</h3>
+                <h3 className="text-[12px] font-medium text-muted-foreground">Активные соединения</h3>
                 <div className="flex items-center gap-2">
                   <span className="tabular text-[11.5px] text-muted-foreground">
                     {conntrack.count.toLocaleString('ru-RU')} / {conntrack.max.toLocaleString('ru-RU')}
@@ -146,6 +139,16 @@ function LiveRouterResources() {
               </div>
             </div>
           )}
+          <details className="group border-t border-border/80 pt-2">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[12px] font-medium text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
+              <span>Память процессов</span>
+              <ChevronDown className="size-3.5 shrink-0 group-open:rotate-180" aria-hidden="true" />
+            </summary>
+            <dl className="mt-1.5 grid gap-1 text-[12px]">
+              <div className="flex justify-between gap-2"><dt className="text-muted-foreground">RouteHub и веб-панель</dt><dd className="tabular font-medium">{displayBytes(data?.routeHubRss)}</dd></div>
+              <div className="flex justify-between gap-2"><dt className="text-muted-foreground">Ядро Xray</dt><dd className="tabular font-medium">{displayBytes(data?.xrayRss)}</dd></div>
+            </dl>
+          </details>
         </div>
         {error && <p role="status" className="mt-2 text-[11.5px] text-muted-foreground">{data ? 'Не удалось обновить показания' : 'Показания роутера недоступны'}</p>}
       </Panel>

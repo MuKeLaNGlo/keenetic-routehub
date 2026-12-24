@@ -138,11 +138,9 @@ export function StrategyChecks({ service, strategies, run, task, busy, disabled,
     <div className="min-w-0 space-y-3">
       {zeroDowntime && (
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-ok/25 bg-ok/6 px-3 py-2 text-[12px]">
-          <span title="Стратегии проверяются в параллельной пробной очереди NFQUEUE 315 без прерывания текущих сессий">
-            <StatusBadge tone="ok">Безобрывный автоподбор</StatusBadge>
-          </span>
+          <StatusBadge tone="ok">Без обрыва связи</StatusBadge>
           <span className="text-muted-foreground">
-            Стратегии проверяются в параллельной пробной очереди NFQUEUE 315 без прерывания текущих сессий.
+            Стратегии проверяются изолированно и не прерывают текущие подключения.
           </span>
         </div>
       )}
@@ -196,9 +194,9 @@ export function StrategyChecks({ service, strategies, run, task, busy, disabled,
             <ZapretScorecard
               scores={scores}
               recommendedId={autoResult?.strategyId ?? undefined}
+              activeStrategyId={service.enabled ? service.strategyId : undefined}
               applyingId={applyingId}
               onApply={onApplyStrategy ? (id) => void handleApply(id) : undefined}
-              applyLabel="Применить лучшую"
             />
           ) : items.length > 0 && (
             <div className="overflow-hidden rounded-xl border border-border">

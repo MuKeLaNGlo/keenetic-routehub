@@ -533,7 +533,7 @@ impl Zapret {
 
     pub async fn counters(&self, lan_mode: &str) -> Option<ZapretCounters> {
         let udp_reachable = lan_mode == "tproxy";
-        timeout(Duration::from_secs(2), async {
+        timeout(Duration::from_secs(4), async {
             if let Ok(output) = self.helper("counters").output().await
                 && output.status.success()
                 && let Ok(text) = std::str::from_utf8(&output.stdout)

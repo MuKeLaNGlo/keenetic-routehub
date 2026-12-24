@@ -365,7 +365,12 @@ function SystemUpdatePanel({
         <div className="min-w-0 space-y-0.5">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-[15px] font-semibold">RouteHub</h2>
-            <span className="text-[12px] text-muted-foreground">{installLabel} · {data.arch}</span>
+            <span
+              className="text-[12px] text-muted-foreground"
+              title={`Архитектура: ${data.arch}`}
+            >
+              {installLabel}
+            </span>
           </div>
           <div className="text-[12px] text-muted-foreground">
             {data.checkedAt ? (
@@ -501,9 +506,9 @@ function SystemUpdatePanel({
               </div>
               <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-muted-foreground">
                 <span className="tabular-nums">{bytes(available.size)}</span>
-                <span className="inline-flex items-center gap-1 text-ok" title={`SHA-256: ${available.sha256}`}>
+                <span className="inline-flex items-center gap-1 text-ok" title={`Контрольная сумма SHA-256: ${available.sha256}`}>
                   <ShieldCheck className="size-3.5" aria-hidden="true" />
-                  <Mono className="text-[11px]">{available.sha256.slice(0, 12)}…</Mono>
+                  <span>Проверено</span>
                 </span>
               </div>
             </div>
@@ -648,16 +653,16 @@ function SystemUpdatePanel({
         <div className="space-y-2.5 text-[13px] text-muted-foreground">
           {confirmAction === 'apply' ? (
             <>
-              <p>
-                RouteHub скачает пакет <Mono>{available?.filename}</Mono>, проверит SHA-256 и выполнит бесшовный перезапуск (<Mono>SIGUSR2</Mono>) без разрыва активных VPN-туннелей.
+              <p title="Бесшовная передача процесса (SIGUSR2) с проверкой SHA-256">
+                RouteHub скачает пакет <Mono>{available?.filename}</Mono>, проверит целостность и выполнит бесшовный перезапуск без разрыва активных VPN-туннелей.
               </p>
               <p>
                 Панель на 1–2 секунды потеряет связь и обновится автоматически. Если новый процесс не пройдёт проверку запуска, роутер сам вернёт <Mono>{data.currentVersion}</Mono>.
               </p>
             </>
           ) : (
-            <p>
-              Будут восстановлены сохранённые файлы версии <Mono>{rollbackTarget}</Mono>, после чего процесс выполнит бесшовный перезапуск (<Mono>SIGUSR2</Mono>). Панель обновится автоматически.
+            <p title="Бесшовная передача процесса (SIGUSR2)">
+              Будут восстановлены сохранённые файлы версии <Mono>{rollbackTarget}</Mono>, после чего RouteHub выполнит бесшовный перезапуск. Панель обновится автоматически.
             </p>
           )}
         </div>

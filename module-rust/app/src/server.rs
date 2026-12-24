@@ -91,7 +91,7 @@ pub(crate) struct App {
     pub(crate) diagnostics: crate::diagnostics_api::Diagnostics,
     pub(crate) hit_log: Arc<crate::hit_log::HitLog>,
     tproxy_probe: RwLock<Option<crate::lan::TproxyProbe>>,
-    dns: crate::dns::DnsControl,
+    pub(crate) dns: crate::dns::DnsControl,
     xray_core_meta: RwLock<crate::core_store::XrayCoreMeta>,
     managed_awg_ports: RwLock<std::collections::HashMap<String, u16>>,
     geo_slot: tokio::sync::Semaphore,
@@ -145,6 +145,7 @@ enum WorkerMessage {
     Core(ManagedCore, oneshot::Sender<Result<(), ServerError>>),
     GeoBatch(
         GeoBatch,
+        bool,
         oneshot::Sender<Result<GeoBatchSummary, ServerError>>,
     ),
     PruneRevisions(usize, oneshot::Sender<Result<u64, ServerError>>),
@@ -193,13 +194,20 @@ enum RuntimeChange {
     Zapret(ZapretChange),
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ApplyOutcome {
+    pub revision: String,
+    pub revision_number: u64,
+    pub hot_reloaded: bool,
+}
+
 struct PlanChange {
     expected: String,
     next: Plan,
     status_only: bool,
     non_dataplane: bool,
     meta: Option<(String, String)>,
-    result: oneshot::Sender<Result<String, ServerError>>,
+    result: oneshot::Sender<Result<ApplyOutcome, ServerError>>,
 }
 
 impl App {
@@ -605,6 +613,14 @@ impl App {
     }
 
     async fn refresh_geo_ids(&self, ids: Vec<String>) -> Result<GeoBatchSummary, ServerError> {
+        self.refresh_geo_ids_with_force(ids, false).await
+    }
+
+    async fn refresh_geo_ids_with_force(
+        &self,
+        ids: Vec<String>,
+        force: bool,
+    ) -> Result<GeoBatchSummary, ServerError> {
         if ids.is_empty() {
             return Ok(GeoBatchSummary::default());
         }
@@ -613,17 +629,35 @@ impl App {
             message: "Дождитесь текущего обновления GeoIP".into(),
         })?;
         let fallback = self.socks_fallback();
-        let batch = self
+        let batch = match self
             .snapshot()
             .geo
-            .prepare_batch(&ids, fallback.as_ref())
+            .prepare_batch_with_force(&ids, fallback.as_ref(), force)
             .await
-            .map_err(ServerError::apply)?;
+        {
+            Ok(batch) => batch,
+            Err(err) => {
+                self.alerts.notify(
+                    crate::alerts::AlertKind::GeoUpdateFailed,
+                    "Ошибка обновления баз GeoIP",
+                    err.to_string(),
+                );
+                return Err(ServerError::apply(err));
+            }
+        };
         let (result, recv) = oneshot::channel();
         self.updates
-            .try_send(WorkerMessage::GeoBatch(batch, result))
+            .try_send(WorkerMessage::GeoBatch(batch, force, result))
             .map_err(|_| ServerError::unavailable())?;
-        recv.await.map_err(|_| ServerError::unavailable())?
+        let outcome = recv.await.map_err(|_| ServerError::unavailable())?;
+        if let Err(err) = &outcome {
+            self.alerts.notify(
+                crate::alerts::AlertKind::GeoUpdateFailed,
+                "Ошибка обновления баз GeoIP",
+                &err.message,
+            );
+        }
+        outcome
     }
 
     pub(crate) fn runtime_xray_version(&self) -> String {
@@ -661,7 +695,9 @@ impl App {
     }
 
     pub(crate) async fn commit(&self, expected: &str, next: Plan) -> Result<String, ServerError> {
-        self.submit(expected, next, false, false, None).await
+        self.submit(expected, next, false, false, None)
+            .await
+            .map(|o| o.revision)
     }
 
     pub(crate) async fn commit_edit(
@@ -672,6 +708,19 @@ impl App {
         by: String,
         note: String,
     ) -> Result<String, ServerError> {
+        self.submit(expected, next, false, non_dataplane, Some((by, note)))
+            .await
+            .map(|o| o.revision)
+    }
+
+    pub(crate) async fn commit_edit_outcome(
+        &self,
+        expected: &str,
+        next: Plan,
+        non_dataplane: bool,
+        by: String,
+        note: String,
+    ) -> Result<ApplyOutcome, ServerError> {
         self.submit(expected, next, false, non_dataplane, Some((by, note)))
             .await
     }
@@ -693,7 +742,7 @@ impl App {
         status_only: bool,
         non_dataplane: bool,
         meta: Option<(String, String)>,
-    ) -> Result<String, ServerError> {
+    ) -> Result<ApplyOutcome, ServerError> {
         let (result, recv) = oneshot::channel();
         self.updates
             .try_send(WorkerMessage::Plan(Box::new(PlanChange {
@@ -1693,6 +1742,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         .route("/api/panel/logs", get(panel_logs))
         .route("/api/panel/revisions", get(revisions))
         .route("/api/panel/revisions/restore", post(restore_revision))
+        .route("/api/panel/rules/quick-domain", post(quick_domain))
         .route("/api/panel/apply/preview", post(preview_plan))
         .route("/api/panel/saved-checks/results", get(saved_check_results))
         .route("/api/backup", post(backup))
@@ -2228,10 +2278,10 @@ async fn handle_worker_message(worker: &mut Worker, message: Option<WorkerMessag
             }
             true
         }
-        Some(WorkerMessage::GeoBatch(batch, result)) => {
+        Some(WorkerMessage::GeoBatch(batch, force, result)) => {
             let _ = result.send(
                 worker
-                    .change_geo_batch(batch)
+                    .change_geo_batch(batch, force)
                     .await
                     .map_err(ServerError::apply),
             );
@@ -3654,9 +3704,14 @@ impl Worker {
         Ok(())
     }
 
-    async fn change_geo_batch(&mut self, batch: GeoBatch) -> Result<GeoBatchSummary> {
+    async fn change_geo_batch(
+        &mut self,
+        mut batch: GeoBatch,
+        force: bool,
+    ) -> Result<GeoBatchSummary> {
         let active = self.app.snapshot();
         let plan = &active.plan;
+        batch.apply_shrink_guard(&active.geo, &plan.rules, &plan.devices, force);
         let updated_names: Vec<String> = batch
             .updates
             .iter()
@@ -3665,6 +3720,7 @@ impl Worker {
         let updated_count = batch.updates.len();
         let up_to_date_count = batch.up_to_date.len();
         let failures = batch.failures.clone();
+        let rollbacks = batch.rollbacks.clone();
 
         let geo = Arc::new(batch.candidate(&active.geo)?);
         let has_updates = !batch.updates.is_empty();
@@ -3793,44 +3849,74 @@ impl Worker {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(updated);
 
+        let failed_total = failures.len() + rollbacks.len();
         let summary = GeoBatchSummary {
             updated: updated_count,
             unchanged: up_to_date_count,
-            failed: failures.len(),
+            failed: failed_total,
             reloaded,
         };
 
+        let all_failed_bail = updated_names.is_empty()
+            && up_to_date_count == 0
+            && rollbacks.is_empty()
+            && !failures.is_empty();
+        if (!failures.is_empty() || !rollbacks.is_empty()) && !all_failed_bail {
+            let mut alert_parts: Vec<String> = failures
+                .iter()
+                .map(|(id, _, err, _)| format!("{id}: {err}"))
+                .collect();
+            alert_parts.extend(
+                rollbacks
+                    .iter()
+                    .map(|rb| format!("{}: {}", rb.id, rb.error)),
+            );
+            self.app.alerts.notify(
+                crate::alerts::AlertKind::GeoUpdateFailed,
+                if !rollbacks.is_empty() && failures.is_empty() {
+                    "Обновление GeoIP отклонено защитой"
+                } else {
+                    "Ошибка обновления баз GeoIP"
+                },
+                alert_parts.join("; "),
+            );
+        }
+
         if !updated_names.is_empty() {
-            let detail = if failures.is_empty() {
+            let detail = if failed_total == 0 {
                 format!("Обновлено: {}", updated_names.join(", "))
             } else {
                 format!(
-                    "Обновлено: {}; ошибки: {}",
+                    "Обновлено: {}; ошибки/откаты: {}",
                     updated_names.join(", "),
-                    failures.len()
+                    failed_total
                 )
             };
             self.app.diagnostics.event(
                 "update",
-                if failures.is_empty() { "ok" } else { "warn" },
+                if failed_total == 0 { "ok" } else { "warn" },
                 "GeoIP",
                 "Обновление баз GeoIP",
                 detail,
             );
-        } else if !failures.is_empty() {
-            let detail = failures
+        } else if failed_total > 0 {
+            let mut details: Vec<String> = failures
                 .iter()
                 .map(|(id, _, err, _)| format!("{id}: {err}"))
-                .collect::<Vec<_>>()
-                .join("; ");
+                .collect();
+            details.extend(
+                rollbacks
+                    .iter()
+                    .map(|rb| format!("{}: {}", rb.id, rb.error)),
+            );
             self.app.diagnostics.event(
                 "update",
                 "warn",
                 "GeoIP",
                 "Ошибка обновления баз GeoIP",
-                detail,
+                details.join("; "),
             );
-            if up_to_date_count == 0 {
+            if up_to_date_count == 0 && rollbacks.is_empty() && !failures.is_empty() {
                 anyhow::bail!("{}", failures[0].2);
             }
         }
@@ -4254,7 +4340,7 @@ impl Worker {
         status_only: bool,
         non_dataplane: bool,
         meta: Option<(String, String)>,
-    ) -> Result<String, ServerError> {
+    ) -> Result<ApplyOutcome, ServerError> {
         if !status_only {
             self.trial_lock_error()?;
         }
@@ -4306,12 +4392,17 @@ impl Worker {
                 })
                 .map_err(ServerError::apply)?;
             transaction::refresh_config_hash(&history, &self.config, &published.plan);
+            let revision_number = published.revision_number;
             *self
                 .app
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(published);
-            return Ok(revision);
+            return Ok(ApplyOutcome {
+                revision,
+                revision_number,
+                hot_reloaded: false,
+            });
         }
         if let Some(error) = crate::saved_checks::compare(
             (&active.plan, &active.configured),
@@ -4358,13 +4449,18 @@ impl Worker {
                 )
                 .map_err(ServerError::apply)?;
             }
+            let revision_number = published.revision_number;
             *self
                 .app
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(published);
             transaction::prune(&history);
-            return Ok(revision);
+            return Ok(ApplyOutcome {
+                revision,
+                revision_number,
+                hot_reloaded: false,
+            });
         }
         let mut prepared = self
             .selected
@@ -4433,10 +4529,11 @@ impl Worker {
                 .await
                 .map(|()| changed)
         };
-        let _restarted = result.map_err(|err| {
+        let restarted = result.map_err(|err| {
             let _ = std::fs::remove_file(&snapshot);
             ServerError::apply(err)
         })?;
+        let was_hot_reloaded = hot_reload && !restarted;
         if extra_segments_changed {
             let mut capture_touched = false;
             let sync_err: Option<String> = match self
@@ -4575,13 +4672,18 @@ impl Worker {
             )
             .map_err(ServerError::apply)?;
         }
+        let revision_number = published.revision_number;
         *self
             .app
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(published);
         transaction::prune(&history);
-        Ok(revision)
+        Ok(ApplyOutcome {
+            revision,
+            revision_number,
+            hot_reloaded: was_hot_reloaded,
+        })
     }
 
     async fn activate(
@@ -6047,11 +6149,471 @@ async fn dns_log(State(app): State<Arc<App>>, uri: Uri) -> Response {
         }
     }
 
-    Json(
+    let search_q = q.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let fetch_limit = if search_q.is_some() { 600 } else { limit };
+    let mut log_snapshot =
         app.dns
-            .query_log_snapshot(only_blocked, q.as_deref(), client.as_deref(), limit),
-    )
-    .into_response()
+            .query_log_snapshot(only_blocked, None, client.as_deref(), fetch_limit);
+    let active = app.snapshot();
+    let neighbors = if app.capture_active {
+        app.topology
+            .snapshot(&active.plan, true)
+            .await
+            .neighbors()
+            .to_vec()
+    } else {
+        Vec::new()
+    };
+    enrich_dns_log_entries(
+        &mut log_snapshot.entries,
+        &active.plan,
+        &active.policy,
+        &neighbors,
+    );
+    if let Some(needle) = search_q {
+        filter_dns_log_entries(&mut log_snapshot.entries, needle, limit);
+    }
+    Json(log_snapshot).into_response()
+}
+
+fn filter_dns_log_entries(entries: &mut Vec<crate::dns::DnsLogEntry>, needle: &str, limit: usize) {
+    let needle_lower = needle.to_lowercase();
+    entries.retain(|entry| {
+        entry.domain.to_lowercase().contains(&needle_lower)
+            || entry.client.to_lowercase().contains(&needle_lower)
+            || entry
+                .answer
+                .as_deref()
+                .is_some_and(|a| a.to_lowercase().contains(&needle_lower))
+            || entry
+                .device_name
+                .as_deref()
+                .is_some_and(|n| n.to_lowercase().contains(&needle_lower))
+            || entry
+                .matched_rule_name
+                .as_deref()
+                .is_some_and(|r| r.to_lowercase().contains(&needle_lower))
+    });
+    entries.truncate(limit);
+}
+
+fn enrich_dns_log_entries(
+    entries: &mut [crate::dns::DnsLogEntry],
+    plan: &Plan,
+    policy: &routehub_policy::Plan,
+    neighbors: &[routehub_policy::Neighbor],
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut device_by_ip: std::collections::HashMap<&str, (Option<String>, Option<String>)> =
+        std::collections::HashMap::new();
+    for neighbor in neighbors {
+        let id = (!neighbor.mac.is_empty()).then(|| neighbor.mac.clone());
+        let name = (!neighbor.label.is_empty()).then(|| neighbor.label.clone());
+        device_by_ip.insert(neighbor.address.as_str(), (id, name));
+    }
+    for device in &plan.devices {
+        for addr in &device.addresses {
+            let slot = device_by_ip
+                .entry(addr.as_str())
+                .or_insert_with(|| (None, None));
+            if !device.mac.is_empty() {
+                slot.0 = Some(device.mac.clone());
+            }
+            if !device.label.is_empty() {
+                slot.1 = Some(device.label.clone());
+            }
+        }
+    }
+
+    for entry in entries {
+        let canonical_client = entry
+            .client
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map(|ip| ip.to_canonical());
+        let lookup_key = canonical_client
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| entry.client.clone());
+        let (device_id, device_name) = device_by_ip
+            .get(lookup_key.as_str())
+            .cloned()
+            .unwrap_or((None, None));
+        entry.device_id = device_id.clone();
+        entry.device_name = device_name;
+
+        if entry.domain.is_empty() {
+            continue;
+        }
+        // Canonicalize to valid LAN IPv4 before passing client_ip into policy.evaluate()
+        // so IPv6 or loopback clients never trigger engine.rs IPv4 validation errors.
+        let valid_v4 = canonical_client.and_then(|ip| match ip {
+            std::net::IpAddr::V4(v4)
+                if !v4.is_unspecified()
+                    && !v4.is_loopback()
+                    && !v4.is_link_local()
+                    && !v4.is_multicast()
+                    && !v4.is_broadcast() =>
+            {
+                Some(v4.to_string())
+            }
+            _ => None,
+        });
+        let (client_ip, client_mac) = match valid_v4 {
+            Some(v4) => (v4, device_id.unwrap_or_default()),
+            None => (String::new(), String::new()),
+        };
+        let dest = routehub_policy::Destination {
+            host: entry.domain.clone(),
+            network: "tcp".into(),
+            port: 443,
+            client_ip,
+            client_mac,
+            ..Default::default()
+        };
+        if let Ok(decision) = policy.evaluate(&dest) {
+            entry.route_action =
+                Some(crate::hit_log::classify_action(&decision.target, plan).to_owned());
+            entry.matched_rule_name = (!decision.rule.is_empty()).then_some(decision.rule);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct QuickDomainRequest {
+    domain: String,
+    action: String,
+    #[serde(default)]
+    device_mac: Option<String>,
+}
+
+fn validate_quick_domain(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('*')
+        || trimmed.contains(':')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Укажите корректный домен без схемы, пути, порта и подстановок");
+    }
+    let stripped = trimmed.trim_end_matches('.');
+    if stripped.is_empty() || stripped.starts_with('.') || stripped.contains("..") {
+        return Err("Укажите корректный домен");
+    }
+    if stripped.parse::<std::net::IpAddr>().is_ok() {
+        return Err("Укажите доменное имя, а не IP-адрес");
+    }
+    let Some(normalized) = routehub_policy::normalize_routing_domain(stripped) else {
+        return Err("Некорректное доменное имя");
+    };
+    if !normalized.contains('.') || normalized.parse::<std::net::IpAddr>().is_ok() {
+        return Err("Укажите корректное доменное имя (например, example.com)");
+    }
+    Ok(normalized)
+}
+
+fn is_unscoped_exact_domain_rule(rule: &routehub_policy::Rule, domain: &str) -> bool {
+    rule.cidr.trim().is_empty()
+        && rule.geo_ip.trim().is_empty()
+        && rule.geo_site.trim().is_empty()
+        && rule.named_set.trim().is_empty()
+        && rule.network.trim().is_empty()
+        && rule.port == 0
+        && !rule.exact
+        && (rule.match_kind.is_empty()
+            || rule.match_kind.eq_ignore_ascii_case("auto")
+            || rule.match_kind.eq_ignore_ascii_case("suffix"))
+        && routehub_policy::normalize_routing_domain(&rule.domain).as_deref() == Some(domain)
+}
+
+fn unique_quick_rule_name(
+    domain: &str,
+    existing_rules: &[routehub_policy::Rule],
+    include_synthetic_zapret: bool,
+) -> String {
+    let mut used: std::collections::HashSet<String> = existing_rules
+        .iter()
+        .map(|r| r.name.trim().to_owned())
+        .collect();
+    if include_synthetic_zapret {
+        for (title, hosts) in [
+            ("YouTube", crate::zapret::YOUTUBE_DOMAINS),
+            ("Discord", crate::zapret::DISCORD_DOMAINS),
+        ] {
+            for host in hosts.split(',') {
+                used.insert(format!("Zapret {title} · {host}"));
+            }
+        }
+    }
+    if !used.contains(domain) {
+        return domain.to_owned();
+    }
+    let quick = format!("Быстрое · {domain}");
+    if !used.contains(&quick) {
+        return quick;
+    }
+    for n in 2..=10_000_usize {
+        let candidate = format!("{domain} #{n}");
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+    }
+    format!("quick-{domain}")
+}
+
+fn upsert_quick_domain_rule(
+    rules: &mut Vec<routehub_policy::Rule>,
+    domain: &str,
+    target: &str,
+    include_synthetic_zapret: bool,
+) -> String {
+    if let Some(pos) = rules
+        .iter()
+        .position(|rule| is_unscoped_exact_domain_rule(rule, domain))
+    {
+        let mut rule = rules.remove(pos);
+        rule.target = target.to_owned();
+        rule.disabled = false;
+        let name = rule.name.clone();
+        rules.insert(0, rule);
+        return name;
+    }
+    let name = unique_quick_rule_name(domain, rules, include_synthetic_zapret);
+    rules.insert(
+        0,
+        routehub_policy::Rule {
+            name: name.clone(),
+            domain: domain.to_owned(),
+            target: target.to_owned(),
+            ..Default::default()
+        },
+    );
+    name
+}
+
+fn verified_dhcp_addresses_for_mac(bindings: &[Binding], target_mac: &str) -> Vec<String> {
+    let mut owners: std::collections::HashMap<
+        std::net::Ipv4Addr,
+        std::collections::HashMap<String, bool>,
+    > = std::collections::HashMap::new();
+    for row in bindings {
+        let Ok(mac) = routehub_policy::normalize_mac(&row.mac) else {
+            continue;
+        };
+        let Ok(ip) = row.address.parse::<std::net::Ipv4Addr>() else {
+            continue;
+        };
+        if ip.is_unspecified()
+            || ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_multicast()
+            || ip.is_broadcast()
+        {
+            continue;
+        }
+        let fixed = owners.entry(ip).or_default().entry(mac).or_default();
+        *fixed |= row.fixed;
+    }
+    let mut verified: Vec<std::net::Ipv4Addr> = owners
+        .into_iter()
+        .filter_map(|(ip, map)| {
+            (map.len() == 1 && map.get(target_mac).copied().unwrap_or(false)).then_some(ip)
+        })
+        .collect();
+    verified.sort_unstable();
+    verified.into_iter().map(|ip| ip.to_string()).collect()
+}
+
+fn apply_quick_domain_for_device(
+    devices: &mut Vec<routehub_policy::Device>,
+    mac: &str,
+    verified_addresses: Vec<String>,
+    fallback_label: String,
+    domain: &str,
+    target: &str,
+) -> Result<String, &'static str> {
+    if let Some(device) = devices
+        .iter_mut()
+        .find(|d| routehub_policy::normalize_mac(&d.mac).ok().as_deref() == Some(mac))
+    {
+        if device.mode == "fixed" {
+            return Err(
+                "Устройство использует фиксированный маршрут (fixed): снимите фиксацию перед добавлением правил",
+            );
+        }
+        if device.mode.is_empty() || device.mode == "global" {
+            device.mode = "inherit".into();
+            device.default_target.clear();
+            device.addresses = verified_addresses;
+        } else if device.addresses.is_empty() {
+            device.addresses = verified_addresses;
+        }
+        Ok(upsert_quick_domain_rule(
+            &mut device.rules,
+            domain,
+            target,
+            false,
+        ))
+    } else {
+        let mut rules = Vec::new();
+        let name = upsert_quick_domain_rule(&mut rules, domain, target, false);
+        devices.push(routehub_policy::Device {
+            mac: mac.to_owned(),
+            label: fallback_label,
+            addresses: verified_addresses,
+            mode: "inherit".into(),
+            default_target: String::new(),
+            rules,
+        });
+        Ok(name)
+    }
+}
+
+async fn quick_domain(State(app): State<Arc<App>>, request: Request) -> Response {
+    let input: QuickDomainRequest = match authenticated_json(&app, request, 4096).await {
+        Ok(input) => input,
+        Err(response) => return *response,
+    };
+    let domain = match validate_quick_domain(&input.domain) {
+        Ok(d) => d,
+        Err(msg) => return error(StatusCode::BAD_REQUEST, msg),
+    };
+    let action = input.action.trim().to_ascii_lowercase();
+    let target = match action.as_str() {
+        "vpn" => "@vpn",
+        "direct" => "direct",
+        "zapret" => "zapret",
+        "block" => "@block",
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Укажите действие: vpn, direct, zapret или block",
+            );
+        }
+    };
+    let requested_mac = match input
+        .device_mac
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match routehub_policy::normalize_mac(raw) {
+            Ok(mac) => Some(mac),
+            Err(msg) => return error(StatusCode::BAD_REQUEST, &msg),
+        },
+        None => None,
+    };
+    if app.has_pending_lan_trial() {
+        return error(
+            StatusCode::CONFLICT,
+            crate::lan_mode_api::TRIAL_LOCK_MESSAGE,
+        );
+    }
+
+    for attempt in 0..3_usize {
+        if app.has_pending_lan_trial() {
+            return error(
+                StatusCode::CONFLICT,
+                crate::lan_mode_api::TRIAL_LOCK_MESSAGE,
+            );
+        }
+        let active = app.snapshot();
+        if action == "zapret" {
+            let zapret_active = active.plan.zapret
+                && (active.runtime["zapret"]["youtube"]["enabled"] == true
+                    || active.runtime["zapret"]["discord"]["enabled"] == true);
+            if !zapret_active {
+                return error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Zapret не активен: включите сервис YouTube или Discord перед добавлением правила",
+                );
+            }
+        }
+
+        let mut next = active.plan.clone();
+        let rule_name = if let Some(mac) = requested_mac.as_deref() {
+            let Some(bindings) =
+                inventory_for(&app.topology, &active.plan, app.capture_active).await
+            else {
+                return error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Для правил отдельных устройств нужен активный перехват LAN и подтверждённая привязка DHCP",
+                );
+            };
+            let verified_addresses = verified_dhcp_addresses_for_mac(&bindings, mac);
+            if verified_addresses.is_empty() {
+                return error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Устройство не имеет подтверждённой уникальной привязки DHCP",
+                );
+            }
+            let fallback_label = if next
+                .devices
+                .iter()
+                .any(|d| routehub_policy::normalize_mac(&d.mac).ok().as_deref() == Some(mac))
+            {
+                String::new()
+            } else {
+                app.topology
+                    .snapshot(&active.plan, true)
+                    .await
+                    .neighbors()
+                    .iter()
+                    .find(|n| routehub_policy::normalize_mac(&n.mac).ok().as_deref() == Some(mac))
+                    .map(|n| n.label.clone())
+                    .unwrap_or_default()
+            };
+            match apply_quick_domain_for_device(
+                &mut next.devices,
+                mac,
+                verified_addresses,
+                fallback_label,
+                &domain,
+                target,
+            ) {
+                Ok(name) => name,
+                Err(msg) => return error(StatusCode::UNPROCESSABLE_ENTITY, msg),
+            }
+        } else {
+            upsert_quick_domain_rule(&mut next.rules, &domain, target, true)
+        };
+
+        let note = match requested_mac.as_deref() {
+            Some(mac) => format!("Быстрое правило ({mac}): {domain} → {action}"),
+            None => format!("Быстрое правило: {domain} → {action}"),
+        };
+        match app
+            .commit_edit_outcome(&active.revision, next, false, "Панель".into(), note)
+            .await
+        {
+            Ok(outcome) => {
+                return Json(json!({
+                    "ok": true,
+                    "domain": domain,
+                    "action": action,
+                    "ruleName": rule_name,
+                    "hotReloaded": outcome.hot_reloaded,
+                    "revision": outcome.revision_number,
+                }))
+                .into_response();
+            }
+            Err(err)
+                if err.status == StatusCode::CONFLICT
+                    && !app.has_pending_lan_trial()
+                    && attempt < 2 =>
+            {
+                continue;
+            }
+            Err(err) => return err.into_response(),
+        }
+    }
+    ServerError::conflict().into_response()
 }
 
 #[derive(Deserialize)]
@@ -6220,7 +6782,7 @@ async fn capabilities(State(app): State<Arc<App>>) -> Json<Value> {
         "perDeviceDns":availability(false,"Резолвер использует единую политику DNS"),
         "zapret":zapret_action,
         "gameRouting":{"routeAtOpen":availability(lan,"Для прямого маршрута новых TCP-соединений нужен действующий перехват LAN"),
-            "udpRouteAtOpen":availability(false,"UDP-сигнатуры доступны для наблюдения"),
+            "udpRouteAtOpen":availability(lan && mode == "tproxy","Для прямого маршрута UDP нужен режим TPROXY"),
             "lateSignalPriority":availability(false,"Наблюдение Netfilter показывает совпадения и не управляет открытыми соединениями"),
             "intelliQos":availability(false,"Категорийный приоритет настраивается в KeeneticOS"),
             "strictPriority":availability(false,"Управление сетевым приоритетом отдельных потоков недоступно")},
@@ -6585,28 +7147,53 @@ async fn boot_check(State(app): State<Arc<App>>, request: Request) -> Response {
     Json(json!({"checks":checks})).into_response()
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct GeoRequest {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
+    id: Option<String>,
     all: bool,
+    force: bool,
 }
 
 async fn geo_update(State(app): State<Arc<App>>, request: Request) -> Response {
-    let input: GeoRequest = match authenticated_json(&app, request, 1024).await {
-        Ok(input) => input,
-        Err(response) => return *response,
+    if !app.auth.can_edit()
+        || !Auth::same_origin(request.headers())
+        || !app.auth.authorized(request.headers())
+    {
+        return error(StatusCode::FORBIDDEN, "Доступ к управлению запрещён");
+    }
+    let content_type_is_json = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        == Some("application/json");
+    let bytes = match body::to_bytes(request.into_body(), 1024).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::BAD_REQUEST, "Некорректный запрос управления"),
     };
-    let ids = if input.all || input.id == "*" {
-        app.snapshot().geo.source_ids()
-    } else if input.id.is_empty() {
-        return error(StatusCode::BAD_REQUEST, "укажите источник GeoIP");
+    let input: GeoRequest = if bytes.iter().all(u8::is_ascii_whitespace) {
+        GeoRequest::default()
     } else {
-        vec![input.id]
+        if !content_type_is_json {
+            return error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Требуется application/json",
+            );
+        }
+        match serde_json::from_slice(&bytes) {
+            Ok(parsed) => parsed,
+            Err(_) => return error(StatusCode::BAD_REQUEST, "Некорректный запрос управления"),
+        }
     };
-    let summary = match app.refresh_geo_ids(ids).await {
+    let id_trimmed = input.id.as_deref().map(str::trim).unwrap_or("");
+    let ids = if input.all || id_trimmed.is_empty() || id_trimmed == "*" {
+        app.snapshot().geo.source_ids()
+    } else {
+        vec![id_trimmed.to_owned()]
+    };
+    let summary = match app.refresh_geo_ids_with_force(ids, input.force).await {
         Ok(summary) => summary,
         Err(err) => return err.into_response(),
     };
@@ -6976,8 +7563,25 @@ mod tests {
 
         let tproxy_mode = active_lan_mode(true, Some(&tproxy));
         let redirect_mode = active_lan_mode(true, Some(&redirect));
-        let counters_tp = zapret.counters(tproxy_mode).await.unwrap();
-        let counters_rd = zapret.counters(redirect_mode).await.unwrap();
+        let mut counters_tp = None;
+        for _ in 0..5 {
+            if let Some(c) = zapret.counters(tproxy_mode).await {
+                counters_tp = Some(c);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let counters_tp = counters_tp.expect("zapret counters helper should succeed for tproxy");
+        let mut counters_rd = None;
+        for _ in 0..5 {
+            if let Some(c) = zapret.counters(redirect_mode).await {
+                counters_rd = Some(c);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let counters_rd =
+            counters_rd.expect("zapret counters helper should succeed for redirect-tcp");
 
         let plan = Plan::default();
         let selected = Selected::default();
@@ -9511,5 +10115,576 @@ mod tests {
                 .is_some_and(|w| w.contains("без перехвата LAN"))
         );
         let _ = engine3.stop().await;
+    }
+
+    #[test]
+    fn dns_log_enrichment_handles_ipv4_ipv6_canonicalization_devices_and_at_vpn() {
+        let plan = Plan {
+            profiles: vec![routehub_subscriptions::Profile {
+                id: "vpn-nl".into(),
+                protocol: "vless".into(),
+                uri: "vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443".into(),
+                ..Default::default()
+            }],
+            rules: vec![
+                routehub_policy::Rule {
+                    name: "Quick VPN".into(),
+                    domain: "blocked-by-isp.example".into(),
+                    target: "@vpn".into(),
+                    ..Default::default()
+                },
+                routehub_policy::Rule {
+                    name: "Block Ads".into(),
+                    domain: "ads.example".into(),
+                    target: "@block".into(),
+                    ..Default::default()
+                },
+            ],
+            devices: vec![routehub_policy::Device {
+                mac: "aa:bb:cc:dd:ee:01".into(),
+                label: "Desktop".into(),
+                addresses: vec!["192.168.1.42".into()],
+                mode: "inherit".into(),
+                ..Default::default()
+            }],
+            ..Plan::default()
+        };
+        let policy = plan.policy(false, None, &GeoCache::default()).unwrap();
+        let make_entry = |id, client: &str, domain: &str| crate::dns::DnsLogEntry {
+            id,
+            at: "2026-12-24T10:00:00.000Z".into(),
+            client: client.into(),
+            domain: domain.into(),
+            qtype: "A".into(),
+            outcome: "allowed",
+            latency_ms: 5,
+            upstream: Some("1.1.1.1".into()),
+            answer: Some("93.184.216.34".into()),
+            device_id: None,
+            device_name: None,
+            route_action: None,
+            matched_rule_name: None,
+        };
+        let mut entries = vec![
+            // IPv4-mapped IPv6 client must canonicalize to 192.168.1.42 and match Desktop + @vpn!
+            make_entry(1, "::ffff:192.168.1.42", "sub.blocked-by-isp.example"),
+            // Pure IPv6 client must NOT fail policy.evaluate()!
+            make_entry(2, "fe80::1", "ads.example"),
+            // Loopback client must NOT fail policy.evaluate()!
+            make_entry(3, "127.0.0.1", "direct.example"),
+        ];
+        enrich_dns_log_entries(&mut entries, &plan, &policy, &[]);
+
+        assert_eq!(entries[0].device_id.as_deref(), Some("aa:bb:cc:dd:ee:01"));
+        assert_eq!(entries[0].device_name.as_deref(), Some("Desktop"));
+        assert_eq!(entries[0].route_action.as_deref(), Some("vpn"));
+        assert_eq!(entries[0].matched_rule_name.as_deref(), Some("Quick VPN"));
+
+        assert_eq!(entries[1].device_id, None);
+        assert_eq!(entries[1].route_action.as_deref(), Some("block"));
+        assert_eq!(entries[1].matched_rule_name.as_deref(), Some("Block Ads"));
+
+        assert_eq!(entries[2].route_action.as_deref(), Some("direct"));
+        assert_eq!(entries[2].matched_rule_name, None);
+    }
+
+    #[tokio::test]
+    async fn quick_domain_auth_validation_dedup_zapret_guard_fixed_device_and_hot_reload() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let data_dir = dir.path().join("data");
+        let rt_dir = dir.path().join("rt");
+        let helper_dir = data_dir.join("helpers");
+        std::fs::create_dir_all(&helper_dir).unwrap();
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let access_log_path = rt_dir.join(crate::hit_log::ACCESS_LOG_FILENAME);
+
+        let socks_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = socks_probe.local_addr().unwrap().port();
+        drop(socks_probe);
+
+        // Mock xray supporting version, -test, run (SOCKS5 + routing API unix socket), AND `api adrules` hot-reload!
+        let mock_xray = dir.path().join("mock-xray");
+        std::fs::write(
+            &mock_xray,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"Xray 26.11.9\"; exit 0; fi\nif [ \"$1\" = \"api\" ]; then exit 0; fi\nfor arg in \"$@\"; do if [ \"$arg\" = \"-test\" ]; then exit 0; fi; done\nexec python3 -c \"import json, socket, signal, sys\nfor i, a in enumerate(sys.argv):\n    if a == '-c' and i + 1 < len(sys.argv):\n        try:\n            d = json.load(open(sys.argv[i + 1]))\n            p = d.get('api', {{}}).get('listen')\n            if p:\n                u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n                u.bind(p)\n                u.listen(1)\n        except Exception:\n            pass\ns = socket.socket()\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', {socks_port}))\ns.listen(5)\nsignal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\nwhile True:\n    c, _ = s.accept()\n    c.recv(3)\n    c.sendall(b'\\\\x05\\\\x00')\n    c.close()\n\" \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_xray, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config_path = data_dir.join("config.json");
+        let mut live_plan = Plan {
+            panel_host: "127.0.0.1".into(),
+            panel_port: 18952,
+            socks_port,
+            profiles: vec![routehub_subscriptions::Profile {
+                id: "vpn-nl".into(),
+                protocol: "vless".into(),
+                uri: "vless://11111111-1111-1111-1111-111111111111@198.51.100.1:443".into(),
+                ..Default::default()
+            }],
+            rules: vec![routehub_policy::Rule {
+                name: "Existing Rule".into(),
+                domain: "keep.example".into(),
+                target: "direct".into(),
+                ..Default::default()
+            }],
+            devices: vec![routehub_policy::Device {
+                mac: "aa:bb:cc:dd:ee:ff".into(),
+                label: "Fixed TV".into(),
+                addresses: vec!["192.168.1.90".into()],
+                mode: "fixed".into(),
+                default_target: "direct".into(),
+                ..Default::default()
+            }],
+            ..Plan::default()
+        };
+        let geo = Arc::new(GeoCache::default());
+        live_plan.normalize(&geo).unwrap();
+        transaction::stage(&config_path, &live_plan)
+            .unwrap()
+            .persist(&config_path)
+            .unwrap();
+
+        let live_selected = Selected {
+            vpn: true,
+            profile: "vpn-nl".into(),
+            ..Default::default()
+        };
+        let live_settings = Settings::default();
+        let published = publish(
+            live_plan.clone(),
+            &live_selected,
+            "26.11.9",
+            &live_settings.boot,
+            "55555555555555555555555555555555".into(),
+            1,
+            None,
+            geo,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+
+        let prepared = live_selected
+            .apply_with_groups(published.plan.clone(), &std::collections::HashMap::new());
+        let mut initial_compiled = xray::compile_runtime(
+            &prepared,
+            false,
+            &published.policy,
+            &std::collections::HashMap::new(),
+            &published.geo,
+        )
+        .unwrap();
+        xray::set_access_log(&mut initial_compiled.json, &access_log_path);
+        let initial_cfg = initial_compiled
+            .write(&rt_dir, &published.geo, None)
+            .unwrap();
+        let initial_digest = initial_cfg.fingerprint().unwrap();
+        let engine = xray::Engine::start(
+            mock_xray.clone(),
+            initial_cfg,
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, socks_port)),
+            "26.11.9",
+        )
+        .await
+        .unwrap();
+
+        let key = "0123456789abcdef0123456789abcdef".to_owned();
+        let auth = Arc::new(Auth::new(
+            data_dir.join("panel-password.json"),
+            Some(key.clone()),
+        ));
+        let dns = crate::dns::DnsControl::start(
+            data_dir.clone(),
+            None,
+            "127.0.0.0/8".parse().unwrap(),
+            None,
+            None,
+            false,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let (updates, receiver) = mpsc::channel(8);
+        let (alerts, _alerts_rx) = crate::alerts::AlertDispatcher::load(&data_dir);
+        let telemetry = Arc::new(crate::telemetry::Telemetry::with_alerts(
+            data_dir.clone(),
+            Some(alerts.clone()),
+        ));
+        let zapret = Arc::new(Zapret::new(helper_dir.clone(), data_dir.clone()));
+
+        let app = Arc::new(App {
+            authority: "127.0.0.1:18952".into(),
+            allowed: "127.0.0.0/8".parse().unwrap(),
+            auth,
+            state: RwLock::new(Arc::new(published)),
+            status: json!({}),
+            log: None,
+            config_path: config_path.clone(),
+            helper_dir,
+            engine_path: mock_xray,
+            data_dir: data_dir.clone(),
+            updates,
+            topology: crate::topology::TopologyCache::default(),
+            capture_active: false,
+            effective_lan_mode: RwLock::new(String::new()),
+            lan_trial_view: RwLock::new(None),
+            telemetry,
+            zapret,
+            health: None,
+            subscriptions: Default::default(),
+            core_runtime_dir: rt_dir.clone(),
+            cores: Default::default(),
+            updater: Default::default(),
+            storage: crate::storage::StorageState::load(&data_dir),
+            diagnostics: crate::diagnostics_api::Diagnostics::default(),
+            hit_log: Arc::new(crate::hit_log::HitLog::new(
+                rt_dir.join(crate::hit_log::ACCESS_LOG_FILENAME),
+                false,
+            )),
+            tproxy_probe: RwLock::new(None),
+            dns,
+            xray_core_meta: RwLock::new(crate::core_store::XrayCoreMeta::default()),
+            managed_awg_ports: RwLock::new(std::collections::HashMap::new()),
+            geo_slot: tokio::sync::Semaphore::new(1),
+            exit_groups: Arc::new(crate::exit_groups::ExitGroupManager::new()),
+            alerts,
+            backup_slot: tokio::sync::Semaphore::new(1),
+        });
+
+        let mut worker = Worker {
+            app: Arc::clone(&app),
+            config: config_path,
+            receiver,
+            engine: Some(engine),
+            last_config: None,
+            digest: initial_digest,
+            selected: live_selected,
+            settings: live_settings,
+            version: "26.11.9".into(),
+            socks: SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, socks_port)),
+            capture: None,
+            capture_activated: false,
+            pending_lan_trial: None,
+            awg: crate::managed_awg::Pool::default(),
+            managed: None,
+            handoff_managed_path: None,
+            catalog_pin_pending: false,
+            backoff_step: 0,
+            _runtime_dir: RuntimeDir::Adopted(rt_dir),
+        };
+        let (stop_tx, stop_rx) = oneshot::channel::<ShutdownAction>();
+        let worker_task = tokio::spawn(async move {
+            let _ = run_transactions(&mut worker, stop_rx).await;
+            if let Some(engine) = worker.engine.take() {
+                let _ = engine.stop().await;
+            }
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route("/api/panel/rules/quick-domain", post(quick_domain))
+            .route("/api/geoip/update", post(geo_update))
+            .with_state(Arc::clone(&app));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+        let origin = base.as_str();
+        let post_json = |path: &str, authed: bool, payload: Value| {
+            let mut req = client
+                .post(format!("{base}{path}"))
+                .header("Origin", origin)
+                .header("Content-Type", "application/json")
+                .body(serde_json::to_vec(&payload).unwrap());
+            if authed {
+                req = req.header("X-RouteHub-Key", &key);
+            }
+            req
+        };
+
+        // 1. Unauthenticated request -> 403
+        let r_unauth = post_json(
+            "/api/panel/rules/quick-domain",
+            false,
+            json!({"domain": "video.example", "action": "vpn"}),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(r_unauth.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 2. Bad domain / IP / wildcard / bad action -> 400
+        for bad in [
+            json!({"domain": "https://bad.example/path", "action": "vpn"}),
+            json!({"domain": "*.bad.example", "action": "vpn"}),
+            json!({"domain": "1.2.3.4", "action": "vpn"}),
+            json!({"domain": "good.example", "action": "invalid"}),
+        ] {
+            let r = post_json("/api/panel/rules/quick-domain", true, bad.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "payload: {bad}"
+            );
+        }
+
+        // 3. Zapret inactive -> 422
+        let r_zap = post_json(
+            "/api/panel/rules/quick-domain",
+            true,
+            json!({"domain": "youtube.com", "action": "zapret"}),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(r_zap.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 4. deviceMac without active LAN capture / confirmed DHCP -> 422
+        let r_dev = post_json(
+            "/api/panel/rules/quick-domain",
+            true,
+            json!({
+                "domain": "tv.example",
+                "action": "direct",
+                "deviceMac": "aa:bb:cc:dd:ee:ff"
+            }),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(r_dev.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 5. Valid quick-domain vpn -> 200, target="@vpn", inserted at index 0, hotReloaded=true!
+        let r_ok = post_json(
+            "/api/panel/rules/quick-domain",
+            true,
+            json!({"domain": "  Video.Example. ", "action": "vpn"}),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(r_ok.status(), reqwest::StatusCode::OK);
+        let body: Value = serde_json::from_slice(&r_ok.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["domain"], "video.example");
+        assert_eq!(body["action"], "vpn");
+        assert_eq!(body["hotReloaded"], true);
+        assert!(body["revision"].as_u64().unwrap() >= 2);
+        let snap1 = app.snapshot();
+        assert_eq!(snap1.plan.rules[0].domain, "video.example");
+        assert_eq!(snap1.plan.rules[0].target, "@vpn");
+
+        // 6. Deduplicate existing unscoped rule (keep.example -> block => target="@block", moved to index 0!)
+        let r_dedup = post_json(
+            "/api/panel/rules/quick-domain",
+            true,
+            json!({"domain": "keep.example", "action": "block"}),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(r_dedup.status(), reqwest::StatusCode::OK);
+        let dedup_body: Value = serde_json::from_slice(&r_dedup.bytes().await.unwrap()).unwrap();
+        assert_eq!(dedup_body["ruleName"], "Existing Rule");
+        assert_eq!(dedup_body["action"], "block");
+        let snap2 = app.snapshot();
+        assert_eq!(snap2.plan.rules.len(), 2);
+        assert_eq!(snap2.plan.rules[0].name, "Existing Rule");
+        assert_eq!(snap2.plan.rules[0].target, "@block");
+
+        // 7. POST /api/geoip/update accepts BOTH empty body and {} cleanly (200 with 0 sources)
+        let r_geo_empty = client
+            .post(format!("{base}/api/geoip/update"))
+            .header("Origin", origin)
+            .header("X-RouteHub-Key", &key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_geo_empty.status(), reqwest::StatusCode::OK);
+        let r_geo_obj = post_json("/api/geoip/update", true, json!({"force": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_geo_obj.status(), reqwest::StatusCode::OK);
+
+        // 8. Verified DHCP helper rejects conflicting/unconfirmed bindings and picks unique fixed bindings
+        let bindings = vec![
+            Binding {
+                mac: "aa:bb:cc:dd:ee:01".into(),
+                address: "192.168.1.50".into(),
+                fixed: true,
+            },
+            Binding {
+                mac: "aa:bb:cc:dd:ee:01".into(),
+                address: "192.168.1.51".into(),
+                fixed: false,
+            },
+            Binding {
+                mac: "aa:bb:cc:dd:ee:01".into(),
+                address: "192.168.1.52".into(),
+                fixed: true,
+            },
+            Binding {
+                mac: "aa:bb:cc:dd:ee:02".into(),
+                address: "192.168.1.52".into(),
+                fixed: false,
+            },
+        ];
+        assert_eq!(
+            verified_dhcp_addresses_for_mac(&bindings, "aa:bb:cc:dd:ee:01"),
+            vec!["192.168.1.50".to_owned()]
+        );
+
+        // 9. Device-scoped quick-domain: rejects fixed device (422), promotes global->inherit, creates new device
+        let mut test_devices = vec![
+            routehub_policy::Device {
+                mac: "aa:bb:cc:dd:ee:ff".into(),
+                label: "Fixed TV".into(),
+                addresses: vec!["192.168.1.90".into()],
+                mode: "fixed".into(),
+                default_target: "direct".into(),
+                ..Default::default()
+            },
+            routehub_policy::Device {
+                mac: "aa:bb:cc:dd:ee:01".into(),
+                label: "Laptop".into(),
+                addresses: Vec::new(),
+                mode: "global".into(),
+                ..Default::default()
+            },
+        ];
+        assert!(
+            apply_quick_domain_for_device(
+                &mut test_devices,
+                "aa:bb:cc:dd:ee:ff",
+                vec!["192.168.1.90".into()],
+                String::new(),
+                "tv.example",
+                "@vpn",
+            )
+            .is_err()
+        );
+        let promoted_rule = apply_quick_domain_for_device(
+            &mut test_devices,
+            "aa:bb:cc:dd:ee:01",
+            vec!["192.168.1.50".into()],
+            String::new(),
+            "work.example",
+            "@vpn",
+        )
+        .unwrap();
+        assert_eq!(promoted_rule, "work.example");
+        assert_eq!(test_devices[1].mode, "inherit");
+        assert_eq!(test_devices[1].addresses, vec!["192.168.1.50".to_owned()]);
+        assert_eq!(test_devices[1].rules[0].target, "@vpn");
+
+        let created_rule = apply_quick_domain_for_device(
+            &mut test_devices,
+            "aa:bb:cc:dd:ee:09",
+            vec!["192.168.1.59".into()],
+            "Phone".into(),
+            "app.example",
+            "direct",
+        )
+        .unwrap();
+        assert_eq!(created_rule, "app.example");
+        assert_eq!(test_devices.len(), 3);
+        assert_eq!(test_devices[2].mode, "inherit");
+        assert_eq!(test_devices[2].label, "Phone");
+
+        // 10. Pending LAN trial blocks quick-domain with 409 TRIAL_LOCK_MESSAGE
+        let now_utc = Utc::now();
+        app.set_lan_trial_view(Some(crate::lan_mode_api::LanModeTrialView {
+            pending: true,
+            previous_mode: "redirect-tcp".into(),
+            target_mode: "tproxy".into(),
+            started_at: now_utc.to_rfc3339(),
+            expires_at: (now_utc + chrono::TimeDelta::seconds(60)).to_rfc3339(),
+            remaining_sec: 60,
+        }));
+        let r_trial = post_json(
+            "/api/panel/rules/quick-domain",
+            true,
+            json!({"domain": "locked.example", "action": "vpn"}),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(r_trial.status(), reqwest::StatusCode::CONFLICT);
+        app.set_lan_trial_view(None);
+
+        server.abort();
+        app.dns.shutdown().await;
+        drop(stop_tx);
+        let _ = worker_task.await;
+    }
+
+    #[test]
+    fn dns_log_search_matches_enriched_cyrillic_device_name_and_rule_name() {
+        let mut plan = Plan::default();
+        plan.devices.push(routehub_policy::Device {
+            mac: "aa:bb:cc:dd:ee:11".into(),
+            label: "Ноутбук Рабочий".into(),
+            addresses: vec!["192.168.10.42".into()],
+            mode: "inherit".into(),
+            ..Default::default()
+        });
+        plan.rules.push(routehub_policy::Rule {
+            name: "AI Сервисы".into(),
+            domain: "openai.com".into(),
+            target: "@vpn".into(),
+            ..Default::default()
+        });
+        let geo = Arc::new(GeoCache::default());
+        plan.normalize(&geo).unwrap();
+        let policy = plan.policy(true, None, &geo).unwrap();
+
+        let mk =
+            |id: u64, client: &str, domain: &str, answer: Option<&str>| crate::dns::DnsLogEntry {
+                id,
+                at: "2026-12-24T10:00:00Z".into(),
+                client: client.into(),
+                domain: domain.into(),
+                qtype: "A".into(),
+                outcome: "forwarded",
+                latency_ms: 12,
+                upstream: Some("primary".into()),
+                answer: answer.map(str::to_owned),
+                device_id: None,
+                device_name: None,
+                route_action: None,
+                matched_rule_name: None,
+            };
+
+        let base = vec![
+            mk(1, "192.168.10.42", "api.openai.com", Some("1.2.3.4")),
+            mk(2, "192.168.10.99", "example.org", Some("93.184.216.34")),
+        ];
+
+        // Case-insensitive Cyrillic device_name search
+        let mut by_device = base.clone();
+        enrich_dns_log_entries(&mut by_device, &plan, &policy, &[]);
+        filter_dns_log_entries(&mut by_device, "ноутбук", 50);
+        assert_eq!(by_device.len(), 1);
+        assert_eq!(by_device[0].id, 1);
+        assert_eq!(by_device[0].device_name.as_deref(), Some("Ноутбук Рабочий"));
+
+        // Case-insensitive Cyrillic matched_rule_name search
+        let mut by_rule = base;
+        enrich_dns_log_entries(&mut by_rule, &plan, &policy, &[]);
+        filter_dns_log_entries(&mut by_rule, "сервисы", 50);
+        assert_eq!(by_rule.len(), 1);
+        assert_eq!(by_rule[0].id, 1);
+        assert_eq!(by_rule[0].matched_rule_name.as_deref(), Some("AI Сервисы"));
     }
 }

@@ -2,13 +2,6 @@
   container: overview-preview / inline-size;
 }
 
-.overview-preview__title {
-  font-size: 1.75rem;
-  font-weight: 650;
-  line-height: 1.15;
-  letter-spacing: -.042em;
-}
-
 .overview-preview__primary {
   display: grid;
   gap: 14px;
@@ -49,7 +42,6 @@
 }
 
 @container overview-preview (min-width: 680px) {
-  .overview-preview__title { font-size: 1.9375rem; }
   .overview-preview__primary { grid-template-columns: minmax(0, 1fr) clamp(225px, 34cqw, 295px); }
 }
 

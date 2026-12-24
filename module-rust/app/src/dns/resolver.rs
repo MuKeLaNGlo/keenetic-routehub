@@ -49,6 +49,8 @@ pub struct LivePolicy {
 const WIRE_LIMIT: usize = u16::MAX as usize;
 const CACHE_LIMIT: usize = 1024;
 const CACHE_BYTES: usize = 512 << 10;
+const REVERSE_IP_CACHE_LIMIT: usize = 1024;
+const REVERSE_IP_CACHE_TTL: Duration = Duration::from_secs(600);
 const QUERY_LOG_LIMIT: usize = 600;
 const BLOCKED_COUNTS_LIMIT: usize = 2000;
 const TOP_BLOCKED_LIMIT: usize = 20;
@@ -79,6 +81,14 @@ pub struct DnsLogEntry {
     pub upstream: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_rule_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -155,6 +165,10 @@ impl DnsQueryLog {
             latency_ms,
             upstream,
             answer,
+            device_id: None,
+            device_name: None,
+            route_action: None,
+            matched_rule_name: None,
         });
     }
 
@@ -1148,6 +1162,110 @@ pub(super) async fn probe_upstream_health(
     tracker
 }
 
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            !v4.is_unspecified()
+                && !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_unspecified()
+                && !v6.is_loopback()
+                && !v6.is_unique_local()
+                && !v6.is_unicast_link_local()
+                && !v6.is_multicast()
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ReverseIpEntry {
+    domain: String,
+    ambiguous: bool,
+    updated_at: Instant,
+}
+
+#[derive(Default)]
+pub struct ReverseIpCache {
+    entries: HashMap<(Option<IpAddr>, IpAddr), ReverseIpEntry>,
+}
+
+impl ReverseIpCache {
+    fn upsert(&mut self, key: (Option<IpAddr>, IpAddr), domain: &str, now: Instant) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            if now.saturating_duration_since(existing.updated_at) < REVERSE_IP_CACHE_TTL {
+                if existing.domain != domain {
+                    existing.domain = domain.to_owned();
+                    existing.ambiguous = true;
+                }
+                existing.updated_at = now;
+            } else {
+                existing.domain = domain.to_owned();
+                existing.ambiguous = false;
+                existing.updated_at = now;
+            }
+            return;
+        }
+        if self.entries.len() >= REVERSE_IP_CACHE_LIMIT {
+            self.entries
+                .retain(|_, v| now.saturating_duration_since(v.updated_at) < REVERSE_IP_CACHE_TTL);
+            if self.entries.len() >= REVERSE_IP_CACHE_LIMIT
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.updated_at)
+                    .map(|(k, _)| *k)
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key,
+            ReverseIpEntry {
+                domain: domain.to_owned(),
+                ambiguous: false,
+                updated_at: now,
+            },
+        );
+    }
+
+    pub fn record_at(&mut self, client: Option<IpAddr>, ip: IpAddr, domain: &str, now: Instant) {
+        let ip = ip.to_canonical();
+        if domain.is_empty() || !is_public_ip(ip) {
+            return;
+        }
+        let client = client.map(|ip| ip.to_canonical());
+        self.upsert((client, ip), domain, now);
+        if client.is_some() {
+            self.upsert((None, ip), domain, now);
+        }
+    }
+
+    pub fn lookup_at(
+        &mut self,
+        client: Option<IpAddr>,
+        ip: IpAddr,
+        now: Instant,
+    ) -> Option<(String, bool)> {
+        let key = (client.map(|ip| ip.to_canonical()), ip.to_canonical());
+        if let Some(entry) = self.entries.get(&key) {
+            if now.saturating_duration_since(entry.updated_at) < REVERSE_IP_CACHE_TTL {
+                return Some((entry.domain.clone(), entry.ambiguous));
+            }
+            self.entries.remove(&key);
+        }
+        None
+    }
+
+    pub fn lookup(&mut self, client: Option<IpAddr>, ip: IpAddr) -> Option<(String, bool)> {
+        self.lookup_at(client, ip, Instant::now())
+    }
+}
+
 pub struct Resolver {
     pub settings: Settings,
     pub blocklist: Arc<Blocklist>,
@@ -1157,6 +1275,7 @@ pub struct Resolver {
     health: Mutex<HealthTracker>,
     query_log: Arc<Mutex<DnsQueryLog>>,
     live_policy: Arc<RwLock<Option<LivePolicy>>>,
+    reverse_ip_cache: Arc<Mutex<ReverseIpCache>>,
 }
 
 impl Resolver {
@@ -1166,6 +1285,7 @@ impl Resolver {
         native: Option<SocketAddr>,
         query_log: Arc<Mutex<DnsQueryLog>>,
         live_policy: Arc<RwLock<Option<LivePolicy>>>,
+        reverse_ip_cache: Arc<Mutex<ReverseIpCache>>,
     ) -> Self {
         let rewrites = settings
             .rewrites
@@ -1189,6 +1309,32 @@ impl Resolver {
             health: Mutex::new(HealthTracker::default()),
             query_log,
             live_policy,
+            reverse_ip_cache,
+        }
+    }
+
+    fn record_reverse_ips(&self, client: Option<IpAddr>, domain: &str, message: &Message) {
+        if domain.is_empty() || message.answers.is_empty() {
+            return;
+        }
+        let mut ips = Vec::new();
+        for record in &message.answers {
+            match &record.data {
+                RData::A(addr) => ips.push(IpAddr::V4(addr.0)),
+                RData::AAAA(addr) => ips.push(IpAddr::V6(addr.0)),
+                _ => {}
+            }
+        }
+        if ips.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .reverse_ip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for ip in ips {
+            guard.record_at(client, ip, domain, now);
         }
     }
 
@@ -1385,6 +1531,7 @@ impl Resolver {
         }
         if let Some(rewrite) = self.match_rewrite(&name) {
             let reply = build_rewrite_reply(request, question, rewrite.ip);
+            self.record_reverse_ips(client, &name, &reply);
             self.log_query(
                 client,
                 &name,
@@ -1459,6 +1606,7 @@ impl Resolver {
             if question.query_type() == RecordType::HTTPS && suppress_v6 {
                 strip_https_ipv6_hints(&mut answer);
             }
+            self.record_reverse_ips(client, &name, &answer);
             let first_ip = first_answer_ip(&answer);
             self.log_query(client, &name, &qtype, "cached", started, None, first_ip);
             return answer;
@@ -1569,6 +1717,7 @@ impl Resolver {
             if question.query_type() == RecordType::HTTPS && suppress_v6 {
                 strip_https_ipv6_hints(&mut reply);
             }
+            self.record_reverse_ips(client, &name, &reply);
             let first_ip = first_answer_ip(&reply);
             self.log_query(
                 client,
@@ -1779,6 +1928,7 @@ mod tests {
             None,
             Arc::new(Mutex::new(DnsQueryLog::default())),
             Arc::default(),
+            Arc::default(),
         );
         let exchange = Exchange::new().unwrap();
 
@@ -1870,6 +2020,7 @@ mod tests {
             Arc::default(),
             None,
             Arc::new(Mutex::new(DnsQueryLog::default())),
+            Arc::default(),
             Arc::default(),
         );
         let exchange = Exchange::new().unwrap();
@@ -2027,6 +2178,7 @@ mod tests {
             blocklist,
             Some("127.0.0.1:53".parse().unwrap()),
             Arc::clone(&query_log),
+            Arc::default(),
             Arc::default(),
         );
         let exchange = Exchange::new().unwrap();
@@ -2269,6 +2421,7 @@ mod tests {
             None,
             Arc::clone(&query_log),
             live_policy,
+            Arc::default(),
         );
         let exchange = Exchange::new().unwrap();
 
@@ -2428,6 +2581,7 @@ mod tests {
             None,
             Arc::clone(&query_log),
             Arc::default(),
+            Arc::default(),
         );
         let exchange = Exchange::new().unwrap();
 
@@ -2470,6 +2624,7 @@ mod tests {
             Arc::default(),
             None,
             Arc::new(Mutex::new(DnsQueryLog::default())),
+            Arc::default(),
             Arc::default(),
         );
         let strict_reply = strict_resolver
@@ -2529,6 +2684,215 @@ mod tests {
         assert_eq!(tunneled.answers[0].ttl, 120);
 
         socks_task.await.unwrap();
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn reverse_ip_cache_tracks_client_scope_ambiguity_cached_hits_and_ignores_private_ips() {
+        use super::super::settings::DnsRewrite;
+
+        // 1. Direct unit checks on ReverseIpCache
+        let mut cache = ReverseIpCache::default();
+        let t0 = Instant::now();
+        let client_a: IpAddr = "192.168.1.10".parse().unwrap();
+        let client_b: IpAddr = "192.168.1.20".parse().unwrap();
+        let pub_ip: IpAddr = "93.184.216.34".parse().unwrap();
+        let pub_v6: IpAddr = "2606:2800:220:1::1".parse().unwrap();
+
+        // Private / loopback / unspecified / ULA / link-local MUST be ignored.
+        for ignored in [
+            "0.0.0.0",
+            "::",
+            "127.0.0.1",
+            "::1",
+            "192.168.1.50",
+            "10.0.0.1",
+            "172.16.0.5",
+            "169.254.1.2",
+            "fc00::1",
+            "fe80::1",
+        ] {
+            let ip: IpAddr = ignored.parse().unwrap();
+            cache.record_at(Some(client_a), ip, "local.example", t0);
+            assert_eq!(cache.lookup_at(Some(client_a), ip, t0), None);
+            assert_eq!(cache.lookup_at(None, ip, t0), None);
+        }
+
+        // Public IPv4 and IPv6 are recorded for both (Some(client), ip) and (None, ip).
+        cache.record_at(Some(client_a), pub_ip, "alpha.example", t0);
+        cache.record_at(Some(client_a), pub_v6, "alpha.example", t0);
+        assert_eq!(
+            cache.lookup_at(Some(client_a), pub_ip, t0),
+            Some(("alpha.example".into(), false))
+        );
+        assert_eq!(
+            cache.lookup_at(Some(client_a), pub_v6, t0),
+            Some(("alpha.example".into(), false))
+        );
+        assert_eq!(cache.lookup_at(Some(client_b), pub_ip, t0), None);
+        assert_eq!(
+            cache.lookup_at(None, pub_ip, t0),
+            Some(("alpha.example".into(), false))
+        );
+
+        // Client B resolves a DIFFERENT domain to the same CDN IP:
+        // Client A stays unambiguous ("alpha.example", false),
+        // Client B stays unambiguous ("beta.example", false),
+        // Global fallback (None, pub_ip) becomes ambiguous ("beta.example", true)!
+        cache.record_at(
+            Some(client_b),
+            pub_ip,
+            "beta.example",
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(
+            cache.lookup_at(Some(client_a), pub_ip, t0 + Duration::from_secs(10)),
+            Some(("alpha.example".into(), false))
+        );
+        assert_eq!(
+            cache.lookup_at(Some(client_b), pub_ip, t0 + Duration::from_secs(10)),
+            Some(("beta.example".into(), false))
+        );
+        assert_eq!(
+            cache.lookup_at(None, pub_ip, t0 + Duration::from_secs(10)),
+            Some(("beta.example".into(), true))
+        );
+
+        // Client A resolves a second domain to the same IP -> Client A becomes ambiguous too.
+        cache.record_at(
+            Some(client_a),
+            pub_ip,
+            "gamma.example",
+            t0 + Duration::from_secs(15),
+        );
+        assert_eq!(
+            cache.lookup_at(Some(client_a), pub_ip, t0 + Duration::from_secs(20)),
+            Some(("gamma.example".into(), true))
+        );
+
+        // TTL expiry (10 min): expired entry returns None and re-inserting resets ambiguity.
+        let after_ttl = t0 + REVERSE_IP_CACHE_TTL + Duration::from_secs(20);
+        assert_eq!(cache.lookup_at(Some(client_a), pub_ip, after_ttl), None);
+        cache.record_at(Some(client_a), pub_ip, "fresh.example", after_ttl);
+        assert_eq!(
+            cache.lookup_at(Some(client_a), pub_ip, after_ttl),
+            Some(("fresh.example".into(), false))
+        );
+
+        // Bounded capacity (1024 entries): inserting 1200 entries evicts oldest and never exceeds 1024.
+        let mut bounded = ReverseIpCache::default();
+        for i in 0..1200_u32 {
+            let ip = IpAddr::V4(Ipv4Addr::new(
+                198,
+                51,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ));
+            bounded.record_at(
+                None,
+                ip,
+                &format!("d{i}.example"),
+                t0 + Duration::from_millis(u64::from(i)),
+            );
+        }
+        assert!(bounded.entries.len() <= REVERSE_IP_CACHE_LIMIT);
+
+        // 2. End-to-end resolver test: upstream answer, cached hit for another client, and public rewrite!
+        let udp_up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = udp_up.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, src)) = udp_up.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..len]).unwrap();
+                let mut ans = answer_for(&req, 120);
+                // Add a second public A record to verify ALL A/AAAA records are captured
+                ans.answers.push(Record::from_rdata(
+                    req.queries[0].name().clone(),
+                    120,
+                    RData::A(A(Ipv4Addr::new(93, 184, 216, 35))),
+                ));
+                udp_up.send_to(&ans.to_vec().unwrap(), src).await.unwrap();
+            }
+        });
+
+        let settings = Settings {
+            protocol: "plain".into(),
+            primary: upstream_addr.to_string(),
+            secondary: String::new(),
+            cache: true,
+            adblock: false,
+            rewrites: vec![DnsRewrite {
+                domain: "rewritten.example".into(),
+                match_mode: RewriteMatch::Exact,
+                ip: "198.51.100.77".into(),
+            }],
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+
+        let rev_cache = Arc::new(Mutex::new(ReverseIpCache::default()));
+        let resolver = Resolver::new(
+            settings,
+            Arc::default(),
+            None,
+            Arc::new(Mutex::new(DnsQueryLog::default())),
+            Arc::default(),
+            Arc::clone(&rev_cache),
+        );
+        let exchange = Exchange::new().unwrap();
+
+        // Upstream query by client A records BOTH A answers (203.0.113.7 + 93.184.216.35) for client A
+        let req_a = test_query().unwrap();
+        let _ = resolver
+            .resolve_for(&exchange, &req_a, Some(client_a))
+            .await;
+        assert_eq!(
+            rev_cache
+                .lock()
+                .unwrap()
+                .lookup(Some(client_a), "203.0.113.7".parse().unwrap()),
+            Some(("example.org".into(), false))
+        );
+        assert_eq!(
+            rev_cache
+                .lock()
+                .unwrap()
+                .lookup(Some(client_a), "93.184.216.35".parse().unwrap()),
+            Some(("example.org".into(), false))
+        );
+
+        // Cached hit for client B MUST also record (Some(client_b), ip)!
+        let mut req_b = test_query().unwrap();
+        req_b.metadata.id = req_a.metadata.id.wrapping_add(1);
+        let _ = resolver
+            .resolve_for(&exchange, &req_b, Some(client_b))
+            .await;
+        assert_eq!(
+            rev_cache
+                .lock()
+                .unwrap()
+                .lookup(Some(client_b), "203.0.113.7".parse().unwrap()),
+            Some(("example.org".into(), false))
+        );
+
+        // Rewrite hit with public IP MUST also record into reverse cache!
+        let mut req_rw = test_query().unwrap();
+        req_rw.queries[0] = Query::query(
+            Name::from_ascii("rewritten.example.").unwrap(),
+            RecordType::A,
+        );
+        let _ = resolver
+            .resolve_for(&exchange, &req_rw, Some(client_a))
+            .await;
+        assert_eq!(
+            rev_cache
+                .lock()
+                .unwrap()
+                .lookup(Some(client_a), "198.51.100.77".parse().unwrap()),
+            Some(("rewritten.example".into(), false))
+        );
+
         upstream.abort();
     }
 }

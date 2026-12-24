@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { ListChecks, Plus, Search, Upload } from 'lucide-react'
+import { HelpCircle, ListChecks, Plus, Search, Upload } from 'lucide-react'
 import type { Action, Config, Policy, Rule } from '@/api/contract'
 import { normalizeRuleGroup } from '@/api/legacy'
 import { useCanWrite, useTopology } from '@/state/resource'
@@ -13,6 +13,7 @@ import { Modal } from '@/components/rh/sheet'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { inheritedRules, policyChain, type InheritedRule } from '@/lib/policy'
 import { newId, policyById } from '@/lib/entities'
 import { count } from '@/lib/format'
@@ -201,16 +202,16 @@ export function RulesTab({ policyId, compact }: {
   }
 
   const actions = (
-    <div className="flex flex-wrap items-center gap-2">
+    <div className="flex flex-wrap items-center gap-1.5">
       {compact && policy.rules.length > 0 && (
-        <WriteButton variant="outline" size="lg" aria-pressed={!!chosen} disabled={batchBusy} onClick={() => setSelection(chosen ? null : new Set())}>
+        <WriteButton variant="outline" size="sm" className="h-9" aria-pressed={!!chosen} disabled={batchBusy} onClick={() => setSelection(chosen ? null : new Set())}>
           <ListChecks aria-hidden="true" /> {chosen ? 'Снять выбор' : 'Выбрать'}
         </WriteButton>
       )}
-      <WriteButton variant="outline" size={compact ? 'lg' : 'sm'} onClick={() => setQuery({ import: '1' })}>
+      <WriteButton variant="outline" size="sm" className={compact ? 'h-9' : undefined} onClick={() => setQuery({ import: '1' })}>
         <Upload /> Импорт
       </WriteButton>
-      <WriteButton variant={compact ? 'default' : 'outline'} size={compact ? 'lg' : 'sm'} aria-label={compact ? 'Добавить правило' : undefined} onClick={() => setQuery({ rule: 'new' })}>
+      <WriteButton variant={compact ? 'default' : 'outline'} size="sm" className={compact ? 'h-9' : undefined} aria-label={compact ? 'Добавить правило' : undefined} onClick={() => setQuery({ rule: 'new' })}>
         <Plus /> {compact ? 'Добавить' : 'Правило'}
       </WriteButton>
     </div>
@@ -373,30 +374,31 @@ export function RulesTab({ policyId, compact }: {
   return (
     <>
       {compact ? (
-        <div className="space-y-3.5">
-          <div className="flex flex-wrap items-end justify-between gap-3">
-            <div className="w-full min-w-0 sm:max-w-sm sm:flex-1">{compact.selector}</div>
-            {actions}
-          </div>
+        <div className="space-y-3">
+          {compact.selector && (
+            <div className="w-full max-w-sm">{compact.selector}</div>
+          )}
 
-          <section aria-label={`Правила области «${policy.name}»`} className="space-y-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             {policy.rules.length > 0 && (
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="relative min-w-0 flex-1 basis-52">
-                  <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
-                  <Input
-                    type="search"
-                    value={search}
-                    spellCheck={false}
-                    aria-label="Поиск правил"
-                    placeholder="Поиск по правилу, группе, домену или набору"
-                    className="h-9 min-w-0 pl-9"
-                    onChange={(event) => {
-                      setSearch(event.target.value)
-                      setOwnPage(0)
-                    }}
-                  />
-                </div>
+              <div className="relative min-w-[12rem] flex-1">
+                <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
+                <Input
+                  type="search"
+                  value={search}
+                  spellCheck={false}
+                  aria-label="Поиск правил"
+                  placeholder="Поиск по правилу, группе, домену…"
+                  className="h-9 min-w-0 bg-card pl-9"
+                  onChange={(event) => {
+                    setSearch(event.target.value)
+                    setOwnPage(0)
+                  }}
+                />
+              </div>
+            )}
+            {policy.rules.length > 0 && (
+              <div className="flex items-center gap-1">
                 <Segmented<'grouped' | 'priority'>
                   size="sm"
                   aria-label="Режим отображения правил"
@@ -410,8 +412,28 @@ export function RulesTab({ policyId, compact }: {
                     setOwnPage(0)
                   }}
                 />
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <span
+                        tabIndex={0}
+                        aria-label="Справка о порядке правил"
+                        className="inline-flex size-7 cursor-help items-center justify-center rounded-md text-muted-foreground hover:text-foreground"
+                      >
+                        <HelpCircle className="size-3.5" aria-hidden="true" />
+                      </span>
+                    }
+                  />
+                  <TooltipContent className="max-w-64">
+                    Правила и группы проверяются сверху вниз — срабатывает первое совпадение.
+                  </TooltipContent>
+                </Tooltip>
               </div>
             )}
+            <div className="ml-auto">{actions}</div>
+          </div>
+
+          <section aria-label={`Правила области «${policy.name}»`} className="space-y-2.5">
             {chosen && (
               <div className="space-y-2.5 rounded-xl border bg-card p-3">
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -436,21 +458,22 @@ export function RulesTab({ policyId, compact }: {
             )}
             {viewMode === 'grouped' && policy.rules.length > 0 ? (
               <>
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                  <span>
-                    Группы показаны в порядке приоритета правил
-                    {isSearching ? ` · найдено ${count(filteredIndexedRules.length, ['правило', 'правила', 'правил'])}` : ''}
-                  </span>
-                  {!isSearching && groupedBuckets.length > 1 && (
-                    <button
-                      type="button"
-                      className="text-foreground/80 underline-offset-2 hover:text-foreground hover:underline"
-                      onClick={() => setAllGroupsExpanded(!allGroupsExpanded)}
-                    >
-                      {allGroupsExpanded ? 'Свернуть все' : 'Развернуть все'}
-                    </button>
-                  )}
-                </div>
+                {(isSearching || groupedBuckets.length > 1) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                    <span>
+                      {isSearching ? `Найдено ${count(filteredIndexedRules.length, ['правило', 'правила', 'правил'])}` : ''}
+                    </span>
+                    {!isSearching && groupedBuckets.length > 1 && (
+                      <button
+                        type="button"
+                        className="text-foreground/80 underline-offset-2 hover:text-foreground hover:underline"
+                        onClick={() => setAllGroupsExpanded(!allGroupsExpanded)}
+                      >
+                        {allGroupsExpanded ? 'Свернуть все' : 'Развернуть все'}
+                      </button>
+                    )}
+                  </div>
+                )}
                 {groupedBuckets.length > 0 ? (
                   <div className="space-y-2.5">
                     {groupedBuckets.map((group) => (

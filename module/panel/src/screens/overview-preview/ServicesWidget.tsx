@@ -21,6 +21,7 @@ interface ServiceRow {
   icon: LucideIcon
   status: { tone: Tone; label: string }
   detail?: ReactNode
+  tooltip?: string
   to?: string
 }
 
@@ -29,14 +30,15 @@ export function ServicesWidget({ runtime, lanMode, unavailable }: { runtime?: Ru
   const unknown = { tone: 'muted', label: unavailable ? 'Нет данных' : 'Загрузка…' } as const
   const lanModeRow: ServiceRow[] = lanMode ? [{
     id: 'lan-mode',
-    label: 'Перехват LAN',
+    label: 'Перехват сети',
     icon: Radio,
     to: href('/networks-preview'),
-    detail: lanMode.mode === 'tproxy' ? 'TPROXY TCP+UDP' : 'TCP REDIRECT',
+    detail: lanMode.mode === 'tproxy' ? 'Перехват: TCP + UDP' : 'Только TCP',
+    tooltip: lanMode.mode === 'tproxy' ? 'Гибридный TPROXY (TCP REDIRECT + UDP TPROXY)' : 'TCP REDIRECT',
     status: lanMode.trial?.pending
       ? { tone: 'warn', label: `Проба (${lanMode.trial.remainingSec} с)` }
       : lanMode.captureActive
-        ? { tone: lanMode.mode === 'tproxy' ? 'ok' : 'info', label: lanMode.mode === 'tproxy' ? 'TPROXY' : 'REDIRECT' }
+        ? { tone: lanMode.mode === 'tproxy' ? 'ok' : 'info', label: lanMode.mode === 'tproxy' ? 'TCP + UDP' : 'Только TCP' }
         : { tone: 'muted', label: 'Выключен' },
   }] : []
   const rows: ServiceRow[] = [
@@ -71,7 +73,7 @@ export function ServicesWidget({ runtime, lanMode, unavailable }: { runtime?: Ru
         </a>
       </div>
       <ul className="overview-preview__services" aria-busy={!data && !unavailable}>
-        {rows.map(({ id, label, icon: Icon, status, detail, to }) => {
+        {rows.map(({ id, label, icon: Icon, status, detail, tooltip, to }) => {
           const content = (
             <>
               <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -86,7 +88,7 @@ export function ServicesWidget({ runtime, lanMode, unavailable }: { runtime?: Ru
             </>
           )
           return (
-            <li key={id} className="overview-preview__service">
+            <li key={id} className="overview-preview__service" title={tooltip}>
               {to ? <a href={to} className={cn(rowClass, 'hover:bg-surface-2', focus)}>{content}</a> : <div className={rowClass}>{content}</div>}
             </li>
           )

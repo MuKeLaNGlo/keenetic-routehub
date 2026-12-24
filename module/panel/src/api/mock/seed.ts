@@ -50,7 +50,7 @@ export function seedCapabilities(): Capabilities {
   return {
     access: 'write',
     device: { model: 'Keenetic Hopper KN‑3811', name: 'Hopper‑Дом', firmware: 'KeeneticOS 5.0.4', arch: 'aarch64', entware: 'Entware 2026.09' },
-    routehub: { version: '0.1.0-alpha.10', build: 'b1210' },
+    routehub: { version: '0.1.1', build: 'b1211' },
     interception: {
       mode: 'transparent-v4-tcp',
       label: 'Прозрачный перехват IPv4 TCP',
@@ -82,6 +82,7 @@ export function seedCapabilities(): Capabilities {
     zapret: { available: true },
     gameRouting: {
       routeAtOpen: { available: true },
+      udpRouteAtOpen: { available: true },
       lateSignalPriority: { available: true },
       intelliQos: { available: true },
       strictPriority: { available: false, reason: 'Строгий приоритет отдельных потоков требует отдельно проверенной интеграции с IntelliQoS.' },
@@ -644,6 +645,11 @@ export function seedGeo(): GeoSource[] {
       frequency: 24,
       usedTags: ['ru-blocked', 'category-ads-all', 'netflix', 'disney', 'discord', 'tiktok'],
       usedByCount: 5,
+      lastDiff: { added: 24, removed: 6, total: 1412, prevTotal: 1394 },
+      history: [
+        { at: ago(60 * 5), fromVersion: '2026-11-17', toVersion: '2026-11-18', added: 24, removed: 6, total: 1412, outcome: 'applied' },
+        { at: ago(60 * 29), fromVersion: '2026-11-16', toVersion: '2026-11-17', added: 11, removed: 2, total: 1394, outcome: 'applied' },
+      ],
     },
     {
       id: 'geoip',
@@ -667,6 +673,11 @@ export function seedGeo(): GeoSource[] {
       frequency: 24,
       usedTags: [],
       usedByCount: 0,
+      lastDiff: { added: 3, removed: 1, total: 251, prevTotal: 249 },
+      history: [
+        { at: ago(60 * 5), fromVersion: '2026-11-14', toVersion: '2026-11-19', added: 0, removed: 0, total: 251, outcome: 'failed', error: 'Проверка подписи не пройдена' },
+        { at: ago(60 * 24 * 4), fromVersion: '2026-11-10', toVersion: '2026-11-14', added: 3, removed: 1, total: 251, outcome: 'applied' },
+      ],
     },
   ]
 }
@@ -876,28 +887,28 @@ export function seedEvents(): JournalEvent[] {
 
 export function seedDnsLog(): DnsLogEntry[] {
   return [
-    { id: 1022, at: ago(0.05), client: '192.168.1.20', domain: 'chatgpt.com', qtype: 'AAAA', outcome: 'aaaa-suppressed', latencyMs: 1, answer: 'NODATA (IPv6 Guard)' },
-    { id: 1021, at: ago(0.08), client: '192.168.1.10', domain: 'www.youtube.com', qtype: 'AAAA', outcome: 'aaaa-suppressed', latencyMs: 1, answer: 'NODATA (IPv6 Guard)' },
-    { id: 1020, at: ago(0.1), client: '192.168.1.55', domain: 'ads.youtube.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
-    { id: 1019, at: ago(0.2), client: '192.168.1.20', domain: 'proxmox.lan', qtype: 'A', outcome: 'rewrite', latencyMs: 0, answer: '192.168.1.100' },
-    { id: 1018, at: ago(0.3), client: '10.20.0.31', domain: 'telemetry.roborock.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
-    { id: 1017, at: ago(0.5), client: '192.168.1.20', domain: 'api.github.com', qtype: 'A', outcome: 'cached', latencyMs: 1, answer: '140.82.121.6' },
-    { id: 1016, at: ago(0.8), client: '192.168.1.10', domain: 'doubleclick.net', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
-    { id: 1015, at: ago(1.1), client: '192.168.1.20', domain: 'chatgpt.com', qtype: 'AAAA', outcome: 'allowed', latencyMs: 28, upstream: 'cloudflare-dns.com', answer: '2606:4700::6812:202f' },
-    { id: 1014, at: ago(1.4), client: '192.168.1.55', domain: 'lgad.cjpowercast.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
-    { id: 1013, at: ago(1.7), client: '192.168.1.20', domain: 'nas.home.lan', qtype: 'A', outcome: 'rewrite', latencyMs: 0, answer: '192.168.1.50' },
-    { id: 1012, at: ago(2.0), client: '10.10.0.23', domain: 'app-measurement.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
-    { id: 1011, at: ago(2.3), client: '192.168.1.10', domain: 'online.sberbank.ru', qtype: 'A', outcome: 'cached', latencyMs: 1, answer: '194.54.14.131' },
-    { id: 1010, at: ago(2.6), client: '192.168.1.20', domain: 'keenetic.home.arpa', qtype: 'A', outcome: 'native', latencyMs: 2, upstream: 'KeeneticOS', answer: '192.168.1.1' },
-    { id: 1009, at: ago(3.0), client: '10.20.0.40', domain: 'data.mistat.xiaomi.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
-    { id: 1008, at: ago(3.4), client: '192.168.1.55', domain: 'doubleclick.net', qtype: 'HTTPS', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
-    { id: 1007, at: ago(4.0), client: '192.168.1.10', domain: 'steamcontent.com', qtype: 'A', outcome: 'allowed', latencyMs: 19, upstream: 'cloudflare-dns.com', answer: '155.133.248.34' },
-    { id: 1006, at: ago(4.5), client: '10.20.0.31', domain: 'telemetry.roborock.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
-    { id: 1005, at: ago(5.1), client: '10.10.0.23', domain: 'app-measurement.com', qtype: 'AAAA', outcome: 'blocked', latencyMs: 1, answer: '::' },
-    { id: 1004, at: ago(5.8), client: '192.168.1.41', domain: 'update.playstation.net', qtype: 'A', outcome: 'allowed', latencyMs: 32, upstream: 'cloudflare-dns.com', answer: '23.45.182.11' },
-    { id: 1003, at: ago(6.2), client: '192.168.1.10', domain: 'doubleclick.net', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
-    { id: 1002, at: ago(7.4), client: '192.168.1.20', domain: 'broken-upstream.invalid', qtype: 'A', outcome: 'error', latencyMs: 2004, upstream: 'cloudflare-dns.com', answer: 'SERVFAIL' },
-    { id: 1001, at: ago(8.1), client: '192.168.1.55', domain: 'lgad.cjpowercast.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0' },
+    { id: 1022, at: ago(0.05), client: '192.168.1.20', deviceId: 'd-mbp', deviceName: 'Ноутбук', domain: 'chatgpt.com', qtype: 'AAAA', outcome: 'aaaa-suppressed', latencyMs: 1, answer: 'NODATA (IPv6 Guard)', routeAction: 'vpn', matchedRuleName: 'ChatGPT и Claude' },
+    { id: 1021, at: ago(0.08), client: '192.168.1.10', deviceId: 'd-pc', deviceName: 'Игровой ПК', domain: 'www.youtube.com', qtype: 'AAAA', outcome: 'aaaa-suppressed', latencyMs: 1, answer: 'NODATA (IPv6 Guard)', routeAction: 'zapret', matchedRuleName: 'Zapret · YouTube' },
+    { id: 1020, at: ago(0.1), client: '192.168.1.55', deviceId: 'd-tv', deviceName: 'Телевизор', domain: 'ads.youtube.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0', routeAction: 'block', matchedRuleName: 'HaGeZi Adblock' },
+    { id: 1019, at: ago(0.2), client: '192.168.1.20', deviceId: 'd-mbp', deviceName: 'Ноутбук', domain: 'proxmox.lan', qtype: 'A', outcome: 'rewrite', latencyMs: 0, answer: '192.168.1.100', routeAction: 'direct' },
+    { id: 1018, at: ago(0.3), client: '10.20.0.31', deviceId: 'd-vacuum', deviceName: 'Пылесос', domain: 'telemetry.roborock.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0', routeAction: 'block' },
+    { id: 1017, at: ago(0.5), client: '192.168.1.20', deviceId: 'd-mbp', deviceName: 'Ноутбук', domain: 'api.github.com', qtype: 'A', outcome: 'cached', latencyMs: 1, answer: '140.82.121.6', routeAction: 'direct' },
+    { id: 1016, at: ago(0.8), client: '192.168.1.10', deviceId: 'd-pc', deviceName: 'Игровой ПК', domain: 'doubleclick.net', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0', routeAction: 'block' },
+    { id: 1015, at: ago(1.1), client: '192.168.1.20', deviceId: 'd-mbp', deviceName: 'Ноутбук', domain: 'chatgpt.com', qtype: 'AAAA', outcome: 'allowed', latencyMs: 28, upstream: 'cloudflare-dns.com', answer: '2606:4700::6812:202f', routeAction: 'vpn', matchedRuleName: 'ChatGPT и Claude' },
+    { id: 1014, at: ago(1.4), client: '192.168.1.55', deviceId: 'd-tv', deviceName: 'Телевизор', domain: 'lgad.cjpowercast.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0', routeAction: 'block' },
+    { id: 1013, at: ago(1.7), client: '192.168.1.20', deviceId: 'd-mbp', deviceName: 'Ноутбук', domain: 'nas.home.lan', qtype: 'A', outcome: 'rewrite', latencyMs: 0, answer: '192.168.1.50', routeAction: 'direct' },
+    { id: 1012, at: ago(2.0), client: '10.10.0.23', deviceId: 'd-pixel', deviceName: 'Телефон Миши', domain: 'app-measurement.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0', routeAction: 'block' },
+    { id: 1011, at: ago(2.3), client: '192.168.1.10', deviceId: 'd-pc', deviceName: 'Игровой ПК', domain: 'online.sberbank.ru', qtype: 'A', outcome: 'cached', latencyMs: 1, answer: '194.54.14.131', routeAction: 'direct', matchedRuleName: 'Банки напрямую' },
+    { id: 1010, at: ago(2.6), client: '192.168.1.20', deviceId: 'd-mbp', deviceName: 'Ноутбук', domain: 'keenetic.home.arpa', qtype: 'A', outcome: 'native', latencyMs: 2, upstream: 'KeeneticOS', answer: '192.168.1.1', routeAction: 'direct' },
+    { id: 1009, at: ago(3.0), client: '10.20.0.40', domain: 'data.mistat.xiaomi.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0', routeAction: 'block' },
+    { id: 1008, at: ago(3.4), client: '192.168.1.55', deviceId: 'd-tv', deviceName: 'Телевизор', domain: 'doubleclick.net', qtype: 'HTTPS', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0', routeAction: 'block' },
+    { id: 1007, at: ago(4.0), client: '192.168.1.10', deviceId: 'd-pc', deviceName: 'Игровой ПК', domain: 'steamcontent.com', qtype: 'A', outcome: 'allowed', latencyMs: 19, upstream: 'cloudflare-dns.com', answer: '155.133.248.34', routeAction: 'direct', matchedRuleName: 'Steam загрузки напрямую' },
+    { id: 1006, at: ago(4.5), client: '10.20.0.31', deviceId: 'd-vacuum', deviceName: 'Пылесос', domain: 'telemetry.roborock.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0', routeAction: 'block' },
+    { id: 1005, at: ago(5.1), client: '10.10.0.23', deviceId: 'd-pixel', deviceName: 'Телефон Миши', domain: 'app-measurement.com', qtype: 'AAAA', outcome: 'blocked', latencyMs: 1, answer: '::', routeAction: 'block' },
+    { id: 1004, at: ago(5.8), client: '192.168.1.41', deviceId: 'd-ps5', deviceName: 'PlayStation 5', domain: 'update.playstation.net', qtype: 'A', outcome: 'allowed', latencyMs: 32, upstream: 'cloudflare-dns.com', answer: '23.45.182.11', routeAction: 'direct' },
+    { id: 1003, at: ago(6.2), client: '192.168.1.10', deviceId: 'd-pc', deviceName: 'Игровой ПК', domain: 'doubleclick.net', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0', routeAction: 'block' },
+    { id: 1002, at: ago(7.4), client: '192.168.1.20', deviceId: 'd-mbp', deviceName: 'Ноутбук', domain: 'broken-upstream.invalid', qtype: 'A', outcome: 'error', latencyMs: 2004, upstream: 'cloudflare-dns.com', answer: 'SERVFAIL' },
+    { id: 1001, at: ago(8.1), client: '192.168.1.55', deviceId: 'd-tv', deviceName: 'Телевизор', domain: 'lgad.cjpowercast.com', qtype: 'A', outcome: 'blocked', latencyMs: 1, answer: '0.0.0.0', routeAction: 'block' },
   ]
 }
 
@@ -1033,6 +1044,8 @@ export function seedAlertSettings(): AlertSettings {
       xrayCrash: true,
       conntrackHigh: true,
       tempHigh: true,
+      diskLow: true,
+      geoUpdateFailed: true,
       updateAvailable: false,
     },
   }
@@ -1080,6 +1093,22 @@ export function seedHitLog(): HitLogEntry[] {
       action: 'direct',
       matchedRuleId: 'g-banks',
       matchedRuleName: 'Банки напрямую',
+    },
+    {
+      id: 'hl-1009b',
+      at: ago(0.32),
+      domain: '104.18.32.7',
+      resolvedDomain: 'cdn.openai.com',
+      resolvedDomainAmbiguous: true,
+      port: 443,
+      proto: 'tcp',
+      clientIp: '192.168.1.20',
+      deviceId: 'd-mbp',
+      deviceName: 'Ноутбук',
+      outboundTag: 'p-nl-ams',
+      action: 'vpn',
+      matchedRuleId: 'g-ai',
+      matchedRuleName: 'ChatGPT и Claude',
     },
     {
       id: 'hl-1009',

@@ -88,6 +88,7 @@ export function CapabilityGrid() {
     <div className="grid gap-3 sm:grid-cols-2">
       {CAPS.map((c) => {
         const availability = caps.gameRouting[c.key]
+        if (!availability) return null
         return (
           <div key={c.key} className="space-y-2 rounded-xl bg-card px-4 py-3 ring-1 ring-border">
             <div className="flex flex-wrap items-center gap-2">

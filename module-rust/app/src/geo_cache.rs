@@ -31,12 +31,42 @@ use crate::{
 const MAX_PAYLOAD: u64 = 32 << 20;
 const MAX_HEADER: u64 = 4096;
 const MAX_STATE_BYTES: u64 = 256 << 10;
+const MAX_HISTORY_ENTRIES: usize = 10;
 const STATE_FILE: &str = "state.json";
 const DOWNLOAD_OUTER_TIMEOUT: Duration = Duration::from_secs(90);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
+}
+
+fn slice_is_empty<T>(slice: &&[T]) -> bool {
+    slice.is_empty()
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GeoDiff {
+    pub added: usize,
+    pub removed: usize,
+    pub total: usize,
+    pub prev_total: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GeoUpdateHistoryEntry {
+    pub at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_version: Option<String>,
+    pub added: usize,
+    pub removed: usize,
+    pub total: usize,
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 pub(crate) fn sanitize_http_validator(raw: &str) -> Option<String> {
@@ -76,6 +106,10 @@ pub struct GeoSourceSyncState {
     pub source_repo: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_diff: Option<GeoDiff>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<GeoUpdateHistoryEntry>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -275,6 +309,8 @@ impl GeoCache {
                     frequency: Some(source.frequency),
                     countries: Vec::new(),
                     sites: Vec::new(),
+                    last_diff: state.and_then(|s| s.last_diff.as_ref()),
+                    history: state.map_or(&[], |s| s.history.as_slice()),
                 };
                 if let Some(asset) = self.assets.get(&source.id) {
                     result.status = if result.last_error.is_some() {
@@ -346,10 +382,11 @@ impl GeoCache {
             .collect()
     }
 
-    pub async fn prepare_batch(
+    pub async fn prepare_batch_with_force(
         &self,
         ids: &[String],
         fallback: Option<&SocksFallback>,
+        force: bool,
     ) -> Result<GeoBatch> {
         self.prepare_batch_with_bases(
             ids,
@@ -357,6 +394,7 @@ impl GeoCache {
             "https://api.github.com",
             "https://github.com",
             true,
+            force,
         )
         .await
     }
@@ -368,6 +406,7 @@ impl GeoCache {
         api_base: &str,
         dl_base: &str,
         enforce_github_hosts: bool,
+        force: bool,
     ) -> Result<GeoBatch> {
         let mut selected: Vec<GeoSource> = Vec::with_capacity(ids.len());
         let mut seen = HashSet::new();
@@ -392,34 +431,36 @@ impl GeoCache {
             repo_groups.entry(&src.repository).or_default().push(src);
         }
         let mut shared_etags: HashMap<String, Option<String>> = HashMap::new();
-        for (repo, members) in &repo_groups {
-            let mut candidate: Option<String> = None;
-            let mut all_match = true;
-            for member in members {
-                if !self.assets.contains_key(&member.id) {
-                    all_match = false;
-                    break;
-                }
-                let etag = self
-                    .sync_state
-                    .get(&member.id)
-                    .filter(|st| st.source_repo.as_deref() == Some(*repo))
-                    .and_then(|st| st.etag.as_deref())
-                    .and_then(sanitize_http_validator);
-                match (&candidate, etag) {
-                    (_, None) => {
+        if !force {
+            for (repo, members) in &repo_groups {
+                let mut candidate: Option<String> = None;
+                let mut all_match = true;
+                for member in members {
+                    if !self.assets.contains_key(&member.id) {
                         all_match = false;
                         break;
                     }
-                    (None, Some(tag)) => candidate = Some(tag),
-                    (Some(prev), Some(tag)) if prev == &tag => {}
-                    _ => {
-                        all_match = false;
-                        break;
+                    let etag = self
+                        .sync_state
+                        .get(&member.id)
+                        .filter(|st| st.source_repo.as_deref() == Some(*repo))
+                        .and_then(|st| st.etag.as_deref())
+                        .and_then(sanitize_http_validator);
+                    match (&candidate, etag) {
+                        (_, None) => {
+                            all_match = false;
+                            break;
+                        }
+                        (None, Some(tag)) => candidate = Some(tag),
+                        (Some(prev), Some(tag)) if prev == &tag => {}
+                        _ => {
+                            all_match = false;
+                            break;
+                        }
                     }
                 }
+                shared_etags.insert((*repo).to_owned(), if all_match { candidate } else { None });
             }
-            shared_etags.insert((*repo).to_owned(), if all_match { candidate } else { None });
         }
 
         let mut release_cache: HashMap<String, CachedRelease> = HashMap::new();
@@ -539,6 +580,143 @@ pub struct GeoUpdate {
     staged: NamedTempFile,
     etag: Option<String>,
     checked_at: DateTime<Utc>,
+    diff: Option<GeoDiff>,
+    from_version: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GeoRollback {
+    pub id: String,
+    pub repository: String,
+    pub from_version: Option<String>,
+    pub to_version: Option<String>,
+    pub diff: GeoDiff,
+    pub error: String,
+    pub at: DateTime<Utc>,
+}
+
+fn asset_total_entries(asset: &Asset) -> usize {
+    match &asset.data {
+        Data::Countries(groups) => groups.values().map(|nets| nets.len()).sum(),
+        Data::Sites(groups) => groups.values().map(|set| set.tokens().len()).sum(),
+    }
+}
+
+/// Compute per-tag diff using borrowed HashSet<&str> / HashSet<IpNet> per tag so
+/// peak RAM overhead stays bounded (< 2 MiB) on Keenetic ARM64.
+fn compute_asset_diff(old: Option<&Asset>, new: &Asset) -> GeoDiff {
+    let total = asset_total_entries(new);
+    let Some(old) = old else {
+        return GeoDiff {
+            added: total,
+            removed: 0,
+            total,
+            prev_total: 0,
+        };
+    };
+    let prev_total = asset_total_entries(old);
+    let mut added: usize = 0;
+    let mut removed: usize = 0;
+    match (&old.data, &new.data) {
+        (Data::Countries(old_map), Data::Countries(new_map)) => {
+            let mut tags: HashSet<&str> = HashSet::with_capacity(old_map.len().max(new_map.len()));
+            tags.extend(old_map.keys().map(String::as_str));
+            tags.extend(new_map.keys().map(String::as_str));
+            for tag in tags {
+                match (old_map.get(tag), new_map.get(tag)) {
+                    (Some(o), Some(n)) => {
+                        let old_set: HashSet<IpNet> = o.iter().copied().collect();
+                        let new_set: HashSet<IpNet> = n.iter().copied().collect();
+                        added += new_set.difference(&old_set).count();
+                        removed += old_set.difference(&new_set).count();
+                    }
+                    (None, Some(n)) => added += n.len(),
+                    (Some(o), None) => removed += o.len(),
+                    (None, None) => {}
+                }
+            }
+        }
+        (Data::Sites(old_map), Data::Sites(new_map)) => {
+            let mut tags: HashSet<&str> = HashSet::with_capacity(old_map.len().max(new_map.len()));
+            tags.extend(old_map.keys().map(String::as_str));
+            tags.extend(new_map.keys().map(String::as_str));
+            for tag in tags {
+                match (old_map.get(tag), new_map.get(tag)) {
+                    (Some(o), Some(n)) => {
+                        let old_set: HashSet<&str> =
+                            o.tokens().iter().map(String::as_str).collect();
+                        let new_set: HashSet<&str> =
+                            n.tokens().iter().map(String::as_str).collect();
+                        added += new_set.difference(&old_set).count();
+                        removed += old_set.difference(&new_set).count();
+                    }
+                    (None, Some(n)) => added += n.tokens().len(),
+                    (Some(o), None) => removed += o.tokens().len(),
+                    (None, None) => {}
+                }
+            }
+        }
+        _ => {
+            added = total;
+            removed = prev_total;
+        }
+    }
+    GeoDiff {
+        added,
+        removed,
+        total,
+        prev_total,
+    }
+}
+
+fn prepend_history(history: &mut Vec<GeoUpdateHistoryEntry>, entry: GeoUpdateHistoryEntry) {
+    history.insert(0, entry);
+    history.truncate(MAX_HISTORY_ENTRIES);
+}
+
+fn active_missing_tags(
+    source_id: &str,
+    asset: &Asset,
+    rules: &[Rule],
+    devices: &[Device],
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    let mut checked = HashSet::new();
+    let device_rules = devices
+        .iter()
+        .filter(|d| !matches!(d.mode.as_str(), "global" | "fixed"))
+        .flat_map(|d| d.rules.iter());
+    for rule in rules.iter().chain(device_rules) {
+        if rule.disabled || rule.geo_source != source_id {
+            continue;
+        }
+        if !rule.geo_site.is_empty()
+            && let Some(tag) = routehub_policy::geo_tag(&rule.geo_site)
+            && checked.insert((true, tag.clone()))
+        {
+            let ok = matches!(
+                &asset.data,
+                Data::Sites(map) if map.get(&tag).is_some_and(|set| !set.is_empty())
+            );
+            if !ok {
+                missing.push(tag);
+            }
+        }
+        if !rule.geo_ip.is_empty()
+            && let Some(tag) = routehub_policy::geo_tag(&rule.geo_ip)
+            && checked.insert((false, tag.clone()))
+        {
+            let ok = matches!(
+                &asset.data,
+                Data::Countries(map) if map.get(&tag).is_some_and(|list| !list.is_empty())
+            );
+            if !ok {
+                missing.push(tag);
+            }
+        }
+    }
+    missing.sort_unstable();
+    missing
 }
 
 impl GeoUpdate {
@@ -605,13 +783,106 @@ pub struct GeoBatch {
     pub updates: Vec<GeoUpdate>,
     pub up_to_date: Vec<GeoUpToDate>,
     pub failures: Vec<(String, String, String, DateTime<Utc>)>,
+    pub rollbacks: Vec<GeoRollback>,
 }
 
 impl GeoBatch {
+    /// Per-source shrink guard evaluated BEFORE `candidate()` / `install()`.
+    /// Rejects any source that shrank by >50% (when `prev_total >= 100`) or emptied
+    /// a tag referenced by active rules (unless `force == true`), while keeping
+    /// healthy sources in the same batch applying normally.
+    pub fn apply_shrink_guard(
+        &mut self,
+        active: &GeoCache,
+        rules: &[Rule],
+        devices: &[Device],
+        force: bool,
+    ) {
+        let incoming = std::mem::take(&mut self.updates);
+        let mut kept = Vec::with_capacity(incoming.len());
+        for mut update in incoming {
+            let prev = active.assets.get(&update.source.id);
+            let diff = compute_asset_diff(prev.map(Arc::as_ref), &update.asset);
+            let from_version = prev
+                .map(|a| a.manifest.version.clone())
+                .filter(|v| !v.is_empty());
+            let same_source = prev.is_some_and(|old| {
+                old.manifest.repository == update.source.repository
+                    && old.manifest.asset == update.source.asset
+            });
+            if !force && same_source {
+                let missing_tags =
+                    active_missing_tags(&update.source.id, &update.asset, rules, devices);
+                let shrunk =
+                    diff.prev_total >= 100 && diff.total.saturating_mul(2) < diff.prev_total;
+                if !missing_tags.is_empty() || shrunk {
+                    let error = if !missing_tags.is_empty() {
+                        format!(
+                            "обновление отклонено защитой: теги активных правил стали пустыми ({})",
+                            missing_tags.join(", ")
+                        )
+                    } else {
+                        format!(
+                            "обновление отклонено защитой от урезания: записей стало {} вместо {} (потеря более 50%)",
+                            diff.total, diff.prev_total
+                        )
+                    };
+                    self.rollbacks.push(GeoRollback {
+                        id: update.source.id.clone(),
+                        repository: update.source.repository.clone(),
+                        from_version,
+                        to_version: (!update.asset.manifest.version.is_empty())
+                            .then(|| update.asset.manifest.version.clone()),
+                        diff,
+                        error,
+                        at: update.checked_at,
+                    });
+                    continue;
+                }
+            }
+            update.diff = Some(diff);
+            update.from_version = from_version;
+            kept.push(update);
+        }
+        self.updates = kept;
+    }
+
     pub fn candidate(&self, active: &GeoCache) -> Result<GeoCache> {
         let mut next = active.clone();
         for update in &self.updates {
             update.check_source(active)?;
+            let prev_asset = active.assets.get(&update.source.id);
+            let diff = update
+                .diff
+                .clone()
+                .unwrap_or_else(|| compute_asset_diff(prev_asset.map(Arc::as_ref), &update.asset));
+            let from_version = update.from_version.clone().or_else(|| {
+                prev_asset
+                    .map(|a| a.manifest.version.clone())
+                    .filter(|v| !v.is_empty())
+            });
+            let to_version = (!update.asset.manifest.version.is_empty())
+                .then(|| update.asset.manifest.version.clone());
+            let mut history = active
+                .sync_state
+                .get(&update.source.id)
+                .map(|s| s.history.clone())
+                .unwrap_or_default();
+            prepend_history(
+                &mut history,
+                GeoUpdateHistoryEntry {
+                    at: update
+                        .checked_at
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    from_version,
+                    to_version,
+                    added: diff.added,
+                    removed: diff.removed,
+                    total: diff.total,
+                    outcome: "applied".into(),
+                    error: None,
+                },
+            );
             next.assets
                 .insert(update.source.id.clone(), Arc::clone(&update.asset));
             next.sync_state.insert(
@@ -623,6 +894,8 @@ impl GeoBatch {
                     last_error: None,
                     source_repo: Some(update.source.repository.clone()),
                     consecutive_failures: 0,
+                    last_diff: Some(diff),
+                    history,
                 },
             );
         }
@@ -634,7 +907,10 @@ impl GeoBatch {
             {
                 continue;
             }
-            let prev_etag = next.sync_state.get(&info.id).and_then(|s| s.etag.clone());
+            let prev = next.sync_state.get(&info.id).cloned();
+            let prev_etag = prev.as_ref().and_then(|s| s.etag.clone());
+            let prev_last_diff = prev.as_ref().and_then(|s| s.last_diff.clone());
+            let prev_history = prev.map(|s| s.history).unwrap_or_default();
             next.sync_state.insert(
                 info.id.clone(),
                 GeoSourceSyncState {
@@ -644,6 +920,36 @@ impl GeoBatch {
                     last_error: None,
                     source_repo: Some(info.repository.clone()),
                     consecutive_failures: 0,
+                    last_diff: prev_last_diff,
+                    history: prev_history,
+                },
+            );
+        }
+        for rb in &self.rollbacks {
+            if !active
+                .sources
+                .iter()
+                .any(|s| s.id == rb.id && s.repository == rb.repository)
+            {
+                continue;
+            }
+            let entry = next.sync_state.entry(rb.id.clone()).or_default();
+            // Do NOT advance etag on rollback so retry / force still sees the release.
+            entry.last_attempt_at = Some(rb.at);
+            entry.last_error = Some(rb.error.clone());
+            entry.source_repo = Some(rb.repository.clone());
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            prepend_history(
+                &mut entry.history,
+                GeoUpdateHistoryEntry {
+                    at: rb.at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    from_version: rb.from_version.clone(),
+                    to_version: rb.to_version.clone(),
+                    added: rb.diff.added,
+                    removed: rb.diff.removed,
+                    total: rb.diff.total,
+                    outcome: "rolledBack".into(),
+                    error: Some(rb.error.clone()),
                 },
             );
         }
@@ -655,11 +961,27 @@ impl GeoBatch {
             {
                 continue;
             }
+            let prev_asset = active.assets.get(id);
             let entry = next.sync_state.entry(id.clone()).or_default();
             entry.last_attempt_at = Some(*at);
             entry.last_error = Some(err.clone());
             entry.source_repo = Some(repo.clone());
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            prepend_history(
+                &mut entry.history,
+                GeoUpdateHistoryEntry {
+                    at: at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    from_version: prev_asset
+                        .map(|a| a.manifest.version.clone())
+                        .filter(|v| !v.is_empty()),
+                    to_version: None,
+                    added: 0,
+                    removed: 0,
+                    total: prev_asset.map(|a| asset_total_entries(a)).unwrap_or(0),
+                    outcome: "failed".into(),
+                    error: Some(err.clone()),
+                },
+            );
         }
         Ok(next)
     }
@@ -1048,6 +1370,8 @@ async fn check_and_download_source(
             staged,
             etag,
             checked_at,
+            diff: None,
+            from_version: None,
         })
     })
     .await??;
@@ -1081,6 +1405,10 @@ pub struct GeoStatus<'a> {
     countries: Vec<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     sites: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_diff: Option<&'a GeoDiff>,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    history: &'a [GeoUpdateHistoryEntry],
 }
 
 pub fn validate_sources(values: &[Value]) -> Result<Vec<GeoSource>> {
@@ -1473,7 +1801,7 @@ mod tests {
 
         // Pass 1: 1 shared API call for BOTH sources; rkn-ips skipped via sha256 match, rkn-alt downloaded (digest=None).
         let batch = cache
-            .prepare_batch_with_bases(&ids, None, &base, &base, false)
+            .prepare_batch_with_bases(&ids, None, &base, &base, false, false)
             .await
             .unwrap();
         assert_eq!(api_hits.load(Ordering::SeqCst), 1);
@@ -1495,7 +1823,7 @@ mod tests {
         let reloaded = GeoCache::load(dir.path(), &sources).unwrap();
         assert!(reloaded.due_updates(Utc::now()).is_empty());
         let batch2 = reloaded
-            .prepare_batch_with_bases(&ids, None, &base, &base, false)
+            .prepare_batch_with_bases(&ids, None, &base, &base, false, false)
             .await
             .unwrap();
         assert_eq!(api_hits.load(Ordering::SeqCst), 2);
@@ -1553,6 +1881,8 @@ mod tests {
                 staged: tmp,
                 etag: None,
                 checked_at: Utc::now(),
+                diff: None,
+                from_version: None,
             }
         };
         let batch = GeoBatch {
@@ -1562,6 +1892,7 @@ mod tests {
             ],
             up_to_date: Vec::new(),
             failures: Vec::new(),
+            rollbacks: Vec::new(),
         };
         {
             let installed = batch.install(&cache).unwrap();
@@ -1610,6 +1941,7 @@ mod tests {
                     now,
                 ),
             ],
+            rollbacks: Vec::new(),
         };
         let next = batch.candidate(&cache).unwrap();
         // Deleted or repo-mismatched entries must NOT be resurrected in sync_state
@@ -1644,5 +1976,269 @@ mod tests {
 
         let parsed = parse_data("dlc.dat", &list).unwrap();
         assert!(matches!(parsed, Data::Sites(map) if map.contains_key("CN")));
+    }
+
+    fn encode_varint(mut n: usize, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if n == 0 {
+                break;
+            }
+        }
+    }
+
+    fn encode_geoip_dat(groups: &[(&str, &[(u8, u8, u8, u8, u8)])]) -> Vec<u8> {
+        let mut list = Vec::new();
+        for (code, cidrs) in groups {
+            let mut entry = Vec::new();
+            // field 1: country_code (string)
+            entry.push(0x0a);
+            encode_varint(code.len(), &mut entry);
+            entry.extend_from_slice(code.as_bytes());
+            // field 2: cidr (embedded message: field 1 ip bytes, field 2 prefix varint)
+            for &(a, b, c, d, prefix) in *cidrs {
+                let cidr_msg = [0x0a, 4, a, b, c, d, 0x10, prefix];
+                entry.push(0x12);
+                encode_varint(cidr_msg.len(), &mut entry);
+                entry.extend_from_slice(&cidr_msg);
+            }
+            list.push(0x0a);
+            encode_varint(entry.len(), &mut list);
+            list.extend_from_slice(&entry);
+        }
+        list
+    }
+
+    #[test]
+    fn geo_per_tag_diff_shrink_guard_304_history_preservation_and_force_bypass() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = vec![
+            json!({"id":"src-shrink","name":"Shrink","repository":"https://github.com/example/rkn","asset":"geoip.dat","frequency":24,"auto":true}),
+            json!({"id":"src-healthy","name":"Healthy","repository":"https://github.com/example/rkn","asset":"geoip2.dat","frequency":24,"auto":true}),
+        ];
+        let geo_dir = dir.path().join("geoip");
+        fs::create_dir_all(&geo_dir).unwrap();
+
+        let make_cache_bytes = |asset_name: &str, version: &str, payload: &[u8]| -> Vec<u8> {
+            let m = json!({
+                "repository":"https://github.com/example/rkn",
+                "asset": asset_name,
+                "version": version,
+                "updatedAt":"2025-01-01T00:00:00Z",
+                "digest": hex::encode(Sha256::digest(payload)),
+            });
+            let mut b = serde_json::to_vec(&m).unwrap();
+            b.push(b'\n');
+            b.extend(payload);
+            b
+        };
+
+        // Initial src-shrink has 120 CIDRs under tag RU; src-healthy has 10 CIDRs under tag US.
+        let initial_120: Vec<(u8, u8, u8, u8, u8)> =
+            (0..120_u8).map(|i| (198, 51, 100, i, 32)).collect();
+        let shrunk_40: Vec<(u8, u8, u8, u8, u8)> =
+            (0..40_u8).map(|i| (198, 51, 100, i, 32)).collect();
+        let healthy_v1: Vec<(u8, u8, u8, u8, u8)> =
+            (0..10_u8).map(|i| (203, 0, 113, i, 32)).collect();
+        let healthy_v2: Vec<(u8, u8, u8, u8, u8)> =
+            (2..15_u8).map(|i| (203, 0, 113, i, 32)).collect(); // removed 2 (0,1), added 5 (10..15)
+
+        let shrink_v1_dat = encode_geoip_dat(&[("RU", &initial_120)]);
+        let shrink_v2_dat = encode_geoip_dat(&[("RU", &shrunk_40)]);
+        let healthy_v1_dat = encode_geoip_dat(&[("US", &healthy_v1)]);
+        let healthy_v2_dat = encode_geoip_dat(&[("US", &healthy_v2)]);
+
+        fs::write(
+            geo_dir.join("src-shrink.cache"),
+            make_cache_bytes("geoip.dat", "v1", &shrink_v1_dat),
+        )
+        .unwrap();
+        fs::write(
+            geo_dir.join("src-healthy.cache"),
+            make_cache_bytes("geoip2.dat", "v1", &healthy_v1_dat),
+        )
+        .unwrap();
+
+        let mut init_states = HashMap::new();
+        init_states.insert(
+            "src-shrink".to_owned(),
+            GeoSourceSyncState {
+                etag: Some("\"etag-v1\"".into()),
+                source_repo: Some("https://github.com/example/rkn".into()),
+                ..Default::default()
+            },
+        );
+        save_sync_state(&geo_dir, &init_states).unwrap();
+
+        let cache = GeoCache::load(dir.path(), &sources).unwrap();
+
+        let stage =
+            |src: &GeoSource, version: &str, payload: &[u8], etag: Option<&str>| -> GeoUpdate {
+                let mut tmp = tempfile::Builder::new()
+                    .prefix(".geoip-next-")
+                    .tempfile_in(&geo_dir)
+                    .unwrap();
+                tmp.write_all(&make_cache_bytes(&src.asset, version, payload))
+                    .unwrap();
+                tmp.as_file().sync_all().unwrap();
+                let asset = Arc::new(load_asset(tmp.path(), src).unwrap());
+                GeoUpdate {
+                    source: src.clone(),
+                    asset,
+                    staged: tmp,
+                    etag: etag.map(str::to_owned),
+                    checked_at: Utc::now(),
+                    diff: None,
+                    from_version: None,
+                }
+            };
+
+        // 1. Non-forced batch: src-shrink drops 120 -> 40 (>50%) => rejected; src-healthy applies!
+        let mut batch = GeoBatch {
+            updates: vec![
+                stage(
+                    &cache.sources[0],
+                    "v2-bad",
+                    &shrink_v2_dat,
+                    Some("\"etag-v2\""),
+                ),
+                stage(
+                    &cache.sources[1],
+                    "v2",
+                    &healthy_v2_dat,
+                    Some("\"etag-v2\""),
+                ),
+            ],
+            up_to_date: Vec::new(),
+            failures: Vec::new(),
+            rollbacks: Vec::new(),
+        };
+        batch.apply_shrink_guard(&cache, &[], &[], false);
+        assert_eq!(batch.updates.len(), 1);
+        assert_eq!(batch.updates[0].id(), "src-healthy");
+        assert_eq!(batch.rollbacks.len(), 1);
+        assert_eq!(batch.rollbacks[0].id, "src-shrink");
+
+        let next = batch.candidate(&cache).unwrap();
+        // Healthy source updated with exact per-tag diff (+5, -2, total=13, prevTotal=10)
+        assert_eq!(next.assets["src-healthy"].manifest.version, "v2");
+        assert_eq!(
+            next.sync_state["src-healthy"].last_diff,
+            Some(GeoDiff {
+                added: 5,
+                removed: 2,
+                total: 13,
+                prev_total: 10,
+            })
+        );
+        assert_eq!(next.sync_state["src-healthy"].history.len(), 1);
+        assert_eq!(next.sync_state["src-healthy"].history[0].outcome, "applied");
+
+        // Shrunk source kept old asset v1 AND kept old etag "\"etag-v1\"" (NOT "\"etag-v2\""!)
+        assert_eq!(next.assets["src-shrink"].manifest.version, "v1");
+        assert_eq!(
+            next.sync_state["src-shrink"].etag.as_deref(),
+            Some("\"etag-v1\"")
+        );
+        assert!(next.sync_state["src-shrink"].last_error.is_some());
+        assert_eq!(next.sync_state["src-shrink"].history.len(), 1);
+        assert_eq!(
+            next.sync_state["src-shrink"].history[0].outcome,
+            "rolledBack"
+        );
+        assert_eq!(next.sync_state["src-shrink"].history[0].removed, 80);
+
+        // 2. Subsequent 304 (up_to_date) MUST preserve last_diff and history!
+        let batch_304 = GeoBatch {
+            updates: Vec::new(),
+            up_to_date: vec![GeoUpToDate {
+                id: "src-healthy".into(),
+                repository: "https://github.com/example/rkn".into(),
+                etag: Some("\"etag-v2\"".into()),
+                checked_at: Utc::now(),
+            }],
+            failures: Vec::new(),
+            rollbacks: Vec::new(),
+        };
+        let after_304 = batch_304.candidate(&next).unwrap();
+        assert_eq!(
+            after_304.sync_state["src-healthy"].last_diff,
+            Some(GeoDiff {
+                added: 5,
+                removed: 2,
+                total: 13,
+                prev_total: 10,
+            })
+        );
+        assert_eq!(after_304.sync_state["src-healthy"].history.len(), 1);
+        assert_eq!(
+            after_304.sync_state["src-healthy"].history[0].outcome,
+            "applied"
+        );
+
+        // 3. Active rule tag becoming empty triggers shrink guard even when total >= 50%!
+        let active_rules = vec![Rule {
+            name: "US Rule".into(),
+            geo_ip: "US".into(),
+            geo_source: "src-healthy".into(),
+            target: "direct".into(),
+            ..Rule::default()
+        }];
+        let tag_dropped_dat = encode_geoip_dat(&[("DE", &healthy_v2)]); // US tag vanished, same entry count
+        let mut batch_missing_tag = GeoBatch {
+            updates: vec![stage(
+                &cache.sources[1],
+                "v3-no-us",
+                &tag_dropped_dat,
+                Some("\"etag-v3\""),
+            )],
+            up_to_date: Vec::new(),
+            failures: Vec::new(),
+            rollbacks: Vec::new(),
+        };
+        batch_missing_tag.apply_shrink_guard(&after_304, &active_rules, &[], false);
+        assert!(batch_missing_tag.updates.is_empty());
+        assert_eq!(batch_missing_tag.rollbacks.len(), 1);
+        assert!(batch_missing_tag.rollbacks[0].error.contains("US"));
+
+        // 4. force=true bypasses shrink guard and applies src-shrink v2-bad
+        let mut forced = GeoBatch {
+            updates: vec![stage(
+                &cache.sources[0],
+                "v2-bad",
+                &shrink_v2_dat,
+                Some("\"etag-v2\""),
+            )],
+            up_to_date: Vec::new(),
+            failures: Vec::new(),
+            rollbacks: Vec::new(),
+        };
+        forced.apply_shrink_guard(&after_304, &[], &[], true);
+        assert_eq!(forced.updates.len(), 1);
+        assert!(forced.rollbacks.is_empty());
+        let after_forced = forced.candidate(&after_304).unwrap();
+        assert_eq!(after_forced.assets["src-shrink"].manifest.version, "v2-bad");
+        assert_eq!(after_forced.sync_state["src-shrink"].history.len(), 2);
+        assert_eq!(
+            after_forced.sync_state["src-shrink"].history[0].outcome,
+            "applied"
+        );
+        assert_eq!(
+            after_forced.sync_state["src-shrink"].history[1].outcome,
+            "rolledBack"
+        );
+
+        // Verify JSON camelCase output on GeoStatus
+        let status_json = serde_json::to_value(after_forced.status()).unwrap();
+        assert_eq!(status_json[0]["lastDiff"]["prevTotal"], 120);
+        assert_eq!(status_json[0]["lastDiff"]["total"], 40);
+        assert_eq!(status_json[0]["lastDiff"]["removed"], 80);
+        assert_eq!(status_json[0]["history"][0]["toVersion"], "v2-bad");
+        assert_eq!(status_json[0]["history"][0]["fromVersion"], "v1");
     }
 }

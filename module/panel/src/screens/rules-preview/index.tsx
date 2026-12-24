@@ -1,7 +1,9 @@
 import { useEffect } from 'react'
 import { EmptyState, Gate, Notice, Page } from '@/components/rh/layout'
+import { PageTabs, type PageTabItem } from '@/components/rh/page-tabs'
 import { PanelFeature } from '@/components/rh/feature'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { PreviewHeader } from '@/components/rh/preview-header'
+import { Tabs, TabsContent } from '@/components/ui/tabs'
 import { policyById } from '@/lib/entities'
 import { parseEntryIndex } from '@/lib/rule-entries'
 import { ImportModal } from '@/screens/rules/import-modal'
@@ -16,6 +18,13 @@ import { EntriesTab } from './entries-tab'
 import { SetInspector } from './set-inspector'
 
 const RULES_PATH = '/rules-preview'
+type RulesSectionTab = 'rules' | 'entries' | 'sets' | 'geo'
+const RULES_TABS: PageTabItem<RulesSectionTab>[] = [
+  { value: 'rules', label: 'Правила' },
+  { value: 'entries', label: 'Все записи' },
+  { value: 'sets', label: 'Наборы' },
+  { value: 'geo', label: 'Гео' },
+]
 
 export default function RulesPreview() {
   const { config } = useDraft()
@@ -44,26 +53,19 @@ export default function RulesPreview() {
 
   return (
     <Page className="pb-24 md:pb-14">
-      <header className="mb-4 flex flex-wrap items-center justify-between gap-x-5 gap-y-2.5">
-        <h1 className="text-[1.75rem] leading-[1.15] font-[650] tracking-[-.042em] md:text-[1.9375rem]">Правила</h1>
-      </header>
+      <PreviewHeader title="Правила" />
 
       <Tabs
         value={tab}
         onValueChange={(value) => setQuery({ tab: value === 'rules' ? null : value, rule: null, match: null, set: null, entry: null, import: null })}
         className="min-w-0 gap-4"
       >
-        <div className="border-b border-border">
-          <TabsList variant="line" aria-label="Раздел правил" className="h-9 max-w-full p-0">
-            <TabsTrigger className="px-2 after:bottom-[-3px] sm:px-3" value="rules">Правила</TabsTrigger>
-            <TabsTrigger className="px-2 after:bottom-[-3px] sm:px-3" value="entries">Все записи</TabsTrigger>
-            <TabsTrigger className="px-2 after:bottom-[-3px] sm:px-3" value="sets">Наборы</TabsTrigger>
-            <TabsTrigger className="px-2 after:bottom-[-3px] sm:px-3" value="geo">Гео</TabsTrigger>
-          </TabsList>
-        </div>
+        <PageTabs items={RULES_TABS} ariaLabel="Раздел правил" />
 
         <Gate res={{ ...server, data: config }}>
-          {(current) => (
+          {(current) => {
+            const hasMultiplePolicies = current.policies.length > 1
+            return (
             <>
               <TabsContent value="rules" className="min-w-0">
                 {policy ? (
@@ -81,7 +83,7 @@ export default function RulesPreview() {
                       compact={{
                         rulesPath: RULES_PATH,
                         editorOnly: allScopes,
-                        selector: allScopes ? null : (
+                        selector: allScopes || !hasMultiplePolicies ? null : (
                           <ScopeSelector
                             config={current}
                             policy={policy}
@@ -116,7 +118,8 @@ export default function RulesPreview() {
               />
               <ImportModal open={route.query.get('import') === '1'} defaultPolicyId={policy?.id ?? ''} />
             </>
-          )}
+            )
+          }}
         </Gate>
       </Tabs>
     </Page>

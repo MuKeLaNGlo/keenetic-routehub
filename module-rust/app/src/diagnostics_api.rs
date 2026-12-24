@@ -300,6 +300,9 @@ async fn tasks(State(app): State<Arc<App>>) -> Json<Vec<Value>> {
 fn audit_action(method: &Method, path: &str) -> Option<(&'static str, &'static str, &'static str)> {
     Some(match (method, path) {
         (&Method::PUT, "/api/plan") => ("apply", "Маршрутизация", "Применение конфигурации"),
+        (&Method::POST, "/api/panel/rules/quick-domain") => {
+            ("apply", "Маршрутизация", "Быстрое правило домена")
+        }
         (&Method::POST, "/api/panel/revisions/restore") => {
             ("rollback", "Конфигурация", "Восстановление ревизии")
         }

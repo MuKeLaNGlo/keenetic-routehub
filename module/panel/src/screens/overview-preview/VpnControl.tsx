@@ -134,10 +134,18 @@ function ActiveVpnCheck({ health, staleRuntime }: { health?: ActiveVpnHealth; st
   const verifiedMs = health?.status === 'verified' && health.latencyMs != null &&
     Number.isFinite(health.latencyMs) && health.latencyMs >= 0 ? Math.round(health.latencyMs) : null
 
+  const titleText = validDate
+    ? `Проверено ${dateTime(checkedAt)} · обновляется каждые 5 минут и после переключения`
+    : 'Обновляется каждые 5 минут и после переключения'
+
   return (
-    <section aria-label="HTTPS через активный туннель" className="mx-auto mt-1 max-w-[450px] rounded-xl border border-border bg-card px-3 py-2 text-[12px]">
+    <section
+      aria-label="HTTPS через активный туннель"
+      title={titleText}
+      className="mx-auto mt-1 max-w-[450px] rounded-xl border border-border bg-card px-3 py-2 text-[12px]"
+    >
       <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-        <span className="font-medium">HTTPS через активный туннель</span>
+        <span className="font-medium text-muted-foreground">Проверка туннеля</span>
         <span role="status" className="flex flex-wrap items-center gap-1.5">
           {stale ? <StatusBadge tone="warn">Замер устарел</StatusBadge>
             : status ? <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
@@ -145,10 +153,6 @@ function ActiveVpnCheck({ health, staleRuntime }: { health?: ActiveVpnHealth; st
           {!stale && verifiedMs !== null && <span className="font-medium tabular">{verifiedMs} мс</span>}
         </span>
       </div>
-      <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-        {validDate && <><time dateTime={new Date(checkedAt).toISOString()} className="tabular">{dateTime(checkedAt)}</time> · </>}
-        Каждые 5 минут и после переключения
-      </p>
       {health?.message && health.status !== 'verified' && !stale && (
         <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{health.message}</p>
       )}

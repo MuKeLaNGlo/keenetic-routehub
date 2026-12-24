@@ -28,6 +28,8 @@ const EVENT_ROWS: { key: keyof AlertEventsSettings; label: string; hint: string 
   { key: 'xrayCrash', label: 'Перезапуск Xray', hint: 'Ядро Xray аварийно завершилось и было перезапущено.' },
   { key: 'conntrackHigh', label: 'Много активных соединений', hint: 'Таблица соединений роутера заполнена выше порога.' },
   { key: 'tempHigh', label: 'Перегрев', hint: 'Температура процессора роутера превысила безопасный порог.' },
+  { key: 'diskLow', label: 'Мало места на диске', hint: 'Свободного места в хранилище роутера осталось ниже безопасного порога.' },
+  { key: 'geoUpdateFailed', label: 'Ошибка обновления geo-списков', hint: 'Не удалось загрузить или проверить обновление баз GeoIP / GeoSite.' },
   { key: 'updateAvailable', label: 'Новые обновления', hint: 'Найдена новая версия RouteHub в выбранном канале.' },
 ]
 
@@ -238,8 +240,8 @@ export function AlertsCard({ compact = false }: { compact?: boolean }) {
         </div>
       </Panel>
 
-      {/* Channels: Telegram + Webhook */}
-      <div className="grid items-start gap-3 @min-[700px]:grid-cols-2">
+      {/* Channels: Telegram + Webhook (stacked vertically for balanced layout) */}
+      <div className="space-y-3">
         <Panel className="space-y-3 p-4">
           <div className="flex items-center justify-between gap-2">
             <div>

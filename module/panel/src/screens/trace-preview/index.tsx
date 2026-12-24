@@ -5,11 +5,13 @@ import type { Proto, TraceQuery, TraceResult } from '@/api/contract'
 import { SimpleSelect } from '@/components/rh/controls'
 import { Coverage } from '@/components/rh/coverage'
 import { Notice, Page, Panel, SkeletonBlock } from '@/components/rh/layout'
+import { PageTabs, type PageTabItem } from '@/components/rh/page-tabs'
+import { PreviewHeader } from '@/components/rh/preview-header'
 import { StatusBadge } from '@/components/rh/status'
 import { Button } from '@/components/ui/button'
 import { PanelFeature } from '@/components/rh/feature'
 import { Input } from '@/components/ui/input'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Tabs, TabsContent } from '@/components/ui/tabs'
 import { deviceName } from '@/lib/entities'
 import { cn } from '@/lib/utils'
 import {
@@ -279,61 +281,55 @@ export default function TracePreview() {
         ) : null}
       </div>
 
-      <div className="mt-3 grid gap-2.5 @min-[760px]:grid-cols-2">
-        <div className="min-w-0 space-y-2.5">
-          {!pending && q.target.trim() && result && (
-            <Disclosure title="Подробности маршрута">
-              <RouteDetails result={result} />
-            </Disclosure>
+      <div className="mt-3 space-y-2.5">
+        {!pending && q.target.trim() && result && (
+          <Disclosure title="Подробности маршрута">
+            <RouteDetails result={result} />
+          </Disclosure>
+        )}
+        <Disclosure title="Контрольный запрос">
+          {resolved && evaluation.live && q.target.trim() ? (
+            <RealTest key={evaluation.key} q={q} r={evaluation.live} />
+          ) : (
+            <p className="text-[12.5px] text-muted-foreground">Сначала рассчитайте маршрут.</p>
           )}
-          <Disclosure title="Сохранённые проверки и примеры">
-            <div className="flex flex-wrap gap-1.5">
-              {EXAMPLES.map((example) => (
-                <button
-                  type="button"
-                  key={example}
-                  disabled={!sourceReady}
-                  onClick={() => run({ ...q, target: example, resolvedIp: undefined, flowId: undefined })}
-                  className={cn('h-9 rounded-lg border border-border px-2 font-mono text-[11.5px] hover:bg-muted', focus)}
-                >
-                  {example}
-                </button>
-              ))}
-            </div>
-            <PanelFeature name="savedChecks"><SavedChecks current={q} onSelect={run} /></PanelFeature>
-          </Disclosure>
-        </div>
-        <div className="min-w-0 space-y-2.5">
-          <Disclosure title="Контрольный запрос">
-            {resolved && evaluation.live && q.target.trim() ? (
-              <RealTest key={evaluation.key} q={q} r={evaluation.live} />
-            ) : (
-              <p className="text-[12.5px] text-muted-foreground">Сначала рассчитайте маршрут.</p>
-            )}
-          </Disclosure>
-          <Disclosure title="Живые соединения"><LiveConnections /></Disclosure>
-        </div>
+        </Disclosure>
+        <Disclosure title="Живые соединения"><LiveConnections /></Disclosure>
+        <Disclosure title="Сохранённые проверки и примеры">
+          <div className="flex flex-wrap gap-1.5">
+            {EXAMPLES.map((example) => (
+              <button
+                type="button"
+                key={example}
+                disabled={!sourceReady}
+                onClick={() => run({ ...q, target: example, resolvedIp: undefined, flowId: undefined })}
+                className={cn('h-9 rounded-lg border border-border px-2 font-mono text-[11.5px] hover:bg-muted', focus)}
+              >
+                {example}
+              </button>
+            ))}
+          </div>
+          <PanelFeature name="savedChecks"><SavedChecks current={q} onSelect={run} /></PanelFeature>
+        </Disclosure>
       </div>
     </>
   )
 
+  const traceTabs: PageTabItem<'trace' | 'hit-log'>[] = [
+    { value: 'trace', label: 'Проверка маршрута' },
+    { value: 'hit-log', label: 'Живой журнал доменов' },
+  ]
+
   return (
     <Page className="@container pb-24 md:pb-14">
-      <header className="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        <h1 className="text-[28px] leading-tight font-semibold tracking-tight md:text-[31px]">Проверка маршрута</h1>
-      </header>
+      <PreviewHeader title="Проверка маршрута" />
       {api.getHitLog ? (
         <Tabs
           value={activeTab}
           onValueChange={(value) => setQuery({ tab: value === 'hit-log' ? 'hit-log' : null }, { replace: true })}
-          className="gap-3.5"
+          className="gap-4"
         >
-          <div className="border-b border-border">
-            <TabsList variant="line" aria-label="Раздел проверки маршрута" className="h-9 p-0">
-              <TabsTrigger className="px-3 after:bottom-[-3px]" value="trace">Проверка маршрута</TabsTrigger>
-              <TabsTrigger className="px-3 after:bottom-[-3px]" value="hit-log">Живой журнал доменов</TabsTrigger>
-            </TabsList>
-          </div>
+          <PageTabs items={traceTabs} ariaLabel="Раздел проверки маршрута" />
           <TabsContent value="trace">{traceContent}</TabsContent>
           <TabsContent value="hit-log">
             <PanelFeature name="hitLog">

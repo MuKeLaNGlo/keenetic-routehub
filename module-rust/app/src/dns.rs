@@ -31,12 +31,13 @@ use tokio::{
 };
 use url::Url;
 
-pub use self::resolver::{DnsLogSnapshot, DnsQueryLog, LivePolicy};
+pub use self::resolver::{DnsLogEntry, DnsLogSnapshot, DnsQueryLog, LivePolicy};
 pub use self::settings::{Ipv6GuardMode, SETTINGS_LIMIT, Settings};
 use self::{
     resolver::{
-        Exchange, Resolver, ResolverStatus, error_reply, has_answer, parse_plain_target, plain,
-        probe_upstream_health, read_frame, test_query, udp_wire, write_frame,
+        Exchange, Resolver, ResolverStatus, ReverseIpCache, error_reply, has_answer,
+        parse_plain_target, plain, probe_upstream_health, read_frame, test_query, udp_wire,
+        write_frame,
     },
     settings::{BLOCKLIST_LIMIT, Blocklist, asset},
 };
@@ -435,6 +436,7 @@ struct Core {
     exchange: Exchange,
     query_log: Arc<std::sync::Mutex<DnsQueryLog>>,
     live_policy: Arc<RwLock<Option<LivePolicy>>>,
+    reverse_ip_cache: Arc<std::sync::Mutex<ReverseIpCache>>,
     health: Option<Arc<Health>>,
     vpn_fallback_count: AtomicU64,
 }
@@ -537,6 +539,7 @@ impl DnsControl {
         let initial_ipv6_guard = settings.ipv6_guard;
         let query_log = Arc::new(std::sync::Mutex::new(DnsQueryLog::default()));
         let live_policy = Arc::new(RwLock::new(None));
+        let reverse_ip_cache = Arc::new(std::sync::Mutex::new(ReverseIpCache::default()));
         let core = Arc::new(Core {
             resolver: RwLock::new(Arc::new(Resolver::new(
                 settings,
@@ -544,10 +547,12 @@ impl DnsControl {
                 None,
                 Arc::clone(&query_log),
                 Arc::clone(&live_policy),
+                Arc::clone(&reverse_ip_cache),
             ))),
             exchange: Exchange::new()?,
             query_log,
             live_policy,
+            reverse_ip_cache,
             health: health.clone(),
             vpn_fallback_count: AtomicU64::new(0),
         });
@@ -602,6 +607,7 @@ impl DnsControl {
                     Some(lan.native()),
                     Arc::clone(&control.core.query_log),
                     Arc::clone(&control.core.live_policy),
+                    Arc::clone(&control.core.reverse_ip_cache),
                 ));
                 control.lan = Some(Arc::new(lan));
                 let _ = control.rebind_extra_listeners(&extra_segments).await;
@@ -955,6 +961,7 @@ impl DnsControl {
             current.native,
             Arc::clone(&self.core.query_log),
             Arc::clone(&self.core.live_policy),
+            Arc::clone(&self.core.reverse_ip_cache),
         );
         resolver.copy_health_from(&current);
         *self.core.resolver.write().expect("DNS resolver") = Arc::new(resolver);
@@ -994,6 +1001,14 @@ impl DnsControl {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+    }
+
+    pub fn lookup_ip(&self, client_ip: Option<IpAddr>, ip: IpAddr) -> Option<(String, bool)> {
+        self.core
+            .reverse_ip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lookup(client_ip, ip)
     }
 
     pub async fn snapshot(&self) -> Overview {
@@ -1289,6 +1304,7 @@ impl DnsControl {
             current.native,
             Arc::clone(&self.core.query_log),
             Arc::clone(&self.core.live_policy),
+            Arc::clone(&self.core.reverse_ip_cache),
         );
         if let Some(health) = upstream_health {
             resolver.seed_health(health);
@@ -1932,6 +1948,7 @@ async fn refresh_blocklist_task(
                 current.native,
                 Arc::clone(&core.query_log),
                 Arc::clone(&core.live_policy),
+                Arc::clone(&core.reverse_ip_cache),
             );
             next.copy_health_from(&current);
             *core.resolver.write().expect("DNS resolver") = Arc::new(next);

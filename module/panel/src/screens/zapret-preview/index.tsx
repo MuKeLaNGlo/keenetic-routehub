@@ -1,86 +1,66 @@
 import { useId } from 'react'
-import { Activity, Cpu, FileText, Layers, Loader2, MessagesSquare, MonitorPlay, Play, Route, Settings2, Sparkles } from 'lucide-react'
+import { ChevronDown, Cpu, FileText, Layers, Loader2, MessagesSquare, MonitorPlay, Play, Settings2, Sparkles } from 'lucide-react'
 import { isDemo } from '@/api/mode'
 import type { Runtime, ZapretService, ZapretServiceId, ZapretTelemetry } from '@/api/contract'
 import { ActionChip, ActionPicker } from '@/components/rh/action'
 import { Mono, Segmented } from '@/components/rh/controls'
 import { CapabilityNote, ReadOnlyHint } from '@/components/rh/coverage'
-import { EmptyState, Notice, Page, Panel, SkeletonBlock } from '@/components/rh/layout'
+import { EmptyState, KV, Notice, Page, Panel, SkeletonBlock } from '@/components/rh/layout'
+import { PageTabs, type PageTabItem } from '@/components/rh/page-tabs'
 import { PreviewHeader } from '@/components/rh/preview-header'
 import { SettingDisclosure } from '@/components/rh/setting-disclosure'
 import { DetailSheet } from '@/components/rh/sheet'
 import { SERVICE, StatusBadge, StatusDot, type Tone } from '@/components/rh/status'
-import { Button, buttonVariants } from '@/components/ui/button'
+import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { bytes as formatBytes, duration as formatDuration } from '@/lib/format'
-import { cn } from '@/lib/utils'
 import { actionLabel } from '@/lib/labels'
 import { READINESS, scopeLabel, ZAPRET_META } from '@/screens/zapret/meta'
 import { ScopeBlock } from '@/screens/zapret/scope'
 import { StrategyBlock } from '@/screens/zapret/strategy'
 import { useCaps, useRuntime, useServerConfig, useStrategies, useTopology, useZapretStrategies } from '@/state/resource'
-import { closeQuery, href, setQuery, useRoute } from '@/state/router'
+import { closeQuery, setQuery, useRoute } from '@/state/router'
 import { selectionMode, StrategyChecks, useStrategyChecks } from './strategy-checks'
 import { useZapretSettings, type SaveState } from './useZapretSettings'
 import { ZapretDomainFinder } from './ZapretDomainFinder'
 import { ZapretLogsPanel } from './ZapretLogsPanel'
 import { ZapretStrategyEditor } from './ZapretStrategyEditor'
 
-const path = '/zapret-preview'
 const serviceIcons = { youtube: MonitorPlay, discord: MessagesSquare } as const
-const cardLink = cn(buttonVariants({ variant: 'ghost', size: 'sm' }), 'min-h-9 px-2 text-xs')
-const focus = 'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
 
 type ZapretView = 'services' | 'finder' | 'strategies' | 'logs'
 
-function serviceStatus(
+function humanServiceStatus(
   runtime: Runtime['zapret'][ZapretServiceId] | undefined,
   applied: ZapretService | undefined,
   unavailable: boolean,
-): { tone: Tone; label: string; detail?: string; fallback?: boolean } {
-  if (unavailable) return { tone: 'muted', label: 'Недоступен' }
-  if (!runtime) return { tone: 'muted', label: 'Нет текущего статуса' }
-  if (applied?.enabled === false) return { tone: 'muted', label: 'Выключен', detail: 'Действует обычная политика сети' }
-  if (runtime.engine === 'not-installed') return { tone: 'muted', label: 'Движок не установлен' }
-  if (runtime.engine !== 'running') return { tone: 'bad', label: 'Сбой обработки', fallback: true }
-  if (runtime.payloadCheck === 'down') return { tone: 'bad', label: 'Проверка не проходит', detail: runtime.effective }
-  if (runtime.payloadCheck === 'degraded') return { tone: 'warn', label: 'Работает частично', detail: runtime.effective.replace(/^Zapret · /, '') }
-  if (!runtime.packetsSeen) return { tone: 'muted', label: 'HTTPS ещё не подтверждён' }
-  if (runtime.payloadCheck !== 'ok') {
+): { tone: Tone; label: string; summary: string; fallback?: boolean } {
+  if (unavailable) return { tone: 'muted', label: 'Недоступен', summary: 'Модуль обхода блокировок недоступен на этом роутере.' }
+  if (!runtime) return { tone: 'muted', label: 'Нет статуса', summary: 'Ожидаем данные от роутера.' }
+  if (applied?.enabled === false) return { tone: 'muted', label: 'Выключен', summary: 'Трафик идёт по обычным правилам сети.' }
+  if (runtime.engine === 'not-installed') return { tone: 'muted', label: 'Не установлен', summary: 'Движок Zapret не установлен.' }
+  if (runtime.engine !== 'running') return { tone: 'bad', label: 'Не работает', summary: 'Служба обхода остановлена или завершилась с ошибкой.', fallback: true }
+  if (runtime.payloadCheck === 'down') return { tone: 'bad', label: 'Не работает', summary: 'Последняя проверка не прошла — попробуйте подобрать другую стратегию.' }
+  if (runtime.payloadCheck === 'degraded') return { tone: 'warn', label: 'Работает частично', summary: 'Страница открывается, но часть функций или видео может зависать.' }
+  if (runtime.payloadCheck === 'ok' || runtime.packetsSeen) {
     return {
-      tone: 'info',
-      label: 'Пакеты видны',
-      detail: (runtime.packets ?? 0) > 0
-        ? 'Реальный трафик проходит через Zapret (проба не запускалась)'
-        : 'Доступность отдельных функций ещё не подтверждена',
+      tone: 'ok',
+      label: 'Работает',
+      summary: runtime.payloadCheck === 'ok'
+        ? 'Проверка пройдена, трафик обрабатывается выбранной стратегией.'
+        : 'Трафик проходит через выбранную стратегию.',
     }
   }
-  if (runtime.packets === 0) {
-    return { tone: 'ok', label: 'Проба пройдена', detail: 'Тестовый запрос прошёл; реальный трафик через Zapret пока 0 пак.' }
-  }
-  return {
-    tone: 'ok',
-    label: 'HTTPS подтверждён',
-    detail: (runtime.packets ?? 0) > 0 ? 'Проба пройдена и зафиксирован реальный трафик' : undefined,
-  }
+  return { tone: 'muted', label: 'Ожидает трафик', summary: 'Включён и готов к работе — откройте сервис или запустите проверку.' }
 }
 
 function zapretCoverageLabel(telemetry?: Pick<ZapretTelemetry, 'mode' | 'udpReachable' | 'lanMode'>): string | null {
   if (!telemetry) return null
-  if (telemetry.lanMode === 'redirect-tcp') return 'Только TCP (QUIC отключён)'
-  if (telemetry.udpReachable === true || telemetry.lanMode === 'tproxy') return 'TCP + UDP'
-  if (telemetry.lanMode === '') return 'Только роутер (LAN-перехват выключен)'
-  if (telemetry.mode === 'redirect-tcp') return 'Только TCP (QUIC отключён)'
-  if (telemetry.mode === 'tproxy') return 'TCP + UDP'
+  if (telemetry.lanMode === 'redirect-tcp' || telemetry.mode === 'redirect-tcp') return 'Только TCP'
+  if (telemetry.udpReachable === true || telemetry.lanMode === 'tproxy' || telemetry.mode === 'tproxy') return 'TCP + UDP'
+  if (telemetry.lanMode === '') return 'Только роутер'
   return telemetry.mode || null
-}
-
-function formatCounterLine(telemetry: Pick<ZapretTelemetry, 'packets' | 'bytes' | 'queueSeq'>): string | null {
-  if (telemetry.packets === undefined) return null
-  const parts = [`${telemetry.packets} пак.`, formatBytes(telemetry.bytes ?? 0)]
-  if ((telemetry.queueSeq ?? 0) > 0) parts.push(`очередь #${telemetry.queueSeq}`)
-  return parts.join(' · ')
 }
 
 export default function ZapretPreview() {
@@ -131,8 +111,6 @@ export default function ZapretPreview() {
     } : undefined
   })()
   const coverageLabel = zapretCoverageLabel(telemetry)
-  const counterLine = telemetry ? formatCounterLine(telemetry) : null
-  const anyProbeVerified = Boolean(telemetryRuntime && Object.values(telemetryRuntime.zapret).some((item) => item.payloadCheck === 'ok'))
   const segments = topology.data?.segments ?? []
   const managed = segments.filter((segment) => segment.state !== 'removed' && segment.routable.available
     && config?.segmentPolicies.some((policy) => policy.segmentId === segment.id && policy.mode === 'managed'))
@@ -149,17 +127,18 @@ export default function ZapretPreview() {
   const nfqwsVersion = telemetry?.nfqws2Version ?? telemetry?.bundledVersion ?? catalog.data?.bundledVersion
   const luaBundleVersion = telemetry?.luaBundleVersion ?? catalog.data?.luaBundleVersion
   const blobCount = telemetry?.blobCount ?? catalog.data?.blobCount
-  const trialQueue = telemetry?.trialQueue ?? 315
   const hasSplitCounters = telemetry?.tcpPackets !== undefined || telemetry?.udpPackets !== undefined
-  const totalPackets = hasSplitCounters
-    ? (telemetry?.tcpPackets ?? 0) + (telemetry?.udpPackets ?? 0)
-    : (telemetry?.packets ?? 0)
 
-  const navItems: { id: ZapretView; label: string; icon: typeof Layers; to: string }[] = [
-    { id: 'services', label: 'Сервисы', icon: Layers, to: href(path) },
-    { id: 'finder', label: 'Подбор по домену', icon: Sparkles, to: href(path, { view: 'finder', domain: domainParam ?? null }) },
-    { id: 'strategies', label: 'Стратегии', icon: Cpu, to: href(path, { view: 'strategies' }) },
-    { id: 'logs', label: 'Журнал nfqws2.log', icon: FileText, to: href(path, { view: 'logs' }) },
+  const strategyNameFor = (serviceId: ZapretServiceId, strategyId: string): string =>
+    catalog.data?.strategies.find((s) => s.id === strategyId)?.name
+    ?? strategies.data?.find((s) => s.service === serviceId && s.id === strategyId)?.name
+    ?? strategyId
+
+  const tabItems: PageTabItem<ZapretView>[] = [
+    { value: 'services', label: 'Сервисы', icon: <Layers className="size-3.5" aria-hidden="true" /> },
+    { value: 'finder', label: 'Подбор по домену', icon: <Sparkles className="size-3.5" aria-hidden="true" /> },
+    { value: 'strategies', label: 'Стратегии', icon: <Cpu className="size-3.5" aria-hidden="true" /> },
+    { value: 'logs', label: 'Журнал', icon: <FileText className="size-3.5" aria-hidden="true" /> },
   ]
 
   const strategyConfiguration = (tab: 'settings' | 'checks') => selected && (
@@ -203,247 +182,265 @@ export default function ZapretPreview() {
         <p className="px-3 py-3 text-[12.5px] text-muted-foreground">{strategies.error ?? 'Загружаем стратегии…'}</p>
       )}
       {selectionMode(selected) === 'auto' && (
-        <p className="px-3 pb-3 text-[12px] text-muted-foreground">При включении обработки панель подберёт стратегию по обязательным проверкам TCP.</p>
+        <p className="px-3 pb-3 text-[12px] text-muted-foreground">При включении обработки панель подберёт рабочую стратегию автоматически.</p>
       )}
     </SettingDisclosure>
   )
 
+  const engineDetails = telemetryRuntime && !unavailable && (engine || telemetry) && (
+    <details className="group rounded-xl border border-border bg-card">
+      <summary className="flex min-h-10 cursor-pointer list-none items-center justify-between gap-2 rounded-xl px-4 py-2 text-[13px] font-medium text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
+        <span>Технические сведения движка</span>
+        <ChevronDown className="size-3.5 shrink-0 group-open:rotate-180" aria-hidden="true" />
+      </summary>
+      <div className="border-t border-border p-3.5">
+        <KV
+          cols={2}
+          items={[
+            ['Состояние службы', engine ? SERVICE[engine.state].label : '—'],
+            ['Движок', nfqwsVersion ? <Mono>nfqws2 v{nfqwsVersion.replace(/^v/i, '')}{telemetry?.usingBundledBinary !== undefined ? ` (${telemetry.usingBundledBinary ? 'встроенный' : 'внешний'})` : ''}</Mono> : '—'],
+            ['Перехват', coverageLabel ?? '—'],
+            ['Трафик', hasSplitCounters
+              ? `TCP: ${(telemetry?.tcpPackets ?? 0).toLocaleString('ru-RU')} пак. (${formatBytes(telemetry?.tcpBytes ?? 0)}) · UDP: ${(telemetry?.udpPackets ?? 0).toLocaleString('ru-RU')} пак. (${formatBytes(telemetry?.udpBytes ?? 0)})`
+              : telemetry?.packets !== undefined
+                ? `${telemetry.packets.toLocaleString('ru-RU')} пак. · ${formatBytes(telemetry.bytes ?? 0)}`
+                : '—'],
+            ...(luaBundleVersion ? [['Библиотека Lua', <Mono>{luaBundleVersion}{typeof blobCount === 'number' ? ` · ${blobCount} блобов` : ''}</Mono>] as [string, React.ReactNode]] : []),
+            ...(telemetry?.replyHookActive !== undefined ? [['Reply-hook (входящие)', telemetry.replyHookActive ? 'Активен' : 'Выключен'] as [string, React.ReactNode]] : []),
+            ...(telemetry?.pid != null ? [['Процесс (PID / RAM)', <span className="tabular">PID {telemetry.pid}{telemetry.rssKb != null ? ` · ${formatBytes(telemetry.rssKb * 1024)}` : ''}</span>] as [string, React.ReactNode]] : []),
+            ...(telemetry?.uptimeSec != null ? [['Время работы', formatDuration(telemetry.uptimeSec)] as [string, React.ReactNode]] : []),
+          ]}
+        />
+      </div>
+    </details>
+  )
+
+  const servicesBody = !config ? (
+    !serverConfig.error && <SkeletonBlock rows={3} />
+  ) : services.length === 0 ? (
+    <EmptyState title="Нет настроенных сервисов Zapret" />
+  ) : (
+    <div className="space-y-3.5">
+      <div className="grid gap-3 @min-[640px]:grid-cols-2">
+        {services.map((service) => {
+          const { id } = service
+          const { name, host } = ZAPRET_META[id]
+          const Icon = serviceIcons[id]
+          const applied = config.zapret.find((value) => value.id === id)
+          const serviceRuntime = current?.zapret[id]
+          const status = humanServiceStatus(serviceRuntime, applied, unavailable)
+          const strategyLabel = strategyNameFor(id, service.strategyId)
+          const testing = checks.state(id)
+          const operation = settings.states[id]
+          const automatic = selectionMode(service) === 'auto'
+          const unavailableAuto = automatic && !service.enabled && (!canCheck || !available(id))
+
+          return (
+            <article key={id} aria-labelledby={`zapret-preview-${id}`} className="flex min-w-0 flex-col rounded-2xl border border-border bg-card">
+              <div className="min-w-0 flex-1 space-y-3 p-4">
+                <div className="flex min-w-0 items-center justify-between gap-3">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-muted text-foreground">
+                      <Icon className="size-4.5" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0">
+                      <h2 id={`zapret-preview-${id}`} className="text-[15.5px] font-semibold leading-tight">{name}</h2>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                        {operation?.phase === 'saving' ? (
+                          <StatusBadge tone="info" icon={<Loader2 className="animate-spin" aria-hidden="true" />}>Применяем…</StatusBadge>
+                        ) : revisionMismatch && !stale && !unavailable ? (
+                          <StatusBadge tone="muted">Синхронизация…</StatusBadge>
+                        ) : (
+                          <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <Switch
+                    checked={service.enabled}
+                    disabled={!editable || testing.busy || unavailableAuto || operation?.phase === 'saving'}
+                    aria-label={`Обработка ${name} через Zapret`}
+                    onCheckedChange={(enabled) => {
+                      if (enabled && automatic) {
+                        if (!canCheck || !available(id)) return
+                        void checks.start(service, 'auto', true)
+                        return
+                      }
+                      void settings.save(id, { enabled })
+                    }}
+                  />
+                </div>
+
+                {/* Active Strategy Hero Block */}
+                <div className="rounded-xl border border-border/80 bg-muted/30 px-3 py-2.5">
+                  <div className="text-[11px] font-medium tracking-wide text-muted-foreground">Активная стратегия</div>
+                  <div className="mt-0.5 text-[14px] font-semibold leading-snug text-foreground [overflow-wrap:anywhere]">
+                    {service.enabled ? strategyLabel : 'Не применяется (сервис выключен)'}
+                  </div>
+                  <p className="mt-1 text-[12px] leading-snug text-muted-foreground">
+                    {status.summary}
+                  </p>
+                </div>
+
+                {operation?.phase === 'error' && <SaveIndicator state={operation} />}
+                {testing.busy && operation?.phase !== 'saving' && (
+                  <p role="status" className="flex items-center gap-1.5 text-[12px] text-muted-foreground">
+                    <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                    {testing.run?.kind === 'auto' ? 'Подбираем рабочую стратегию…' : 'Проверяем соединение…'}
+                  </p>
+                )}
+                {automatic && !service.enabled && testing.run?.enable && testing.failed && (
+                  <p role="alert" className="text-[12px] text-bad">
+                    {testing.run.error ?? 'Рабочая стратегия не найдена. Сервис остаётся выключенным.'}
+                  </p>
+                )}
+                {status.fallback && applied && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[12px] text-muted-foreground">
+                    <span>Запасной маршрут:</span>
+                    {applied.failAction.kind === 'inherit'
+                      ? <span>Обычные правила сети</span>
+                      : <ActionChip action={applied.failAction} config={config} />}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 border-t border-border px-3 py-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-8 text-xs"
+                  disabled={!canCheck || testing.busy || !service.enabled}
+                  onClick={() => setQuery({ service: id, tab: 'checks' })}
+                >
+                  <Play className="size-3.5" aria-hidden="true" />
+                  Проверить
+                </Button>
+                {proAvailable ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-8 text-xs"
+                    disabled={unavailable}
+                    onClick={() => setQuery({ view: 'finder', domain: host })}
+                  >
+                    <Sparkles className="size-3.5" aria-hidden="true" />
+                    Подобрать
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-8 text-xs"
+                    disabled={!canCheck || !editable || testing.busy || !available(id)}
+                    onClick={() => setQuery({ service: id, tab: 'checks' })}
+                  >
+                    <Sparkles className="size-3.5" aria-hidden="true" />
+                    Подобрать
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="ml-auto h-8 text-xs"
+                  onClick={() => setQuery({ service: id, tab: null })}
+                >
+                  <Settings2 className="size-3.5" aria-hidden="true" />
+                  Настройки
+                </Button>
+              </div>
+            </article>
+          )
+        })}
+      </div>
+
+      {engineDetails}
+    </div>
+  )
+
   return (
     <Page className="@container pb-24 md:pb-14">
-      <PreviewHeader title="Zapret 2" actions={
-        <>
-          {nfqwsVersion && (
-            <StatusBadge tone="info">
-              nfqws2 v{nfqwsVersion.replace(/^v/i, '')}
-              {telemetry?.usingBundledBinary !== undefined && (
-                <span> · {telemetry.usingBundledBinary ? 'встроенный' : 'внешний'}</span>
-              )}
-            </StatusBadge>
+      <PreviewHeader
+        title="Zapret 2"
+        actions={
+          <>
+            {engine && !unavailable && (
+              <span className="inline-flex items-center gap-1.5 text-[13px] text-muted-foreground">
+                <StatusDot tone={SERVICE[engine.state].tone} />
+                <span>{SERVICE[engine.state].label}</span>
+              </span>
+            )}
+            {readOnly && <ReadOnlyHint />}
+          </>
+        }
+      />
+
+      {proAvailable && !unavailable ? (
+        <Tabs
+          value={currentView}
+          onValueChange={(value) => {
+            const next = value as ZapretView
+            setQuery({
+              view: next === 'services' ? null : next,
+              domain: next === 'finder' ? (domainParam ?? null) : null,
+            }, { replace: true })
+          }}
+          className="min-w-0 gap-4"
+        >
+          <PageTabs items={tabItems} ariaLabel="Разделы Zapret 2" />
+
+          {caps.data && <CapabilityNote availability={caps.data.zapret}>Zapret недоступен на этом роутере</CapabilityNote>}
+          {(serverConfig.error || stale) && (
+            <Notice
+              tone="warn"
+              title={config ? 'Текущий статус недоступен' : 'Не удалось загрузить настройки Zapret'}
+              action={<Button variant="outline" size="sm" onClick={() => {
+                void serverConfig.refetch()
+                void runtime.refetch()
+              }}>Обновить</Button>}
+            >
+              {serverConfig.error ?? runtime.error ?? 'Роутер вне сети'}
+            </Notice>
           )}
-          {engine && (
-            <span className="inline-flex items-center gap-1.5 text-sm text-muted-foreground">
-              <StatusDot tone={SERVICE[engine.state].tone} />
-              {[engine.detail, SERVICE[engine.state].label].filter(Boolean).join(' · ')}
-            </span>
+
+          <TabsContent value="services">{servicesBody}</TabsContent>
+          <TabsContent value="finder">
+            <ZapretDomainFinder
+              initialDomain={domainParam}
+              services={services}
+              runtime={current}
+              strategyNameFor={strategyNameFor}
+              onApplyStrategy={(serviceId, strategyId) => settings.save(serviceId, { strategyId, enabled: true })}
+            />
+          </TabsContent>
+          <TabsContent value="strategies">
+            <ZapretStrategyEditor />
+          </TabsContent>
+          <TabsContent value="logs">
+            <ZapretLogsPanel active={currentView === 'logs'} />
+          </TabsContent>
+        </Tabs>
+      ) : (
+        <div className="space-y-3">
+          {caps.data && <CapabilityNote availability={caps.data.zapret}>Zapret недоступен на этом роутере</CapabilityNote>}
+          {(serverConfig.error || stale) && (
+            <Notice
+              tone="warn"
+              title={config ? 'Текущий статус недоступен' : 'Не удалось загрузить настройки Zapret'}
+              action={<Button variant="outline" size="sm" onClick={() => {
+                void serverConfig.refetch()
+                void runtime.refetch()
+              }}>Обновить</Button>}
+            >
+              {serverConfig.error ?? runtime.error ?? 'Роутер вне сети'}
+            </Notice>
           )}
-          {readOnly && <ReadOnlyHint />}
-        </>
-      } />
-
-      <div className="space-y-3">
-        {caps.data && <CapabilityNote availability={caps.data.zapret}>Zapret недоступен на этом роутере</CapabilityNote>}
-        {(serverConfig.error || stale) && (
-          <Notice
-            tone="warn"
-            title={config ? 'Текущий статус недоступен' : 'Не удалось загрузить настройки Zapret'}
-            action={<Button variant="outline" size="sm" onClick={() => {
-              void serverConfig.refetch()
-              void runtime.refetch()
-            }}>Обновить</Button>}
-          >
-            {serverConfig.error ?? runtime.error ?? 'Роутер вне сети'}
-          </Notice>
-        )}
-
-        {/* Zapret2 v1.0.9 Pro Telemetry Strip */}
-        {telemetryRuntime && !unavailable && (engine?.state === 'running' || counterLine || coverageLabel || nfqwsVersion) && (
-          <Panel className="space-y-2.5 rounded-xl px-3.5 py-3 text-[12.5px]">
-            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <Activity className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                <span className="font-medium text-muted-foreground">RH_ZAPRET_OUT:</span>
-                {engine?.state === 'running' && hasSplitCounters ? (
-                  <span className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-medium text-foreground tabular-nums">
-                    <span>
-                      TCP: {(telemetry?.tcpPackets ?? 0).toLocaleString('ru-RU')} пак. ({formatBytes(telemetry?.tcpBytes ?? 0)})
-                    </span>
-                    <span className="text-muted-foreground">·</span>
-                    <span>
-                      UDP: {(telemetry?.udpPackets ?? 0).toLocaleString('ru-RU')} пак. ({formatBytes(telemetry?.udpBytes ?? 0)})
-                    </span>
-                  </span>
-                ) : engine?.state === 'running' && counterLine ? (
-                  <span className="font-medium text-foreground tabular-nums">{counterLine}</span>
-                ) : (
-                  <span className="text-muted-foreground">{engine?.state === 'running' ? 'Счётчики временно недоступны' : 'движок остановлен'}</span>
-                )}
-                {engine?.state === 'running' && (
-                  totalPackets > 0 ? (
-                    <StatusBadge tone="ok">Реальный трафик</StatusBadge>
-                  ) : anyProbeVerified ? (
-                    <StatusBadge tone="info" dashed>Только проба</StatusBadge>
-                  ) : (
-                    <StatusBadge tone="muted" dashed>Ожидание трафика</StatusBadge>
-                  )
-                )}
-                {revisionMismatch && (
-                  <StatusBadge tone="muted" icon={<Loader2 className="animate-spin" aria-hidden="true" />}>
-                    Синхронизация…
-                  </StatusBadge>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
-                {telemetry?.replyHookActive !== undefined && (
-                  <StatusBadge tone={telemetry.replyHookActive ? 'ok' : 'muted'} dashed={!telemetry.replyHookActive}>
-                    RH_ZAPRET_IN: {telemetry.replyHookActive ? 'reply-hook активен' : 'выключен'}
-                  </StatusBadge>
-                )}
-                {zeroDowntimeAutoTune && (
-                  <span
-                    title={telemetry?.trialActive
-                      ? `Пробная проверка в изолированной очереди NFQUEUE ${trialQueue} без обрыва активных соединений`
-                      : `Автоподбор тестирует стратегии в параллельной очереди NFQUEUE ${trialQueue} без обрыва активных соединений`}
-                  >
-                    <StatusBadge tone={telemetry?.trialActive ? 'info' : 'ok'}>
-                      {telemetry?.trialActive
-                        ? `Проба стратегии${telemetry.trialStrategy ? ` · ${telemetry.trialStrategy}` : ''}`
-                        : 'Безобрывный автоподбор'}
-                    </StatusBadge>
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-t border-border/80 pt-2 text-[12px] text-muted-foreground">
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                {luaBundleVersion && (
-                  <span>Lua <Mono className="text-[11.5px]">{luaBundleVersion}</Mono>{typeof blobCount === 'number' ? ` · ${blobCount} блобов` : ''}</span>
-                )}
-                {telemetry?.pid != null && (
-                  <span className="tabular-nums">PID <Mono className="text-[11.5px]">{telemetry.pid}</Mono></span>
-                )}
-                {telemetry?.rssKb != null && (
-                  <span className="tabular-nums">RSS {telemetry.rssKb.toLocaleString('ru-RU')} КиБ ({formatBytes(telemetry.rssKb * 1024)})</span>
-                )}
-                {telemetry?.uptimeSec != null && (
-                  <span className="tabular-nums">Аптайм {formatDuration(telemetry.uptimeSec)}</span>
-                )}
-              </div>
-              {coverageLabel && (
-                <span>
-                  Перехват: <span className="font-medium text-foreground">{coverageLabel}</span>
-                </span>
-              )}
-            </div>
-          </Panel>
-        )}
-
-        {/* Pro Navigation Tabs */}
-        {proAvailable && !unavailable && (
-          <nav aria-label="Разделы Zapret 2" className="flex gap-1 overflow-x-auto border-b border-border">
-            {navItems.map(({ id, label, icon: Icon, to }) => (
-              <a
-                key={id}
-                href={to}
-                aria-current={currentView === id ? 'page' : undefined}
-                className={cn(
-                  'inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-t-md border-b-2 px-3 text-[13px] font-medium hover:bg-surface-2',
-                  currentView === id ? 'border-foreground text-foreground' : 'border-transparent text-muted-foreground',
-                  focus,
-                )}
-              >
-                <Icon className="size-3.5" aria-hidden="true" />
-                {label}
-              </a>
-            ))}
-          </nav>
-        )}
-
-        {currentView === 'finder' ? (
-          <ZapretDomainFinder
-            initialDomain={domainParam}
-            onApplyStrategy={(serviceId, strategyId) => settings.save(serviceId, { strategyId, enabled: true })}
-          />
-        ) : currentView === 'strategies' ? (
-          <ZapretStrategyEditor />
-        ) : currentView === 'logs' ? (
-          <ZapretLogsPanel active={currentView === 'logs'} />
-        ) : !config ? (
-          !serverConfig.error && <SkeletonBlock rows={3} />
-        ) : services.length === 0 ? (
-          <EmptyState title="Нет настроенных сервисов Zapret" />
-        ) : (
-          <div className="grid gap-3 @min-[610px]:grid-cols-2">
-            {services.map((service) => {
-              const { id } = service
-              const { name, host } = ZAPRET_META[id]
-              const Icon = serviceIcons[id]
-              const applied = config.zapret.find((value) => value.id === id)
-              const serviceRuntime = current?.zapret[id]
-              const status = serviceStatus(serviceRuntime, applied, unavailable)
-              const traceNetwork = managed.find((segment) => service.segmentIds.includes(segment.id)) ?? managed[0]
-              const trace = href('/trace-preview', { src: traceNetwork ? `segment:${traceNetwork.id}` : null, t: host })
-              const scope = current && applied?.enabled && !unavailable ? scopeLabel(segments, applied.segmentIds) : null
-              const testing = checks.state(id)
-              const operation = settings.states[id]
-              const automatic = selectionMode(service) === 'auto'
-              const unavailableAuto = automatic && !service.enabled && (!canCheck || !available(id))
-              return (
-                <article key={id} aria-labelledby={`zapret-preview-${id}`} className="flex min-w-0 flex-col rounded-xl border border-border bg-card">
-                  <div className="min-w-0 flex-1 space-y-2.5 px-3.5 py-3">
-                    <div className="flex min-w-0 items-center justify-between gap-3">
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
-                          <Icon className="size-4" aria-hidden="true" />
-                        </span>
-                        <h2 id={`zapret-preview-${id}`} className="text-[15px] font-semibold">{name}</h2>
-                      </div>
-                      <Switch
-                        checked={service.enabled}
-                        disabled={!editable || testing.busy || unavailableAuto || operation?.phase === 'saving'}
-                        aria-label={`Обработка ${name} через Zapret`}
-                        onCheckedChange={(enabled) => {
-                          if (enabled && automatic) {
-                            if (!canCheck || !available(id)) return
-                            void checks.start(service, 'auto', true)
-                            return
-                          }
-                          void settings.save(id, { enabled })
-                        }}
-                      />
-                    </div>
-                    {operation?.phase === 'error' && <SaveIndicator state={operation} />}
-                    {testing.busy && operation?.phase !== 'saving' && <p role="status" className="text-[12px] text-muted-foreground">{testing.run?.kind === 'auto' ? 'Подбираем стратегию…' : 'Проверяем стратегию…'}</p>}
-                    {automatic && !service.enabled && testing.run?.enable && testing.failed && (
-                      <p role="alert" className="text-[12px] text-bad">{testing.run.error ?? (testing.task?.state === 'cancelled'
-                        ? 'Подбор остановлен. Обработка остаётся выключенной.'
-                        : 'Рабочая стратегия не найдена. Обработка остаётся выключенной.')}</p>
-                    )}
-                    {unavailableAuto && <p className="text-[12px] text-muted-foreground">Для включения с автоподбором нужны связь и доступная стратегия.</p>}
-                    <div role="status" className="flex min-h-[19px] flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px]">
-                      {operation?.phase === 'saving' ? (
-                        <><Loader2 aria-hidden="true" className="size-3.5 shrink-0 motion-safe:animate-spin" /> Применяем настройки…</>
-                      ) : (
-                        <><StatusDot tone={status.tone} /><span className="font-medium">{revisionMismatch && !stale && !unavailable ? 'Синхронизация Zapret…' : status.label}</span></>
-                      )}
-                    </div>
-                    <div className="min-h-4 space-y-1 text-[12px] leading-4 text-muted-foreground [overflow-wrap:anywhere]">
-                      {status.fallback && applied ? (
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span>При отказе</span>
-                          {applied.failAction.kind === 'inherit'
-                            ? <span>Обычная политика сети</span>
-                            : <ActionChip action={applied.failAction} config={config} />}
-                        </div>
-                      ) : (
-                        <>
-                          {(status.detail || scope) && <p>{status.detail ?? scope}</p>}
-                        </>
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-0.5 border-t border-border px-1.5 py-1">
-                    <a href={href(path, { service: id })} aria-label={`Настройки ${name}`} className={cardLink}><Settings2 aria-hidden="true" /> Настройки</a>
-                    <a href={href(path, { service: id, tab: 'checks' })} aria-label={`Проверки ${name}`} className={cardLink}><Play aria-hidden="true" /> Проверки</a>
-                    <a href={trace} aria-label={`Маршрут ${name}`} className={cardLink}><Route aria-hidden="true" /> Маршрут</a>
-                  </div>
-                </article>
-              )
-            })}
-          </div>
-        )}
-      </div>
+          {servicesBody}
+        </div>
+      )}
 
       <DetailSheet
         open={Boolean(selected)}
@@ -461,8 +458,8 @@ export default function ZapretPreview() {
           >
             <div className="border-b border-border">
               <TabsList variant="line" aria-label={`Zapret для ${ZAPRET_META[selected.id].name}`} className="h-10 max-w-full p-0">
-                <TabsTrigger value="settings" className="px-3 after:bottom-[-3px]">Настройки</TabsTrigger>
-                <TabsTrigger value="checks" className="px-3 after:bottom-[-3px]">Проверки</TabsTrigger>
+                <TabsTrigger value="settings" className="px-3 after:bottom-0">Настройки</TabsTrigger>
+                <TabsTrigger value="checks" className="px-3 after:bottom-0">Проверки</TabsTrigger>
               </TabsList>
             </div>
             <SaveIndicator state={selectedSave} />

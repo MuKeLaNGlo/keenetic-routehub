@@ -1,16 +1,19 @@
 import { ChevronRight, Lock, Wifi } from 'lucide-react'
 import type { Capabilities, Config, Segment, Topology } from '@/api/contract'
 import { EmptyState, Notice, Page, SkeletonBlock } from '@/components/rh/layout'
+import { PageTabs, type PageTabItem } from '@/components/rh/page-tabs'
 import { PanelFeature } from '@/components/rh/feature'
+import { PreviewHeader } from '@/components/rh/preview-header'
 import { StatusDot, type Tone } from '@/components/rh/status'
 import { Button } from '@/components/ui/button'
+import { Tabs, TabsContent } from '@/components/ui/tabs'
 import { policyById } from '@/lib/entities'
 import { count } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { devicesInSegment } from '@/screens/networks/helpers'
 import { TemplatesSection } from '@/screens/networks/templates'
 import { useCaps, useServerConfig, useTopology } from '@/state/resource'
-import { href, useRoute } from '@/state/router'
+import { href, setQuery, useRoute } from '@/state/router'
 import { ExtraSegmentsCard } from './ExtraSegmentsCard'
 import { LanModeCard } from './LanModeCard'
 import { SegmentPreviewSheet } from './SegmentSheet'
@@ -22,10 +25,11 @@ const networkStates: Record<Segment['state'], { label: string; tone: Tone }> = {
   down: { label: 'Опущена', tone: 'bad' },
   removed: { label: 'Удалена', tone: 'muted' },
 }
-const views = [
-  { id: 'segments', label: 'Сегменты', to: href(previewPath) },
-  { id: 'templates', label: 'Шаблоны', to: href(previewPath, { tab: 'templates' }) },
-] as const
+type NetworkTab = 'segments' | 'templates'
+const tabItems: PageTabItem<NetworkTab>[] = [
+  { value: 'segments', label: 'Сегменты' },
+  { value: 'templates', label: 'Шаблоны' },
+]
 
 function NetworkLink({
   segment,
@@ -114,56 +118,52 @@ export default function NetworksPreview() {
 
   return (
     <Page className="@container pb-24 md:pb-14">
-      <header className="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        <h1 className="text-[28px] leading-tight font-semibold tracking-tight md:text-[31px]">Сети</h1>
-      </header>
+      <PreviewHeader title="Сети" />
 
-      <nav aria-label="Сети и шаблоны" className="mb-4 flex gap-1 border-b border-border">
-        {views.map(({ id, label, to }) => (
-          <a key={id} href={to} aria-current={selected === id ? 'page' : undefined} className={cn(
-            'inline-flex min-h-10 items-center rounded-t-md border-b-2 px-3 text-[13px] font-medium hover:bg-surface-2',
-            selected === id ? 'border-foreground text-foreground' : 'border-transparent text-muted-foreground',
-            focus,
-          )}>
-            {label}
-          </a>
-        ))}
-      </nav>
+      <Tabs
+        value={selected}
+        onValueChange={(value) => setQuery({ tab: value === 'templates' ? 'templates' : null, s: null }, { replace: true })}
+        className="min-w-0 gap-4"
+      >
+        <PageTabs items={tabItems} ariaLabel="Сети и шаблоны" />
 
-      {failed && (
-        <Notice
-          tone="warn"
-          title={ready ? 'Данные могли устареть' : 'Не удалось загрузить данные'}
-          className="mb-3"
-          action={<Button type="button" variant="outline" size="sm" onClick={retry}>Обновить</Button>}
-        />
-      )}
-      {!ready && !failed && <SkeletonBlock rows={4} />}
-      {showTemplates ? (
-        config && <PanelFeature name="segments"><TemplatesSection compact /></PanelFeature>
-      ) : (
-        config && networks && (
-          <>
-            {networks.segments.length ? (
-              <ul aria-label="Сегменты сети" className="grid gap-px overflow-hidden rounded-xl border border-border bg-border @min-[660px]:grid-cols-2">
-                {networks.segments.map((segment) => (
-                  <NetworkLink
-                    key={segment.id}
-                    segment={segment}
-                    topology={networks}
-                    config={config}
-                    capabilities={capabilities}
-                  />
-                ))}
-              </ul>
-            ) : (
-              <EmptyState title="Нет сетей">Проверьте список сегментов в KeeneticOS.</EmptyState>
-            )}
-            <LanModeCard />
-            <ExtraSegmentsCard />
-          </>
-        )
-      )}
+        {failed && (
+          <Notice
+            tone="warn"
+            title={ready ? 'Данные могли устареть' : 'Не удалось загрузить данные'}
+            action={<Button type="button" variant="outline" size="sm" onClick={retry}>Обновить</Button>}
+          />
+        )}
+        {!ready && !failed && <SkeletonBlock rows={4} />}
+
+        <TabsContent value="segments" className="min-w-0">
+          {config && networks && (
+            <>
+              {networks.segments.length ? (
+                <ul aria-label="Сегменты сети" className="grid gap-px overflow-hidden rounded-xl border border-border bg-border @min-[660px]:grid-cols-2">
+                  {networks.segments.map((segment) => (
+                    <NetworkLink
+                      key={segment.id}
+                      segment={segment}
+                      topology={networks}
+                      config={config}
+                      capabilities={capabilities}
+                    />
+                  ))}
+                </ul>
+              ) : (
+                <EmptyState title="Нет сетей">Проверьте список сегментов в KeeneticOS.</EmptyState>
+              )}
+              <LanModeCard />
+              <ExtraSegmentsCard />
+            </>
+          )}
+        </TabsContent>
+
+        <TabsContent value="templates" className="min-w-0">
+          {config && <PanelFeature name="segments"><TemplatesSection compact /></PanelFeature>}
+        </TabsContent>
+      </Tabs>
       {networks && config && <SegmentPreviewSheet segmentId={route.query.get('s')} />}
     </Page>
   )

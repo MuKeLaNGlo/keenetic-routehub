@@ -295,33 +295,32 @@ function GroupCard({ group: g, runtime, config, onOpen, compact }: { group: Exit
     : undefined
 
   if (compact) return (
-    <button type="button" aria-haspopup="dialog" onClick={onOpen} className="flex min-h-[66px] w-full cursor-pointer items-center gap-2 px-3.5 py-2.5 text-left hover:bg-surface-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring">
+    <button
+      type="button"
+      aria-haspopup="dialog"
+      onClick={onOpen}
+      title={runtime?.reason ? formatGroupReason(runtime.reason, config) : undefined}
+      className="flex min-h-[60px] w-full cursor-pointer items-center gap-2 px-3.5 py-2.5 text-left hover:bg-surface-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+    >
       <span className="min-w-0 flex-1">
         <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
           <span className="min-w-0 text-[13.5px] font-semibold [overflow-wrap:anywhere]">{g.name}</span>
           <DraftMark change={change} />
         </span>
-        <span className="flex flex-wrap items-center gap-x-1.5 text-[12px] text-muted-foreground [overflow-wrap:anywhere]">
-          <span>
-            {runtime?.state === 'failed'
-              ? runtime.fallback?.description ?? 'Нет доступного выхода'
-              : selected
-                ? `${profileLabel(selected)} (${profileFormatLabel(selected)})`
-                : 'Выход не выбран'}
-          </span>
-        </span>
-        <span className="block text-[11.5px] text-muted-foreground">
-          {MODE[g.mode].label} · {count(g.memberIds.length, ['кандидат', 'кандидата', 'кандидатов'])}
+        <span className="block text-[12px] text-muted-foreground [overflow-wrap:anywhere]">
+          {runtime?.state === 'failed'
+            ? runtime.fallback?.description ?? 'Нет доступного выхода'
+            : selected
+              ? profileLabel(selected)
+              : 'Выход не выбран'}
+          {' · '}
+          {MODE[g.mode].label} ({g.memberIds.length})
           {g.pin ? ' · закреплён' : ''}
-          {g.revertToPreferred.enabled ? ' · автовозврат' : ''}
         </span>
-        {runtime?.reason && (
-          <span className="block truncate text-[11px] text-muted-foreground/90">{formatGroupReason(runtime.reason, config)}</span>
-        )}
       </span>
-      <span className="flex shrink-0 flex-col items-end gap-1 text-xs">
-        <StatusBadge tone={state?.tone ?? 'muted'}>{state?.label ?? 'Нет данных'}</StatusBadge>
+      <span className="flex shrink-0 items-center gap-1.5 text-xs">
         {selected && runtime?.state !== 'failed' && <ProbeBadge probe={effectiveProbe(selected, rt)} compact />}
+        <StatusBadge tone={state?.tone ?? 'muted'}>{state?.label ?? 'Нет данных'}</StatusBadge>
       </span>
       <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
     </button>

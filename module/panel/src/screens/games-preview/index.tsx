@@ -3,11 +3,12 @@ import type { Capabilities, Config, GamePreset, Topology } from '@/api/contract'
 import { WriteButton } from '@/components/rh/controls'
 import { ReadOnlyHint } from '@/components/rh/coverage'
 import { EmptyState, Notice, Page, SkeletonBlock } from '@/components/rh/layout'
+import { PageTabs } from '@/components/rh/page-tabs'
 import { PreviewHeader } from '@/components/rh/preview-header'
 import { DetailSheet } from '@/components/rh/sheet'
 import { StatusDot } from '@/components/rh/status'
 import { Button } from '@/components/ui/button'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Tabs, TabsContent } from '@/components/ui/tabs'
 import { deviceName, segmentName } from '@/lib/entities'
 import { actionLabel } from '@/lib/labels'
 import { LiveFlows } from '@/screens/games/flows'
@@ -146,14 +147,15 @@ export default function GamesPreview() {
       <Tabs
         value={tab}
         onValueChange={(value) => setQuery({ tab: value === 'flows' ? 'flows' : null, preset: null, gameIp: null, gamePort: null, gameProto: null, gameDevice: null })}
-        className="min-w-0 gap-3"
+        className="min-w-0 gap-4"
       >
-        <div className="border-b border-border">
-          <TabsList variant="line" aria-label="Игровой трафик" className="h-9 p-0">
-            <TabsTrigger value="presets" className="px-3 text-[13px] after:bottom-[-3px]">Пресеты</TabsTrigger>
-            <TabsTrigger value="flows" className="px-3 text-[13px] after:bottom-[-3px]">Потоки</TabsTrigger>
-          </TabsList>
-        </div>
+        <PageTabs
+          ariaLabel="Игровой трафик"
+          items={[
+            { value: 'presets', label: 'Пресеты' },
+            { value: 'flows', label: 'Потоки' },
+          ]}
+        />
         <TabsContent value="presets" className="space-y-2.5">
           {caps?.gameRouting.routeAtOpen.available === false && (
             <Notice tone="info" title="Прямой игровой маршрут недоступен">{caps.gameRouting.routeAtOpen.reason}</Notice>

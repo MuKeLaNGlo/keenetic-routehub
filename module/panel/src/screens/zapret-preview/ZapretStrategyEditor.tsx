@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Check, Copy, FileCode2, Loader2, Pencil, Plus, Search, ShieldCheck, Trash2, X } from 'lucide-react'
+import { Check, ChevronDown, Copy, FileCode2, Loader2, Pencil, Plus, Search, ShieldCheck, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/api'
 import type { ZapretStrategyInfo, ZapretStrategyInput, ZapretValidateResult } from '@/api/contract'
@@ -191,17 +191,9 @@ export function ZapretStrategyEditor() {
       <Panel className="space-y-2.5 rounded-xl p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="min-w-0 space-y-0.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-[15px] font-semibold">Каталог стратегий Zapret 2</h2>
-              {catalog.data?.bundledVersion && (
-                <StatusBadge tone="info">nfqws2 v{catalog.data.bundledVersion.replace(/^v/i, '')}</StatusBadge>
-              )}
-              {catalog.data?.luaBundleVersion && (
-                <StatusBadge tone="muted" dashed>Lua {catalog.data.luaBundleVersion} · {catalog.data.blobCount} блобов</StatusBadge>
-              )}
-            </div>
+            <h2 className="text-[15px] font-semibold">Каталог стратегий</h2>
             <p className="text-[12px] text-muted-foreground">
-              Встроенные пресеты 2026 года и пользовательские стратегии с проверкой синтаксиса <Mono className="text-[11.5px]">nfqws2 --dry-run</Mono>.
+              Встроенные пресеты и пользовательские стратегии обхода блокировок.
             </p>
           </div>
           {api.createZapretStrategy && (
@@ -293,17 +285,9 @@ export function ZapretStrategyEditor() {
                       ))}
                     </div>
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-muted-foreground">
-                      <Mono className="text-[11.5px]">{item.id}</Mono>
-                      <span>·</span>
                       <span>Сервисы: {itemServices.map((s) => SERVICE_LABEL[s] ?? s).join(', ') || 'общие'}</span>
                       <span>·</span>
                       <span>Протоколы: {itemProtos.map((p) => p.toUpperCase()).join(' + ')}</span>
-                      {item.requiresConnbytes && (
-                        <>
-                          <span>·</span>
-                          <Mono className="text-[11px]">xt_connbytes</Mono>
-                        </>
-                      )}
                       {item.updatedAt && (
                         <>
                           <span>·</span>
@@ -346,9 +330,15 @@ export function ZapretStrategyEditor() {
                 </div>
 
                 {item.args && (
-                  <pre className="overflow-x-auto rounded-lg border border-border/80 bg-muted/40 px-3 py-2 font-mono text-[11.5px] leading-relaxed text-foreground whitespace-pre-wrap break-all">
-                    {item.args}
-                  </pre>
+                  <details className="group rounded-lg border border-border/80 bg-muted/25">
+                    <summary className="flex min-h-8 cursor-pointer list-none items-center justify-between gap-2 px-3 py-1.5 text-[12px] font-medium text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
+                      <span>Показать параметры запуска</span>
+                      <ChevronDown className="size-3.5 shrink-0 group-open:rotate-180" aria-hidden="true" />
+                    </summary>
+                    <pre className="overflow-x-auto border-t border-border/80 px-3 py-2 font-mono text-[11.5px] leading-relaxed text-foreground whitespace-pre-wrap break-all">
+                      {item.args}
+                    </pre>
+                  </details>
                 )}
               </article>
             )

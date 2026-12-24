@@ -1,10 +1,11 @@
 import { Upload } from 'lucide-react'
 import { WriteButton } from '@/components/rh/controls'
 import { Notice, Page, SkeletonBlock } from '@/components/rh/layout'
+import { PageTabs, type PageTabItem } from '@/components/rh/page-tabs'
 import { PanelFeature } from '@/components/rh/feature'
 import { PreviewHeader } from '@/components/rh/preview-header'
 import { Button } from '@/components/ui/button'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Tabs, TabsContent } from '@/components/ui/tabs'
 import EnginesTab from '@/screens/exits/engines'
 import GroupsTab from '@/screens/exits/groups'
 import ProfilesTab from '@/screens/exits/profiles'
@@ -19,6 +20,8 @@ const views = [
   ['subscriptions', 'Подписки'],
   ['engines', 'Ядра'],
 ] as const
+
+const tabItems: PageTabItem<(typeof views)[number][0]>[] = views.map(([value, label]) => ({ value, label }))
 
 export default function ExitsPreview() {
   const route = useRoute()
@@ -40,13 +43,9 @@ export default function ExitsPreview() {
       <Tabs
         value={tab}
         onValueChange={(value) => setQuery({ tab: value === 'profiles' ? null : value, p: null, g: null, import: null, sub: null }, { replace: true })}
-        className="min-w-0 gap-3"
+        className="min-w-0 gap-4"
       >
-        <div className="border-b border-border">
-          <TabsList variant="line" aria-label="Раздел выходов VPN" className="h-9 max-w-full p-0">
-            {views.map(([id, label]) => <TabsTrigger key={id} value={id} className="px-2 text-[12.5px] after:bottom-[-3px] sm:px-3">{label}</TabsTrigger>)}
-          </TabsList>
-        </div>
+        <PageTabs items={tabItems} ariaLabel="Раздел выходов VPN" />
         {server.error && (
           <Notice
             tone="warn"

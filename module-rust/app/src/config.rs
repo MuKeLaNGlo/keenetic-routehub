@@ -523,13 +523,18 @@ impl Plan {
             .iter()
             .filter(|p| p.enabled && p.route_action.kind == "direct")
         {
-            for signature in preset.signatures.iter().filter(|s| s.protocol == "tcp") {
+            for signature in preset
+                .signatures
+                .iter()
+                .filter(|s| matches!(s.protocol.as_str(), "tcp" | "udp" | "tcp,udp"))
+            {
                 let destination = SocketAddr::new(signature.destination.parse()?, signature.port);
                 for mac in &preset.scope.device_ids {
                     routes.entry(mac.clone()).or_default().push(GameRoute {
                         preset_id: preset.id.clone(),
                         name: preset.name.clone(),
                         destination,
+                        protocol: signature.protocol.clone(),
                     });
                 }
             }

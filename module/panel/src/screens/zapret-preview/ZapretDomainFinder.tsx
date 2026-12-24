@@ -2,10 +2,10 @@ import { useEffect, useState } from 'react'
 import { Loader2, Search, Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/api'
-import type { ZapretDomainProbeResponse, ZapretServiceId } from '@/api/contract'
+import type { Runtime, ZapretDomainProbeResponse, ZapretService, ZapretServiceId } from '@/api/contract'
 import { SimpleSelect, WriteButton } from '@/components/rh/controls'
 import { Notice, Panel } from '@/components/rh/layout'
-import { StatusBadge } from '@/components/rh/status'
+import { StatusBadge, type Tone } from '@/components/rh/status'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { useCanWrite } from '@/state/resource'
@@ -17,11 +17,26 @@ function guessService(domain: string): ZapretServiceId {
   return /discord/i.test(domain) ? 'discord' : 'youtube'
 }
 
+function activeStatusMeta(service?: ZapretService, svcRt?: Runtime['zapret'][ZapretServiceId]): { label: string; tone: Tone } {
+  if (!service?.enabled) return { label: 'Выключен', tone: 'muted' }
+  if (!svcRt) return { label: 'Включён', tone: 'muted' }
+  if (svcRt.engine !== 'running' || svcRt.payloadCheck === 'down') return { label: 'Не работает', tone: 'bad' }
+  if (svcRt.payloadCheck === 'degraded') return { label: 'Работает частично', tone: 'warn' }
+  if (svcRt.payloadCheck === 'ok' || svcRt.packetsSeen) return { label: 'Работает', tone: 'ok' }
+  return { label: 'Ожидает трафик', tone: 'muted' }
+}
+
 export function ZapretDomainFinder({
   initialDomain,
+  services = [],
+  runtime,
+  strategyNameFor,
   onApplyStrategy,
 }: {
   initialDomain?: string
+  services?: ZapretService[]
+  runtime?: Runtime
+  strategyNameFor?: (serviceId: ZapretServiceId, strategyId: string) => string
   onApplyStrategy: (service: ZapretServiceId, strategyId: string) => Promise<boolean>
 }) {
   const canWrite = useCanWrite()
@@ -40,6 +55,13 @@ export function ZapretDomainFinder({
   }, [initialDomain])
 
   if (!api.probeZapretDomain) return null
+
+  const activeService = services.find((s) => s.id === targetService)
+  const activeStrategyId = activeService?.enabled ? activeService.strategyId : undefined
+  const activeStrategyLabel = activeService
+    ? (strategyNameFor ? strategyNameFor(targetService, activeService.strategyId) : activeService.strategyId)
+    : undefined
+  const currentStatus = activeStatusMeta(activeService, runtime?.zapret[targetService])
 
   const runProbe = async (overrideDomain?: string) => {
     if (!api.probeZapretDomain || probing || !canWrite) return
@@ -85,19 +107,41 @@ export function ZapretDomainFinder({
   }
 
   return (
-    <div className="space-y-3">
-      <Panel className="space-y-3.5 rounded-xl p-4">
-        <div className="flex flex-wrap items-start justify-between gap-2.5">
-          <div className="min-w-0 space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <Sparkles className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-              <h2 className="text-[15px] font-semibold">Подбор стратегии по домену</h2>
-              <StatusBadge tone="ok">Очередь 315 · Без обрыва</StatusBadge>
-            </div>
-            <p className="text-[12.5px] leading-relaxed text-muted-foreground">
-              Прогоняет доступные стратегии через изолированную пробную очередь NFQUEUE 315: проверяет TLS + HTTP, загрузку 16–32 КБ тела (защита от ТСПУ-зависания) и опционально UDP (QUIC/STUN).
-            </p>
+    <div className="space-y-3.5">
+      {/* Top "Сейчас активно" status bar */}
+      {activeService && (
+        <Panel className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl px-4 py-2.5 text-[12.5px]">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span className="text-muted-foreground">Сейчас активно для</span>
+            <SimpleSelect
+              aria-label="Целевой сервис"
+              size="sm"
+              className="h-7 min-w-[6.75rem] bg-background text-[12px]"
+              value={targetService}
+              options={[
+                { value: 'youtube', label: 'YouTube' },
+                { value: 'discord', label: 'Discord' },
+              ]}
+              onChange={(v) => setTargetService(v as ZapretServiceId)}
+            />
+            <span className="font-semibold text-foreground [overflow-wrap:anywhere]">
+              {activeService.enabled ? activeStrategyLabel : 'Выключено'}
+            </span>
           </div>
+          <StatusBadge tone={currentStatus.tone}>{currentStatus.label}</StatusBadge>
+        </Panel>
+      )}
+
+      <Panel className="space-y-3.5 rounded-2xl p-4">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <Sparkles className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+            <h2 className="text-[15px] font-semibold">Подбор стратегии по домену</h2>
+            <StatusBadge tone="ok">Без обрыва связи</StatusBadge>
+          </div>
+          <p className="text-[12.5px] leading-relaxed text-muted-foreground">
+            Безопасно проверяет доступные стратегии для выбранного сайта: открытие страницы, загрузку видео/данных без зависания и, при желании, голосовой/UDP-трафик. Текущие соединения не прерываются.
+          </p>
         </div>
 
         <form
@@ -124,7 +168,7 @@ export function ZapretDomainFinder({
             <Switch
               checked={includeUdp}
               disabled={probing}
-              aria-label="Включить проверку UDP (QUIC/STUN)"
+              aria-label="Включить проверку UDP"
               onCheckedChange={setIncludeUdp}
             />
             <span>Проверять UDP</span>
@@ -138,7 +182,7 @@ export function ZapretDomainFinder({
             reason={!domain.trim() ? 'Введите домен' : undefined}
           >
             {probing ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <Sparkles className="size-3.5" aria-hidden="true" />}
-            {probing ? 'Проверяем стратегии…' : 'Подобрать на очереди 315'}
+            {probing ? 'Подбираем…' : 'Подобрать стратегию'}
           </WriteButton>
         </form>
 
@@ -171,14 +215,13 @@ export function ZapretDomainFinder({
         <ZapretScorecard
           scores={result.results}
           title={`Результаты для ${result.domain}`}
-          subtitle="Отсортировано по прохождению TLS, 16–32 КБ тела (ТСПУ), UDP и задержке."
           recommendedId={result.recommendedId}
+          activeStrategyId={activeStrategyId}
           applyingId={applyingId}
           onApply={(id) => void handleApply(id)}
-          applyLabel="Применить лучшую"
           applyTargetControl={
             <div className="flex items-center gap-1.5 text-[12px] text-muted-foreground">
-              <span>Для:</span>
+              <span>Применить к:</span>
               <SimpleSelect
                 aria-label="Целевой сервис для применения стратегии"
                 size="sm"

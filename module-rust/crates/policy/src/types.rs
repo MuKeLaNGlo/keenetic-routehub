@@ -107,6 +107,8 @@ pub struct GameRoute {
     pub preset_id: String,
     pub name: String,
     pub destination: SocketAddr,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub protocol: String,
 }
 
 pub type GeoIpDatabase = HashMap<String, HashMap<String, Arc<[IpNet]>>>;

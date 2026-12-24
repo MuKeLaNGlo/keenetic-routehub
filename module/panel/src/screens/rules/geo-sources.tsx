@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react'
-import { Pencil, Plus, RefreshCw } from 'lucide-react'
+import { ChevronDown, Pencil, Plus, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/api'
 import type { Config, GeoSource, GeoSourceInput, GeoSourceStatus, Policy } from '@/api/contract'
@@ -430,7 +430,22 @@ function GeoSourceCard({
       <KV
         cols={2}
         items={[
-          ['Версия', <Mono>{source.version || '—'}</Mono>],
+          [
+            'Версия',
+            <span className="inline-flex flex-wrap items-center gap-1.5">
+              <Mono>{source.version || '—'}</Mono>
+              {source.lastDiff && (source.lastDiff.added > 0 || source.lastDiff.removed > 0) && (
+                <span
+                  title={`Было ${source.lastDiff.prevTotal.toLocaleString('ru-RU')}, стало ${source.lastDiff.total.toLocaleString('ru-RU')}`}
+                  className="inline-flex items-center gap-1 rounded-full bg-muted px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums"
+                >
+                  <span className="text-ok">+{source.lastDiff.added.toLocaleString('ru-RU')}</span>
+                  <span className="text-muted-foreground">/</span>
+                  <span className="text-bad">−{source.lastDiff.removed.toLocaleString('ru-RU')}</span>
+                </span>
+              )}
+            </span>,
+          ],
           ['Размер', <span className="tabular">{formatGeoSize(source)}</span>],
           ['Обновлено', updatedTime ? <TimeAgo at={updatedTime} /> : '—'],
           ['Следующее обновление', nextTime ? <TimeAgo at={nextTime} /> : (source.auto && source.frequency ? `Каждые ${source.frequency} ч` : 'Вручную')],
@@ -461,6 +476,51 @@ function GeoSourceCard({
             )
           })}
         </div>
+      )}
+
+      {source.history && source.history.length > 0 && (
+        <details className="group rounded-lg border border-border/80 bg-muted/20">
+          <summary className="flex min-h-9 cursor-pointer list-none items-center justify-between gap-2 px-3 py-1.5 text-[12px] font-medium text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
+            <span>История обновлений ({source.history.length})</span>
+            <ChevronDown className="size-3.5 shrink-0 group-open:rotate-180" aria-hidden="true" />
+          </summary>
+          <ul className="divide-y divide-border/70 border-t border-border/80 px-3">
+            {source.history.map((entry, idx) => {
+              const outcomeBadge = entry.outcome === 'applied'
+                ? { tone: 'ok' as Tone, label: 'Применено' }
+                : entry.outcome === 'rolledBack'
+                  ? { tone: 'warn' as Tone, label: 'Откат' }
+                  : { tone: 'bad' as Tone, label: 'Ошибка' }
+              return (
+                <li key={`${entry.at}-${idx}`} className="flex flex-wrap items-center justify-between gap-2 py-2 text-[11.5px]">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <StatusBadge tone={outcomeBadge.tone} className="h-4.5 px-1.5 text-[10.5px]">
+                        {outcomeBadge.label}
+                      </StatusBadge>
+                      {(entry.fromVersion || entry.toVersion) && (
+                        <Mono className="text-[11px] text-foreground">
+                          {entry.fromVersion ? `${entry.fromVersion} → ` : ''}{entry.toVersion ?? '—'}
+                        </Mono>
+                      )}
+                      {entry.outcome === 'applied' && (entry.added > 0 || entry.removed > 0) && (
+                        <span className="font-mono text-[10.5px] tabular-nums">
+                          <span className="text-ok">+{entry.added}</span>
+                          <span className="text-muted-foreground"> / </span>
+                          <span className="text-bad">−{entry.removed}</span>
+                        </span>
+                      )}
+                    </div>
+                    {entry.error && <p className="text-[11px] text-bad">{entry.error}</p>}
+                  </div>
+                  <span className="tabular text-muted-foreground">
+                    <TimeAgo at={entry.at} />
+                  </span>
+                </li>
+              )
+            })}
+          </ul>
+        </details>
       )}
 
       {errorText && (
