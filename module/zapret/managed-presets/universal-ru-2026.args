@@ -26,7 +26,7 @@
 --out-range=-n6
 --lua-desync=fake:blob=quic_google:repeats=6
 --new
---filter-udp=19294-19344,50000-50100
+--filter-udp=19294-19344,50000-65535
 --filter-l7=stun,discord
 --payload=stun,discord_ip_discovery
 --out-range=-n8

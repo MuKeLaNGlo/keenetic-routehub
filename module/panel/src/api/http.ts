@@ -1,12 +1,13 @@
 import { diffConfig } from '@/lib/configDiff'
+import { inferDirectUpstreamProtocol } from '@/lib/dnsAddress'
 import { subscriptionPreviewFailure } from '@/lib/subscriptions'
 import type {
-  AlertSettings, AlertTestResult, ApplyPlan, ApplyResult, AwgParamsResponse, AwgParamsUpdate, Capabilities, ChangeTopic, CheckComparison, Config, ConnectionObservation, DnsBlocklistState, DnsCheckResult, DnsLogResponse, DnsState,
+  AlertSettings, AlertTestResult, ApplyPlan, ApplyResult, AwgParamsResponse, AwgParamsUpdate, Capabilities, ChangeTopic, CheckComparison, Config, ConnectionObservation, DnsBlocklistState, DnsCheckResult, DnsLogResponse, DnsState, DnsTestRequest,
   EncryptedBackupExportRequest, EncryptedBackupRestoreRequest, EncryptedBackupRestoreResult, EngineInfo, ExitGroupRuntime, ExtraLanSegment, ExtraSegmentsResponse,
   GeoSource, GeoSourceDiff, GeoSourceHistoryEntry, GeoSourceInput, GeoSourceStatus, GeoUpdateResult, HitLogQuery, HitLogResponse, JournalEvent, LanModeState, ProfileImportCandidate, ProfileImportOptions, ProfilePauseResponse, ProfilePauseUpdate, ProbeResult, ProfileProbeUpdate, Proto, QuickDomainRuleRequest, QuickDomainRuleResponse, Revision, RouteHubApi,
   RouterResources, RuleImportOptions, RuleImportPreview, Runtime, SaveExtraSegmentsResponse, ServiceCheckItem, ServiceLogStorage, StorageCleanupRequest, StorageCleanupResult, StorageSettingsRequest, SubscriptionInput, SubscriptionPreview, SubscriptionStatus, SupportReport,
   SwitchLanModeInput, SystemLogResponse, SystemLogSource, SystemStorageReport, SystemUpdateActionResponse, SystemUpdateChannel, SystemUpdateStatus,
-  Task, TaskKind, Topology, TproxyProbe, TraceQuery, TraceResult, TrafficPeriod, TrafficSeries, UpdateComponent, UpdateInfo, VpnHistoryResponse,
+  Task, TaskKind, Topology, TproxyProbe, TraceQuery, TraceResult, TrafficPeriod, TrafficSeries, UpdateComponent, UpdateInfo, UpstreamStatus, VpnHistoryResponse,
   ZapretAutoSelectResult, ZapretCheckResult, ZapretDomainProbeInput, ZapretDomainProbeResponse, ZapretLogsResponse, ZapretProbeScore, ZapretServiceId, ZapretStrategiesResponse, ZapretStrategyInfo, ZapretStrategyInput, ZapretTelemetry, ZapretValidateResult,
 } from './contract'
 import {
@@ -124,7 +125,7 @@ const dnsProbeStates = new Set<ProbeResult['state']>(['ok', 'degraded', 'down', 
 
 function normalizeDnsState(raw: unknown): ProbeResult['state'] {
   if (typeof raw !== 'string') return 'untested'
-  if (raw === 'ok' || raw === 'verified') return 'ok'
+  if (raw === 'ok' || raw === 'verified' || raw === 'healthy') return 'ok'
   if (raw === 'degraded' || raw === 'unverified') return 'degraded'
   if (['failed', 'cooldown', 'timeout', 'unavailable', 'down', 'error'].includes(raw)) return 'down'
   if (raw === 'unknown') return 'untested'
@@ -150,7 +151,7 @@ function toProbe(reply: CheckResponse): ProbeResult {
 }
 
 function dnsFingerprint(dns: LegacyDNS): string {
-  return JSON.stringify([dns.protocol, dns.primary, dns.secondary ?? '', Boolean(dns.lan), Boolean(dns.adblock), Boolean(dns.viaVpn), dns.fallbackDirect ?? true])
+  return JSON.stringify([dns.protocol, dns.primary, dns.secondary ?? '', dns.directUpstream ?? '', Boolean(dns.lan), Boolean(dns.adblock), Boolean(dns.viaVpn), dns.fallbackDirect ?? true])
 }
 
 function parseDnsStatus(raw: unknown, protocol: LegacyDNS['protocol']): ProbeResult | null {
@@ -162,11 +163,15 @@ function parseDnsStatus(raw: unknown, protocol: LegacyDNS['protocol']): ProbeRes
   if (typeof raw === 'object') {
     if ('status' in raw) return { ...toProbe(raw as CheckResponse), method }
     if ('state' in raw) {
-      const obj = raw as Partial<ProbeResult> & { state?: unknown; latencyMs?: unknown; error?: unknown }
+      const obj = raw as Partial<ProbeResult> & Partial<UpstreamStatus> & { state?: unknown; latencyMs?: unknown; error?: unknown }
+      const state = normalizeDnsState(obj.state)
       const medianMs = typeof obj.latencyMs === 'number' ? obj.latencyMs : obj.medianMs
-      const note = typeof obj.error === 'string' && obj.error ? obj.error : obj.note
+      const failureNote = state === 'down' && typeof obj.consecutiveFailures === 'number' && obj.consecutiveFailures > 0
+        ? `Ошибок подряд: ${obj.consecutiveFailures}`
+        : undefined
+      const note = typeof obj.error === 'string' && obj.error ? obj.error : obj.note ?? failureNote
       return {
-        state: normalizeDnsState(obj.state),
+        state,
         method,
         ...(medianMs != null ? { medianMs } : {}),
         ...(obj.jitterMs != null ? { jitterMs: obj.jitterMs } : {}),
@@ -657,6 +662,11 @@ export class HttpRouteHub implements RouteHubApi {
       const cached = this.dnsProbe?.fingerprint === fp ? this.dnsProbe.result : undefined
       const apiPrimary = parseDnsStatus(dns.primaryStatus, dns.protocol)
       const apiFallback = dns.secondary ? parseDnsStatus(dns.secondaryStatus, dns.protocol) : null
+      const directUpstream = dns.directUpstream?.trim() || ''
+      const directProto: LegacyDNS['protocol'] = directUpstream
+        ? (inferDirectUpstreamProtocol(directUpstream) === 'udp' ? 'plain' : inferDirectUpstreamProtocol(directUpstream) as 'doh' | 'dot')
+        : dns.protocol
+      const apiDirect = directUpstream ? parseDnsStatus(dns.directStatus, directProto) : null
       const hasConfirmedProbe = (probe: ProbeResult | null) => probe?.state === 'ok' || probe?.state === 'down'
       const apiActive: Runtime['dns'][string]['active'] | undefined =
         dns.active === 'primary' || dns.active === 'fallback' ? dns.active
@@ -666,6 +676,12 @@ export class HttpRouteHub implements RouteHubApi {
       const method = dns.protocol === 'doh' ? 'https' as const : 'tcp' as const
       const primary = cached?.primary ?? apiPrimary ?? { state: 'untested' as const, method }
       const fallback = dns.secondary ? (cached?.fallback ?? apiFallback ?? { state: 'untested' as const, method }) : null
+      const cachedDirect = cached?.direct && !(dns.directStatus?.ok === false || apiDirect?.state === 'down')
+        ? cached.direct
+        : undefined
+      const direct = directUpstream
+        ? (cachedDirect ?? apiDirect ?? { state: 'untested' as const, method: directProto === 'doh' ? 'https' as const : 'tcp' as const })
+        : null
       const active: Runtime['dns'][string]['active'] =
         (cached && cached.active !== 'unknown' ? cached.active : undefined)
         ?? apiActive
@@ -691,6 +707,8 @@ export class HttpRouteHub implements RouteHubApi {
         [DNS_ID]: {
           primary,
           fallback,
+          ...(direct ? { direct } : {}),
+          ...(directUpstream && dns.directStatus ? { directStatus: dns.directStatus } : {}),
           active,
           lanActive: dns.lanActive,
           ...((dns.ipv6Guard ?? dns.ipv6GuardMode) ? { ipv6Guard: dns.ipv6Guard ?? dns.ipv6GuardMode } : {}),
@@ -2047,15 +2065,19 @@ export class HttpRouteHub implements RouteHubApi {
     if (!dns || policyId !== DNS_ID) throw new Error('Этот резолвер недоступен.')
     const fingerprint = dnsFingerprint(dns)
     return this.runTask('dns-check', 'Проверить DNS', 'Резолвер RouteHub', async (): Promise<DnsCheckResult> => {
-      const { servers } = await json<{ servers: CheckResponse[] }>('/api/dns/test', 'POST', {
+      const directUpstream = dns.directUpstream?.trim() ?? ''
+      const testReq: DnsTestRequest = {
         protocol: dns.protocol,
         primary: dns.primary,
         secondary: dns.secondary ?? '',
+        directUpstream,
         viaVpn: Boolean(dns.viaVpn),
         fallbackDirect: dns.fallbackDirect ?? true,
-      })
+      }
+      const { servers } = await json<{ servers: CheckResponse[] }>('/api/dns/test', 'POST', testReq)
       const primary = servers.find(({ role }) => role === 'primary')
       const fallback = servers.find(({ role }) => role === 'secondary')
+      const directReply = servers.find(({ role }) => role === 'direct')
       const lan = servers.find(({ role }) => role === 'lan')
       const lanActive = lan
         ? (lan.status === 'ok' || lan.status === 'verified' ? true
@@ -2063,22 +2085,33 @@ export class HttpRouteHub implements RouteHubApi {
           : false)
         : dns.lanActive
       const dnsProbe = (reply: CheckResponse): ProbeResult => ({ ...toProbe(reply), method: dns.protocol === 'doh' ? 'https' : 'tcp' })
+      const directMethod = directUpstream && inferDirectUpstreamProtocol(directUpstream) === 'doh' ? 'https' as const : 'tcp' as const
       if (primary) {
         const primaryProbe = dnsProbe(primary)
         const fallbackProbe = fallback ? dnsProbe(fallback) : null
+        const directProbe = directReply ? { ...toProbe(directReply), method: directMethod } : null
         const active: Runtime['dns'][string]['active'] =
           primaryProbe.state === 'ok' ? 'primary' : fallbackProbe?.state === 'ok' ? 'fallback' : 'none'
         this.dnsProbe = {
           fingerprint,
-          result: { primary: primaryProbe, fallback: fallbackProbe, active, lanActive, error: dns.error },
+          result: {
+            primary: primaryProbe,
+            fallback: fallbackProbe,
+            ...(directProbe ? { direct: directProbe } : {}),
+            active,
+            lanActive,
+            error: dns.error,
+          },
         }
       }
       this.cacheUntil = 0
       const upstreamProto = dns.protocol === 'plain' ? 'UDP' : dns.protocol.toUpperCase()
+      const directProtoLabel = directUpstream ? inferDirectUpstreamProtocol(directUpstream).toUpperCase() : upstreamProto
       const roleMeta = (role?: string): { label: string; proto: string } => {
         switch (role) {
           case 'primary': return { label: 'Основной сервер DNS', proto: upstreamProto }
           case 'secondary': return { label: 'Резервный сервер DNS', proto: upstreamProto }
+          case 'direct': return { label: 'DNS для прямых доменов (РФ)', proto: directProtoLabel }
           case 'listener': return { label: 'Локальный DNS-слушатель', proto: 'UDP' }
           case 'lan': return { label: 'Перехват DNS для LAN', proto: 'LAN' }
           case 'adblock': return { label: 'Фильтрация рекламы', proto: 'DNS' }

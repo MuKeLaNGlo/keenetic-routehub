@@ -1,6 +1,7 @@
+import { normalizeDirectUpstream } from '@/lib/dnsAddress'
 import type {
   Action, Config, Coverage, Device, DnsPolicy, DnsRewrite, DnsServer, EngineId, ExitGroup, ExitGroupRuntime, Family, GamePreset, Ipv6DnsMode, Ipv6GuardMode, Match, NamedSet, Policy, Profile,
-  Proto, Rule, Runtime, SavedCheck, Segment, Subscription, Topology, ZapretServiceId,
+  Proto, Rule, Runtime, SavedCheck, Segment, Subscription, Topology, UpstreamStatus, ZapretServiceId,
 } from './contract'
 
 export interface LegacyRule {
@@ -185,6 +186,7 @@ export interface LegacyDNS {
   protocol: 'plain' | 'doh' | 'dot'
   primary: string
   secondary: string
+  directUpstream?: string
   cache: boolean
   adblock: boolean
   lan?: boolean
@@ -203,8 +205,9 @@ export interface LegacyDNS {
   lanActive: boolean
   error?: string
   active?: 'primary' | 'fallback' | 'none' | 'unknown'
-  primaryStatus?: unknown
-  secondaryStatus?: unknown
+  primaryStatus?: UpstreamStatus
+  secondaryStatus?: UpstreamStatus
+  directStatus?: UpstreamStatus
   blocklistEntries?: number
   sampleBlocked?: boolean
   blocklistUpdatedAt?: string
@@ -604,6 +607,7 @@ export function projectConfig(plan: LegacyPlan, runtime: LegacyRuntime | null, d
     managed: dns.enabled,
     primary: { protocol: dns.protocol === 'plain' ? 'udp' as const : dns.protocol, address: dns.primary, via: directAction },
     fallback: dns.secondary ? { protocol: dns.protocol === 'plain' ? 'udp' as const : dns.protocol, address: dns.secondary, via: directAction } : null,
+    ...(dns.directUpstream?.trim() ? { directUpstream: dns.directUpstream.trim() } : {}),
     fallbackDirectAllowed: dns.fallbackDirect ?? true,
     cache: dns.cache,
     filteringEnabled: dns.adblock,
@@ -744,6 +748,7 @@ export function encodeDNS(policy: DnsPolicy, previous: DnsPolicy) {
     protocol: policy.primary.protocol === 'udp' ? 'plain' : policy.primary.protocol,
     primary: dnsAddress(policy.primary),
     secondary: policy.fallback ? dnsAddress(policy.fallback) : '',
+    directUpstream: policy.directUpstream ? normalizeDirectUpstream(policy.directUpstream) : '',
     cache: policy.cache,
     adblock: policy.filteringEnabled ?? policy.blocklists.length > 0,
     lan: policy.lan ?? false,

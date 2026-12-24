@@ -404,6 +404,23 @@ export interface DnsRewrite {
   ip: string
 }
 
+export interface UpstreamStatus {
+  ok: boolean
+  state: string
+  latencyMs?: number
+  consecutiveFailures?: number
+  error?: string
+}
+
+export interface DnsTestRequest {
+  protocol: 'plain' | 'doh' | 'dot'
+  primary: string
+  secondary?: string
+  directUpstream?: string
+  viaVpn?: boolean
+  fallbackDirect?: boolean
+}
+
 export interface DnsPolicy {
   id: Id
   name: string
@@ -411,6 +428,8 @@ export interface DnsPolicy {
   managed: boolean
   primary: DnsServer
   fallback: DnsServer | null
+  /** Optional split-DNS resolver used strictly for direct (non-VPN) domains. */
+  directUpstream?: string
   /** Whether fallback may go out directly while primary goes via VPN. */
   fallbackDirectAllowed: boolean
   cache: boolean
@@ -634,6 +653,7 @@ export interface DnsState {
   protocol: 'plain' | 'doh' | 'dot'
   primary: string
   secondary?: string
+  directUpstream?: string
   cache: boolean
   adblock: boolean
   lan?: boolean
@@ -651,6 +671,9 @@ export interface DnsState {
   lanActive?: boolean
   error?: string
   active?: 'primary' | 'fallback' | 'none' | 'unknown'
+  primaryStatus?: UpstreamStatus
+  secondaryStatus?: UpstreamStatus
+  directStatus?: UpstreamStatus
   blocklistEntries?: number
   sampleBlocked?: boolean
   blocklistUpdatedAt?: IsoTime
@@ -716,6 +739,8 @@ export interface Runtime {
   dns: Record<Id, {
     primary: ProbeResult
     fallback: ProbeResult | null
+    direct?: ProbeResult | null
+    directStatus?: UpstreamStatus | null
     active: 'primary' | 'fallback' | 'none' | 'unknown'
     since?: IsoTime
     lanActive?: boolean

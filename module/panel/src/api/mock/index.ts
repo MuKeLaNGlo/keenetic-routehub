@@ -82,7 +82,7 @@ import type {
   ZapretValidateResult,
 } from '../contract'
 import { diffConfig } from '@/lib/configDiff'
-import { serverHost, validDnsAddress } from '@/lib/dnsAddress'
+import { inferDirectUpstreamProtocol, serverHost, validDirectUpstream, validDnsAddress } from '@/lib/dnsAddress'
 import { evaluate, isIp, policyChain, type EvalCtx } from './evaluate'
 import { DEFAULT_FLAGS, overlayCaps, overlayRuntime, overlayTopology, trafficSeries, type ScenarioFlags } from './scenarios'
 import {
@@ -1528,6 +1528,8 @@ export class MockRouteHub implements RouteHubApi {
       protocol: policy?.primary.protocol === 'udp' ? 'plain' : (policy?.primary.protocol ?? 'doh'),
       primary: policy?.primary.address ?? '',
       secondary: policy?.fallback?.address ?? '',
+      directUpstream: policy?.directUpstream ?? '',
+      directStatus: policy ? this.s.runtime.dns[policy.id]?.directStatus ?? undefined : undefined,
       cache: policy?.cache ?? true,
       adblock: policy?.filteringEnabled ?? Boolean(policy?.blocklists.length),
       lan: policy?.lan,
@@ -2279,6 +2281,14 @@ export class MockRouteHub implements RouteHubApi {
       policy.fallback && live.fallback
         ? { label: 'Резервный сервер', proto: protocol[policy.fallback.protocol], state: live.fallback.state === 'ok' ? 'done' : live.fallback.state === 'disabled' ? 'skipped' : 'error', detail: live.fallback.note ?? `${live.fallback.medianMs ?? '—'} мс · ${backupHost}` }
         : { label: 'Резервный сервер', proto: 'DNS', state: 'skipped', detail: 'Резерв не настроен.' },
+      ...(policy.directUpstream?.trim()
+        ? [{
+            label: 'DNS для прямых доменов (РФ)',
+            proto: protocol[inferDirectUpstreamProtocol(policy.directUpstream)],
+            state: (live.direct?.state === 'ok' ? 'done' : 'error') as TaskStep['state'],
+            detail: live.direct?.note ?? `${live.direct?.medianMs ?? live.directStatus?.latencyMs ?? '—'} мс · ${serverHost(policy.directUpstream)}`,
+          }]
+        : []),
       { label: 'Обычное разрешение · example.org', proto: 'DNS', state: verified ? 'done' : 'error', detail: verified ? (live.active === 'fallback' ? `Ответ через резерв · ${backupHost}` : `Ответ через основной · ${primaryHost}`) : 'Рабочий сервер не выбран.' },
       { label: 'Локальное имя · nas.home.arpa (Keenetic)', proto: 'DNS', state: 'done', detail: '192.168.1.5 · штатный резолвер' },
       { label: 'Настройки DNS-фильтрации', proto: 'DNS', state: filtering && policy.blocklists.length ? 'done' : 'skipped', detail: filtering ? `Списков: ${policy.blocklists.length}, исключений: ${policy.exceptions.length}.` : 'DNS-фильтрация выключена.' },
@@ -2772,6 +2782,10 @@ function dnsAddressErrors(base: Config, draft: Config): string[] {
       if (!validDnsAddress(current.protocol, current.address)) {
         errors.push(`DNS «${policy.name}»: недопустимый адрес ${role === 'primary' ? 'основного' : 'резервного'} сервера.`)
       }
+    }
+    const directUpstream = policy.directUpstream?.trim() ?? ''
+    if (directUpstream && directUpstream !== (previous?.directUpstream?.trim() ?? '') && !validDirectUpstream(directUpstream)) {
+      errors.push(`DNS «${policy.name}»: недопустимый адрес DNS для прямых доменов (РФ).`)
     }
   }
   return errors

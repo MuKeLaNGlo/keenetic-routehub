@@ -222,74 +222,89 @@ fn merge_outbound_sockopt_mark(outbound: &mut Value, mark: u32) {
         .insert("mark".into(), json!(mark));
 }
 
-fn domain_is_discord(raw: &str) -> bool {
-    let domain = raw.trim().trim_start_matches('.').to_ascii_lowercase();
-    if domain.is_empty() {
-        return false;
+const DISCORD_VOICE_UDP_PORTS: &str = "19294-19344,50000-65535";
+const DISCORD_VOICE_CIDRS: [&str; 4] = [
+    "66.22.192.0/18",
+    "104.29.128.0/19",
+    "162.159.128.0/17",
+    "138.128.136.0/21",
+];
+
+fn discord_voice_cidrs(plan: &Plan) -> Vec<String> {
+    let mut cidrs: Vec<String> = DISCORD_VOICE_CIDRS
+        .iter()
+        .map(|cidr| (*cidr).to_owned())
+        .collect();
+    let mut seen: HashSet<String> = cidrs.iter().cloned().collect();
+    if let Some(set) = plan
+        .named_sets
+        .iter()
+        .find(|s| s.id == "vpn-discord-media-ip")
+    {
+        for raw in &set.entries {
+            let trimmed = raw.trim();
+            let parsed = trimmed.parse::<ipnet::Ipv4Net>().ok().or_else(|| {
+                trimmed
+                    .parse::<std::net::Ipv4Addr>()
+                    .ok()
+                    .map(ipnet::Ipv4Net::from)
+            });
+            if let Some(net) = parsed {
+                let canonical = net.trunc().to_string();
+                if seen.insert(canonical.clone()) {
+                    cidrs.push(canonical);
+                }
+            }
+        }
     }
-    crate::zapret::DISCORD_DOMAINS
-        .split(',')
-        .any(|d| domain == d || domain.ends_with(&format!(".{d}")))
+    cidrs
 }
 
-fn discord_routed_to_vpn(plan: &Plan) -> bool {
-    let is_vpn_target = |t: &str| !matches!(t, "" | "direct" | "zapret" | "@block");
-    for rule in plan.rules.iter().filter(|r| !r.disabled) {
-        if !is_vpn_target(&rule.target) {
-            continue;
-        }
-        if domain_is_discord(&rule.domain) || rule.geo_site.to_ascii_lowercase().contains("discord")
-        {
-            return true;
-        }
-        if !rule.named_set.is_empty()
-            && plan
-                .named_sets
-                .iter()
-                .find(|s| s.id == rule.named_set && s.kind == "domains")
-                .is_some_and(|s| s.entries.iter().any(|e| domain_is_discord(e)))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_global_default_fallback_rule(rule: &Value) -> bool {
+fn is_synthetic_zapret_discord_rule(rule: &Value) -> bool {
     let Some(obj) = rule.as_object() else {
         return false;
     };
-    obj.get("type").and_then(Value::as_str) == Some("field")
-        && obj.get("network").and_then(Value::as_str) == Some("tcp,udp")
-        && obj.get("domain").is_none()
-        && obj.get("ip").is_none()
+    obj.get("outboundTag").and_then(Value::as_str) == Some("zapret")
         && obj.get("sourceIP").is_none()
-        && obj.get("inboundTag").is_none()
-        && obj.get("port").is_none()
-        && (obj.get("outboundTag").is_some() || obj.get("balancerTag").is_some())
+        && obj
+            .get("domain")
+            .and_then(Value::as_array)
+            .is_some_and(|domains| {
+                domains
+                    .iter()
+                    .any(|d| d.as_str() == Some("domain:discord.com"))
+            })
 }
 
-fn append_discord_voice_udp_rule(plan: &Plan, lan: bool, rules: &mut Vec<Value>) {
+fn insert_discord_voice_udp_rule(plan: &Plan, lan: bool, rules: &mut Vec<Value>) {
     let is_tproxy = lan
         && plan
             .transparent
             .as_ref()
             .is_some_and(|c| c.mode != "redirect-tcp");
     let discord_zapret_enabled = plan.zapret_services.as_ref().is_some_and(|s| s.discord);
-    if !(is_tproxy && plan.zapret && discord_zapret_enabled && !discord_routed_to_vpn(plan)) {
+    if !(is_tproxy && plan.zapret && discord_zapret_enabled) {
         return;
     }
     let voice_rule = json!({
         "type": "field",
         "inboundTag": ["lan-transparent-udp"],
         "network": "udp",
-        "port": "19294-19344,50000-50100",
+        "port": DISCORD_VOICE_UDP_PORTS,
+        "ip": discord_voice_cidrs(plan),
         "outboundTag": "zapret",
     });
-    if let Some(pos) = rules.iter().rposition(is_global_default_fallback_rule) {
+    // Insert right alongside synthetic "Zapret Discord · ..." domain rules,
+    // strictly BEFORE user global VPN CIDR rules (e.g. vpn-discord-media-ip / vpn-keenetic-cidr),
+    // while keeping leading inter-segment LAN direct bypass and per-device sourceIP rules intact.
+    if let Some(pos) = rules.iter().position(is_synthetic_zapret_discord_rule) {
         rules.insert(pos, voice_rule);
     } else {
-        rules.push(voice_rule);
+        let pos = rules
+            .iter()
+            .position(|r| r.get("sourceIP").is_none())
+            .unwrap_or(0);
+        rules.insert(pos, voice_rule);
     }
 }
 
@@ -394,7 +409,7 @@ fn compile_with_assets(
                 json!({"tag":"lan-transparent-udp","listen":"127.0.0.1","port":capture.port,
                 "protocol":"dokodemo-door","settings":{"network":"udp","followRedirect":true},
                 "streamSettings":{"sockopt":{"tproxy":"tproxy"}},
-                "sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}),
+                "sniffing":{"enabled":true,"destOverride":["quic"],"routeOnly":true}}),
             );
             lan_inbound_tags.push("lan-transparent-udp".to_owned());
         }
@@ -433,9 +448,23 @@ fn compile_with_assets(
             }
         }
     }
-    append_discord_voice_udp_rule(plan, lan, &mut rules);
-    let mut result = json!({"log":{"loglevel":"warning"},"inbounds":inbounds,"outbounds":outbounds,
-        "routing":{"domainStrategy":"AsIs","rules":compact(rules)}});
+    insert_discord_voice_udp_rule(plan, lan, &mut rules);
+    let mut result = json!({
+        "log": {"loglevel": "warning"},
+        "policy": {
+            "levels": {
+                "0": {
+                    "handshake": 10,
+                    "connIdle": 600,
+                    "uplinkOnly": 2,
+                    "downlinkOnly": 5
+                }
+            }
+        },
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "routing": {"domainStrategy": "AsIs", "rules": compact(rules)}
+    });
     if !balancers.is_empty() {
         result["routing"]["balancers"] = json!(balancers);
         result["burstObservatory"] = json!({"subjectSelector":selectors,
@@ -664,6 +693,7 @@ impl ConfigFile {
     }
 
     fn set_environment(&self, command: &mut Command) {
+        command.env("TZ", "UTC");
         if let Some(assets) = &self.assets {
             command.env("XRAY_LOCATION_ASSET", assets.dir.path().join("assets"));
         }
@@ -1454,20 +1484,37 @@ mod tests {
     }
 
     #[test]
-    fn discord_voice_udp_rule_ordering_and_conditions() {
+    fn discord_voice_udp_rule_ordering_cidr_scoping_and_split_brain_prevention() {
         use crate::config::{ExtraLanSegment, Transparent, ZapretServices};
+        use routehub_policy::NamedSet;
 
-        let make_plan = |mode: &str, discord_zapret: bool, discord_vpn_rule: bool| {
+        let make_plan = |mode: &str, discord_zapret: bool, discord_vpn_rules: bool| {
+            let mut named_sets = Vec::new();
             let mut rules = vec![routehub_policy::Rule {
                 name: "User rule".into(),
                 domain: "custom.example".into(),
                 target: "vpn-1".into(),
                 ..Default::default()
             }];
-            if discord_vpn_rule {
+            if discord_vpn_rules {
+                named_sets.push(NamedSet {
+                    id: "vpn-discord-media-ip".into(),
+                    name: "Discord voice IPs".into(),
+                    kind: "cidrs".into(),
+                    entries: vec![
+                        "104.29.128.0/19".into(), // duplicate of built-in -> must deduplicate
+                        "198.51.100.0/24".into(), // extra user voice CIDR -> must be merged
+                    ],
+                });
                 rules.push(routehub_policy::Rule {
-                    name: "Discord via VPN".into(),
+                    name: "Discord · VPN".into(),
                     domain: "discord.com".into(),
+                    target: "vpn-1".into(),
+                    ..Default::default()
+                });
+                rules.push(routehub_policy::Rule {
+                    name: "Discord · голосовые IP".into(),
+                    named_set: "vpn-discord-media-ip".into(),
                     target: "vpn-1".into(),
                     ..Default::default()
                 });
@@ -1475,7 +1522,7 @@ mod tests {
             let mut plan = Plan {
                 panel_host: "192.168.1.1".into(),
                 panel_network: "192.168.1.0/24".into(),
-                zapret: true,
+                zapret: discord_zapret,
                 zapret_services: Some(ZapretServices {
                     youtube: false,
                     discord: discord_zapret,
@@ -1500,6 +1547,7 @@ mod tests {
                     ..Default::default()
                 }],
                 rules,
+                named_sets,
                 ..Plan::default()
             };
             let geo = GeoCache::default();
@@ -1508,32 +1556,102 @@ mod tests {
             compile(&plan, true, &policy, &HashMap::new()).unwrap()
         };
 
-        // 1. TPROXY + Discord Zapret + not routed to VPN -> emitted right before global defaultTarget!
-        let cfg = make_plan("tproxy", true, false);
+        // Verify explicit Xray UDP/TCP timeout policy and narrow UDP sniffing.
+        let cfg = make_plan("tproxy", true, true);
+        assert_eq!(cfg["policy"]["levels"]["0"]["handshake"], 10);
+        assert_eq!(cfg["policy"]["levels"]["0"]["connIdle"], 600);
+        assert_eq!(cfg["policy"]["levels"]["0"]["uplinkOnly"], 2);
+        assert_eq!(cfg["policy"]["levels"]["0"]["downlinkOnly"], 5);
+        let udp_inbound = cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["tag"] == "lan-transparent-udp")
+            .unwrap();
+        assert_eq!(udp_inbound["sniffing"]["destOverride"], json!(["quic"]));
+
+        // 1. Zapret Discord ON + user has Discord · VPN + Discord · голосовые IP:
+        //    BOTH discord.com:443 AND 104.29.153.154:19312 UDP MUST match zapret BEFORE vpn-1!
         let rules = cfg["routing"]["rules"].as_array().unwrap();
         let voice_pos = rules
             .iter()
             .position(|r| {
                 r["network"] == "udp"
-                    && r["port"] == "19294-19344,50000-50100"
+                    && r["port"] == "19294-19344,50000-65535"
                     && r["outboundTag"] == "zapret"
                     && r["inboundTag"] == json!(["lan-transparent-udp"])
             })
-            .expect("discord voice UDP rule must be emitted");
-        let user_pos = rules
+            .expect(
+                "CIDR-scoped discord voice UDP rule must be emitted even with Discord VPN rules",
+            );
+        let voice_ips = rules[voice_pos]["ip"].as_array().unwrap();
+        assert_eq!(
+            voice_ips,
+            &vec![
+                json!("66.22.192.0/18"),
+                json!("104.29.128.0/19"),
+                json!("162.159.128.0/17"),
+                json!("138.128.136.0/21"),
+                json!("198.51.100.0/24"),
+            ],
+            "voice rule must include built-in Discord CIDRs + deduplicated vpn-discord-media-ip CIDRs"
+        );
+        // 104.29.153.154 is covered by 104.29.128.0/19, while Google Meet (e.g. 142.250.82.127:19302) is NOT!
+        let voice_nets: Vec<ipnet::Ipv4Net> = voice_ips
             .iter()
-            .position(|r| r["domain"] == json!(["domain:custom.example"]))
-            .unwrap();
+            .map(|v| v.as_str().unwrap().parse().unwrap())
+            .collect();
         assert!(
-            voice_pos > user_pos,
-            "voice rule must come AFTER user rules"
+            voice_nets
+                .iter()
+                .any(|n| n.contains(&"104.29.153.154".parse::<std::net::Ipv4Addr>().unwrap()))
+        );
+        assert!(
+            !voice_nets
+                .iter()
+                .any(|n| n.contains(&"142.250.82.127".parse::<std::net::Ipv4Addr>().unwrap()))
+        );
+
+        let zapret_discord_domain_pos = rules
+            .iter()
+            .position(|r| {
+                r["outboundTag"] == "zapret"
+                    && r.get("domain")
+                        .and_then(Value::as_array)
+                        .is_some_and(|d| d.contains(&json!("domain:discord.com")))
+            })
+            .expect("Zapret Discord domain rule must be emitted");
+        let vpn_discord_domain_pos = rules
+            .iter()
+            .position(|r| {
+                r["outboundTag"] == "vpn-1"
+                    && r.get("domain")
+                        .and_then(Value::as_array)
+                        .is_some_and(|d| d.contains(&json!("domain:discord.com")))
+            })
+            .expect("user Discord VPN domain rule present");
+        let vpn_discord_ip_pos = rules
+            .iter()
+            .position(|r| {
+                r["outboundTag"] == "vpn-1"
+                    && r.get("ip")
+                        .and_then(Value::as_array)
+                        .is_some_and(|ips| ips.contains(&json!("104.29.128.0/19")))
+            })
+            .expect("user Discord VPN IP rule present");
+        assert!(
+            voice_pos < vpn_discord_ip_pos,
+            "Zapret voice UDP rule MUST precede user Discord VPN IP rule"
+        );
+        assert!(
+            zapret_discord_domain_pos < vpn_discord_domain_pos,
+            "Zapret Discord domain rule MUST precede user Discord VPN domain rule"
         );
         assert_eq!(
             voice_pos + 1,
-            rules.len() - 1,
-            "voice rule must come right BEFORE global defaultTarget"
+            zapret_discord_domain_pos,
+            "voice rule sits right alongside Zapret Discord domain rules"
         );
-        assert_eq!(rules.last().unwrap()["outboundTag"], "vpn-1");
 
         // 2. redirect-tcp -> NOT emitted
         let cfg_rd = make_plan("redirect-tcp", true, false);
@@ -1542,17 +1660,25 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|r| r["port"] == "19294-19344,50000-50100")
+                .any(|r| r["port"] == "19294-19344,50000-65535")
         );
 
-        // 3. Discord explicitly routed to VPN -> NOT emitted
-        let cfg_vpn = make_plan("tproxy", true, true);
-        assert!(
-            !cfg_vpn["routing"]["rules"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|r| r["port"] == "19294-19344,50000-50100")
-        );
+        // 3. Zapret Discord OFF -> neither Zapret domain nor Zapret voice UDP rule emitted;
+        //    both discord.com and 104.29.128.0/19 route to vpn-1!
+        let cfg_off = make_plan("tproxy", false, true);
+        let rules_off = cfg_off["routing"]["rules"].as_array().unwrap();
+        assert!(!rules_off.iter().any(|r| r["outboundTag"] == "zapret"));
+        assert!(rules_off.iter().any(|r| {
+            r["outboundTag"] == "vpn-1"
+                && r.get("domain")
+                    .and_then(Value::as_array)
+                    .is_some_and(|d| d.contains(&json!("domain:discord.com")))
+        }));
+        assert!(rules_off.iter().any(|r| {
+            r["outboundTag"] == "vpn-1"
+                && r.get("ip")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ips| ips.contains(&json!("104.29.128.0/19")))
+        }));
     }
 }

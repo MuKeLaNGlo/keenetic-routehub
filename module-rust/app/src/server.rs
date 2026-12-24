@@ -924,6 +924,9 @@ fn handoff_xray_inbounds_compatible(
     let Some(expected_inbounds) = non_health_inbounds(expected_config) else {
         return false;
     };
+    if adopted_json.get("policy") != expected_config.get("policy") {
+        return false;
+    }
     if lan_mode == Some("tproxy")
         && !adopted_inbounds
             .iter()
@@ -932,6 +935,20 @@ fn handoff_xray_inbounds_compatible(
         return false;
     }
     adopted_inbounds == expected_inbounds
+}
+
+async fn apply_startup_zapret(
+    zapret: &Zapret,
+    handoff_active: bool,
+    before: &Selected,
+    after: &Selected,
+) -> Result<()> {
+    zapret.migrate_legacy_voice_ports();
+    if handoff_active && after.zapret_active() {
+        zapret.reload(before, after).await
+    } else {
+        zapret.select(before, after).await
+    }
 }
 
 fn read_validated_handoff(path: &Path) -> Option<HandoffState> {
@@ -1260,7 +1277,9 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     xray::set_access_log(&mut compiled.json, &access_log_path);
 
     let socks = published.plan.socks();
-    if let Err(err) = zapret.select(&zapret_before, &selected).await {
+    if let Err(err) =
+        apply_startup_zapret(&zapret, handoff.is_some(), &zapret_before, &selected).await
+    {
         if let Some(log) = &log {
             let _ = log.append(&err.to_string());
         }
@@ -10686,5 +10705,139 @@ mod tests {
         assert_eq!(by_rule.len(), 1);
         assert_eq!(by_rule[0].id, 1);
         assert_eq!(by_rule[0].matched_rule_name.as_deref(), Some("AI Сервисы"));
+    }
+
+    #[test]
+    fn handoff_xray_inbounds_compatible_rejects_policy_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("adopted.json");
+
+        let base_inbounds = json!([
+            {"tag": "socks-in", "protocol": "socks", "port": 18953},
+            {"tag": "lan-transparent-tcp", "protocol": "dokodemo-door", "port": 18954},
+            {"tag": "lan-transparent-udp", "protocol": "dokodemo-door", "port": 18954}
+        ]);
+        let policy_v2 = json!({
+            "levels": {
+                "0": {
+                    "connIdle": 600,
+                    "uplinkOnly": 2,
+                    "downlinkOnly": 5
+                }
+            }
+        });
+
+        // Adopted config WITHOUT policy vs expected config WITH policy -> incompatible in all modes.
+        std::fs::write(&cfg_path, json!({"inbounds": base_inbounds}).to_string()).unwrap();
+        let expected_with_policy = json!({"inbounds": base_inbounds, "policy": policy_v2});
+        assert!(!handoff_xray_inbounds_compatible(
+            &cfg_path,
+            &expected_with_policy,
+            Some("tproxy")
+        ));
+        assert!(!handoff_xray_inbounds_compatible(
+            &cfg_path,
+            &expected_with_policy,
+            Some("redirect-tcp")
+        ));
+        assert!(!handoff_xray_inbounds_compatible(
+            &cfg_path,
+            &expected_with_policy,
+            None
+        ));
+
+        // Different policy value -> incompatible.
+        let adopted_old_policy = json!({
+            "inbounds": base_inbounds,
+            "policy": {"levels": {"0": {"connIdle": 300}}}
+        });
+        std::fs::write(&cfg_path, adopted_old_policy.to_string()).unwrap();
+        assert!(!handoff_xray_inbounds_compatible(
+            &cfg_path,
+            &expected_with_policy,
+            Some("tproxy")
+        ));
+
+        // Identical inbounds + identical policy -> compatible.
+        std::fs::write(&cfg_path, expected_with_policy.to_string()).unwrap();
+        assert!(handoff_xray_inbounds_compatible(
+            &cfg_path,
+            &expected_with_policy,
+            Some("tproxy")
+        ));
+        assert!(handoff_xray_inbounds_compatible(
+            &cfg_path,
+            &expected_with_policy,
+            Some("redirect-tcp")
+        ));
+    }
+
+    #[tokio::test]
+    async fn handoff_startup_reloads_active_zapret_and_migrates_legacy_voice_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper_dir = dir.path().join("helpers");
+        let data_dir = dir.path().join("data");
+        let strategies_dir = data_dir.join("zapret-strategies");
+        std::fs::create_dir_all(&helper_dir).unwrap();
+        std::fs::create_dir_all(&strategies_dir).unwrap();
+
+        let actions_log = dir.path().join("actions.log");
+        let helper = helper_dir.join("routehub-zapret");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\necho \"$1\" >> '{}'\nexit 0\n",
+                actions_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let strat = strategies_dir.join("discord-variant-2.args");
+        std::fs::write(&strat, "--filter-tcp=443\n--lua-desync=fake\n").unwrap();
+        std::fs::set_permissions(&strat, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let conf = data_dir.join("zapret.conf");
+        std::fs::write(
+            &conf,
+            "ENABLED=1\nUDP_VOICE_PORTS=19294:19344,50000:50100\nQUEUE=314\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let zapret = Zapret::new(helper_dir, data_dir.clone());
+        let active_sel = Selected {
+            vpn: true,
+            profile: "p1".into(),
+            youtube: false,
+            discord: true,
+            youtube_strategy: "variant-1".into(),
+            discord_strategy: "variant-2".into(),
+        };
+
+        // Even when before == after, SIGUSR2 handoff MUST run check -> stop -> start (reload).
+        apply_startup_zapret(&zapret, true, &active_sel, &active_sel)
+            .await
+            .unwrap();
+        let logged = std::fs::read_to_string(&actions_log).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines, vec!["check", "stop", "start"]);
+
+        let migrated = std::fs::read_to_string(&conf).unwrap();
+        assert!(migrated.contains("UDP_VOICE_PORTS=19294:19344,50000:65535"));
+        assert!(!migrated.contains("50000:50100"));
+
+        // Custom user value must NEVER be overwritten.
+        std::fs::write(
+            &conf,
+            "ENABLED=1\nUDP_VOICE_PORTS=19294:19344,55000:56000\nQUEUE=314\n",
+        )
+        .unwrap();
+        assert!(!zapret.migrate_legacy_voice_ports());
+        assert!(
+            std::fs::read_to_string(&conf)
+                .unwrap()
+                .contains("UDP_VOICE_PORTS=19294:19344,55000:56000")
+        );
     }
 }

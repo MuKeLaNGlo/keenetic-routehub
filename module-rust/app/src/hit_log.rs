@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{Local, NaiveDateTime, SecondsFormat, TimeZone, Utc};
+use chrono::{NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use routehub_policy::{Destination, Neighbor, Plan as Policy};
 use serde::Serialize;
 use tokio::time::{self, MissedTickBehavior};
@@ -320,7 +320,7 @@ fn split_host_port(value: &str) -> Option<(&str, u16)> {
 }
 
 fn parse_xray_timestamp(prefix: &str) -> Option<String> {
-    parse_xray_timestamp_in_tz(prefix, &Local)
+    parse_xray_timestamp_in_tz(prefix, &Utc)
 }
 
 fn parse_xray_timestamp_in_tz<Tz: TimeZone>(prefix: &str, tz: &Tz) -> Option<String> {
@@ -534,10 +534,7 @@ mod tests {
             "2026/12/23 21:00:01.250000 from 192.168.1.42:54321 accepted tcp:YouTube.com.:443 [lan-transparent -> vpn-nl]",
         )
         .unwrap();
-        assert_eq!(
-            parsed.at,
-            parse_xray_timestamp_in_tz("2026/12/23 21:00:01.250000", &Local).unwrap()
-        );
+        assert_eq!(parsed.at, "2026-12-23T21:00:01.250Z");
         assert_eq!(parsed.client_ip, "192.168.1.42");
         assert_eq!(parsed.proto, "tcp");
         assert_eq!(parsed.domain, "youtube.com");

@@ -41,7 +41,7 @@ const MAX_ZAPRET_LOG_BYTES: usize = 32 * 1024;
 const STRATEGIES: [&str; 4] = ["custom", "variant-1", "variant-2", "variant-3"];
 
 pub const YOUTUBE_DOMAINS: &str = "youtube.com,youtu.be,youtube-nocookie.com,googlevideo.com,ytimg.com,youtubei.googleapis.com,yt3.ggpht.com,ggpht.com,wide-youtube.l.google.com,youtube.googleapis.com,withyoutube.com,jnn-pa.googleapis.com";
-pub const DISCORD_DOMAINS: &str = "discord.com,discordapp.com,discordapp.net,discord.gg,discord.media,discord.co,discord.dev,discord.gift,discord.gifts,discordcdn.com,dis.gd,discord-attachments-uploads-prd.storage.googleapis.com,hammerandchisel.ssl.zendesk.com";
+pub const DISCORD_DOMAINS: &str = "discord.com,discordapp.com,discordapp.net,discord.gg,discord.media,discord.co,discord.dev,discord.gift,discord.gifts,discordcdn.com,dis.gd,discord-attachments-uploads-prd.storage.googleapis.com,hammerandchisel.ssl.zendesk.com,discordstatus.com,discordsays.com,discordsez.com,discord.design,discordactivities.com";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ZapretCounters {
@@ -700,6 +700,76 @@ impl Zapret {
 
     pub fn validate(&self, selection: &Selected) -> Result<()> {
         self.args(selection, None).map(|_| ())
+    }
+
+    pub fn migrate_legacy_voice_ports(&self) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        const LEGACY: &str = "UDP_VOICE_PORTS=19294:19344,50000:50100";
+        const UPDATED: &str = "UDP_VOICE_PORTS=19294:19344,50000:65535";
+        let path = self.data_dir.join("zapret.conf");
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+        let mut changed = false;
+        let trailing_newline = content.ends_with('\n');
+        let migrated_lines: Vec<&str> = content
+            .lines()
+            .map(|line| {
+                if line.trim() == LEGACY {
+                    changed = true;
+                    UPDATED
+                } else {
+                    line
+                }
+            })
+            .collect();
+        if !changed {
+            return false;
+        }
+        let mut next = migrated_lines.join("\n");
+        if trailing_newline {
+            next.push('\n');
+        }
+        let tmp = self
+            .data_dir
+            .join(format!("zapret.conf.migrate.{}", std::process::id()));
+        if std::fs::write(&tmp, next.as_bytes()).is_ok() {
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            if std::fs::rename(&tmp, &path).is_ok() {
+                return true;
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+        false
+    }
+
+    pub async fn reload(&self, before: &Selected, after: &Selected) -> Result<()> {
+        if !after.zapret_active() {
+            return if before.zapret_active() {
+                self.run("stop", after, None).await
+            } else {
+                Ok(())
+            };
+        }
+        self.run("check", after, None).await?;
+        let _ = self.run("stop", before, None).await;
+        if let Err(error) = self.run("start", after, None).await {
+            if before.zapret_active() {
+                self.run("start", before, None)
+                    .await
+                    .context("не удалось восстановить прежнюю стратегию Zapret")?;
+            } else {
+                let _ = self.run("stop", before, None).await;
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub async fn select(&self, before: &Selected, after: &Selected) -> Result<()> {
@@ -2286,6 +2356,11 @@ num   pkts bytes target     prot opt in     out     source               destina
             "dis.gd",
             "discord-attachments-uploads-prd.storage.googleapis.com",
             "hammerandchisel.ssl.zendesk.com",
+            "discordstatus.com",
+            "discordsays.com",
+            "discordsez.com",
+            "discord.design",
+            "discordactivities.com",
         ];
 
         let yt_list: Vec<&str> = YOUTUBE_DOMAINS.split(',').collect();

@@ -688,6 +688,21 @@ mirror_live_files() {
     fi
 }
 
+migrate_legacy_zapret_conf_file() {
+    mlz_file="$1"
+    [ -f "$mlz_file" ] && [ ! -L "$mlz_file" ] || return 0
+    if grep -Eq '^[[:space:]]*UDP_VOICE_PORTS=19294:19344,50000:50100[[:space:]]*$' "$mlz_file" 2>/dev/null; then
+        mlz_tmp="${mlz_file}.migrate.$$"
+        if sed 's/^[[:space:]]*UDP_VOICE_PORTS=19294:19344,50000:50100[[:space:]]*$/UDP_VOICE_PORTS=19294:19344,50000:65535/' "$mlz_file" > "$mlz_tmp" \
+            && chmod 0600 "$mlz_tmp" \
+            && mv -f "$mlz_tmp" "$mlz_file"; then
+            log_msg "Migrated legacy UDP_VOICE_PORTS in $mlz_file"
+        else
+            rm -f "$mlz_tmp"
+        fi
+    fi
+}
+
 install_from_tree() {
     ift_src="$1"
     if [ ! -f "$ift_src/sbin/routehub" ]; then
@@ -719,6 +734,10 @@ install_from_tree() {
                 rm -f "$ift_old"
             fi
         done
+    fi
+    migrate_legacy_zapret_conf_file "$INSTALL_ROOT/etc/routehub/zapret.conf"
+    if [ -n "${DATA_DIR:-}" ] && [ "$DATA_DIR" != "$INSTALL_ROOT/etc/routehub" ]; then
+        migrate_legacy_zapret_conf_file "$DATA_DIR/zapret.conf"
     fi
     if [ "$INSTALL_MODE" = "entware" ]; then
         if [ -f "$ift_src/etc/init.d/S98routehub" ]; then

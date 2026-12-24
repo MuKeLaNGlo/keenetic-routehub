@@ -3,8 +3,8 @@
  * on read, so toggling never corrupts persisted state. The Scenario Lab UI
  * flips these; production has no equivalent.
  */
-import type { Action, Capabilities, Config, DnsServer, ProbeResult, Runtime, Topology, TrafficPeriod, TrafficSeries } from '../contract'
-import { serverHost } from '@/lib/dnsAddress'
+import type { Action, Capabilities, Config, DnsServer, ProbeResult, Runtime, Topology, TrafficPeriod, TrafficSeries, UpstreamStatus } from '../contract'
+import { inferDirectUpstreamProtocol, serverHost } from '@/lib/dnsAddress'
 import { ago, seedConfig, seedStrategies } from './seed'
 
 export type UpdateOutcome = 'ok' | 'no-space' | 'incompatible' | 'verify-fail'
@@ -112,12 +112,26 @@ function overlayDns(out: Runtime, flags: ScenarioFlags, config: Pick<Config, 'dn
     }
 
     const active = !primaryDown ? 'primary' : fallback?.state === 'ok' ? 'fallback' : 'none'
+    const directAddr = policy.directUpstream?.trim() ?? ''
+    const directProto = directAddr ? inferDirectUpstreamProtocol(directAddr) : undefined
+    const direct: ProbeResult | undefined = directAddr
+      ? (base?.direct && directAddr === (seeded?.directUpstream ?? '')
+          ? base.direct
+          : { state: 'ok', method: directProto === 'doh' ? 'https' : directProto === 'dot' ? 'handshake' : 'tcp', medianMs: directProto === 'udp' ? 11 : 16, samples: 3, measuredAt: ago(1) })
+      : undefined
+    const directStatus: UpstreamStatus | undefined = direct
+      ? (base?.directStatus && directAddr === (seeded?.directUpstream ?? '')
+          ? base.directStatus
+          : { ok: direct.state === 'ok', state: direct.state, latencyMs: direct.medianMs, consecutiveFailures: 0 })
+      : undefined
     const vpnFallbackCount = brokenRoute && policy.viaVpn && (policy.fallbackDirect ?? true)
       ? Math.max(3, base?.vpnFallbackCount ?? 0)
       : base?.vpnFallbackCount
     out.dns[policy.id] = {
       primary,
       fallback,
+      ...(direct ? { direct } : {}),
+      ...(directStatus ? { directStatus } : {}),
       active,
       since: primaryDown ? ago(4) : base?.since,
       ipv6Guard: policy.ipv6Guard ?? 'off',

@@ -171,7 +171,9 @@ class ZapretLifecycle(unittest.TestCase):
             self.assertEqual(len(rules["OUTPUT"]), 2)
             self.assertEqual(rules["OUTPUT"][1], ["-m", "mark", "--mark", "0x51000/0xff000", "-j", CHAIN])
             nfq_rules = [r for r in rules[CHAIN] if "NFQUEUE" in r]
-            self.assertEqual(len(nfq_rules), 4 if family == "iptables" else 3)
+            self.assertEqual(len(nfq_rules), 5 if family == "iptables" else 4)
+            alt_tls_rules = [r for r in nfq_rules if r[:6] == ["-p", "tcp", "-m", "multiport", "--dports", "2053,2083,2087,2096,8443"]]
+            self.assertEqual(len(alt_tls_rules), 1)
             for rule in nfq_rules:
                 if "0x100000/0x100000" in rule:
                     self.assertNotIn("--queue-bypass", rule)
@@ -181,6 +183,7 @@ class ZapretLifecycle(unittest.TestCase):
                 self.assertIn("1:15", rule)
             self.assertIn(["-j", "CONNMARK", "--save-mark", "--nfmask", "0xff000", "--ctmask", "0xff000"], rules[CHAIN])
             self.assertIn("RH_ZAPRET_IN", rules)
+            self.assertIn("80,443,2053,2083,2087,2096,8443", rules["RH_ZAPRET_IN"][0])
 
         self.assertEqual(self.call("diagnostic"), "running queue=314 packets=0")
         (self.root / "ip6tables").unlink()
@@ -200,23 +203,23 @@ class ZapretLifecycle(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.configure(voice_ports=invalid)
                 self.call("check", ok=False)
-        self.configure(ipv6=1, voice_ports="50000:50100,51000")
+        self.configure(ipv6=1, voice_ports="19294:19344,50000:65535")
         self.call("start")
         for family in ("iptables", "ip6tables"):
             rules = self.rules(family)
             self.assertEqual(rules["OUTPUT"], [
                 ["-j", "ACCEPT"], ["-m", "mark", "--mark", "0x51000/0xff000", "-j", CHAIN],
             ])
-            voice_rules = [rule for rule in rules[CHAIN] if "--dports" in rule]
+            voice_rules = [rule for rule in rules[CHAIN] if "--dports" in rule and rule[:2] == ["-p", "udp"]]
             self.assertEqual(len(voice_rules), 1)
-            self.assertEqual(voice_rules[0][:6], ["-p", "udp", "-m", "multiport", "--dports", "50000:50100,51000"])
+            self.assertEqual(voice_rules[0][:6], ["-p", "udp", "-m", "multiport", "--dports", "19294:19344,50000:65535"])
 
         self.configure(ipv6=1, voice_ports="52000")
         self.call("start", ok=False)
         (self.root / "iptables").unlink()
         self.call("refresh", "iptables")
-        restored_voice = [rule for rule in self.rules("iptables")[CHAIN] if "--dports" in rule]
-        self.assertEqual(restored_voice[0][5], "50000:50100,51000")
+        restored_voice = [rule for rule in self.rules("iptables")[CHAIN] if "--dports" in rule and rule[:2] == ["-p", "udp"]]
+        self.assertEqual(restored_voice[0][5], "19294:19344,50000:65535")
         self.call("stop")
         self.assert_cleanup()
 
@@ -258,8 +261,8 @@ class ZapretLifecycle(unittest.TestCase):
         for family in ("iptables", "ip6tables"):
             rules = self.rules(family)
             self.assertEqual(rules["OUTPUT"][-1], ["-m", "mark", "--mark", "0x51000/0xff000", "-j", CHAIN])
-            self.assertEqual(len(rules[CHAIN]), 5 if family == "iptables" else 4)
-            voice_rules = [r for r in rules[CHAIN] if "--dports" in r]
+            self.assertEqual(len(rules[CHAIN]), 6 if family == "iptables" else 5)
+            voice_rules = [r for r in rules[CHAIN] if "--dports" in r and r[:2] == ["-p", "udp"]]
             self.assertEqual(len(voice_rules), 1)
             self.assertIn("50000:50100", voice_rules[0])
             for rule in rules[CHAIN]:

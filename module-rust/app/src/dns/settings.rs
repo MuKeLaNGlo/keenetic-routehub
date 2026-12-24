@@ -125,6 +125,12 @@ pub struct Settings {
         skip_serializing_if = "is_true"
     )]
     pub fallback_direct: bool,
+    #[serde(
+        rename = "directUpstream",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub direct_upstream: String,
 }
 
 impl Default for Settings {
@@ -143,6 +149,7 @@ impl Default for Settings {
             blocked_domains: Vec::new(),
             via_vpn: false,
             fallback_direct: true,
+            direct_upstream: String::new(),
         }
     }
 }
@@ -291,6 +298,16 @@ impl Settings {
             }
         }
         self.blocked_domains = blocked_domains;
+        self.direct_upstream = self.direct_upstream.trim().to_owned();
+        if !self.direct_upstream.is_empty() {
+            let (direct_proto, raw_target) = parse_direct_upstream(&self.direct_upstream);
+            let normalized = endpoint(raw_target, direct_proto)?;
+            self.direct_upstream = if direct_proto == "dot" {
+                format!("tls://{normalized}")
+            } else {
+                normalized
+            };
+        }
         if self.via_vpn {
             validate_via_vpn_endpoint(&self.protocol, &self.primary)?;
             if !self.secondary.is_empty() {
@@ -298,6 +315,42 @@ impl Settings {
             }
         }
         Ok(self)
+    }
+}
+
+fn is_plain_ip_or_ip_port(value: &str) -> bool {
+    if value.parse::<SocketAddr>().is_ok() || strip_ipv6_brackets(value).parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    if let Some((host, port)) = value.rsplit_once(':')
+        && !host.is_empty()
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && strip_ipv6_brackets(host).parse::<IpAddr>().is_ok()
+    {
+        return true;
+    }
+    false
+}
+
+pub fn parse_direct_upstream(value: &str) -> (&'static str, &str) {
+    let value = value.trim();
+    if value
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+    {
+        ("doh", value)
+    } else if value
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"tls://"))
+    {
+        ("dot", &value[6..])
+    } else if is_plain_ip_or_ip_port(value) {
+        ("plain", value)
+    } else {
+        ("dot", value)
     }
 }
 
@@ -831,5 +884,93 @@ mod tests {
             ..Settings::fallback()
         };
         assert!(unknown_dot.validate().is_err());
+
+        // directUpstream: omitted when empty, supports doh/dot/plain without requiring viaVpn bootstrap.
+        assert!(fallback_json.get("directUpstream").is_none());
+
+        let direct_doh = Settings {
+            via_vpn: true,
+            direct_upstream: " https://common.dot.dns.yandex.net/dns-query ".into(),
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(
+            direct_doh.direct_upstream,
+            "https://common.dot.dns.yandex.net/dns-query"
+        );
+        assert_eq!(
+            parse_direct_upstream(&direct_doh.direct_upstream),
+            ("doh", "https://common.dot.dns.yandex.net/dns-query")
+        );
+
+        let direct_dot = Settings {
+            via_vpn: true,
+            direct_upstream: "TLS://Custom-RU.Example.:853".into(),
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(direct_dot.direct_upstream, "tls://custom-ru.example");
+        assert_eq!(
+            parse_direct_upstream(&direct_dot.direct_upstream),
+            ("dot", "custom-ru.example")
+        );
+
+        let direct_plain = Settings {
+            direct_upstream: "77.88.8.8:53".into(),
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(direct_plain.direct_upstream, "77.88.8.8");
+        assert_eq!(
+            parse_direct_upstream(&direct_plain.direct_upstream),
+            ("plain", "77.88.8.8")
+        );
+
+        let direct_bare_dot = Settings {
+            direct_upstream: "common.dot.dns.yandex.net:853".into(),
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(
+            direct_bare_dot.direct_upstream,
+            "tls://common.dot.dns.yandex.net"
+        );
+        assert_eq!(
+            parse_direct_upstream("common.dot.dns.yandex.net:853"),
+            ("dot", "common.dot.dns.yandex.net:853")
+        );
+
+        let direct_bare_dot_noport = Settings {
+            direct_upstream: "common.dot.dns.yandex.net".into(),
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(
+            direct_bare_dot_noport.direct_upstream,
+            "tls://common.dot.dns.yandex.net"
+        );
+
+        // Reject invalid / SSRF / multi-byte UTF-8 directUpstream values without panicking.
+        for bad in [
+            "https://127.0.0.1/dns-query",
+            "tls://127.0.0.1:853",
+            "127.0.0.1:18955",
+            "not-an-ip-or-url",
+            "aяндекс.рф",
+        ] {
+            let s = Settings {
+                direct_upstream: bad.into(),
+                ..Settings::fallback()
+            };
+            assert!(
+                s.validate().is_err(),
+                "directUpstream {bad:?} must be rejected"
+            );
+        }
     }
 }

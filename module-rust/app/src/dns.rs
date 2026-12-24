@@ -39,7 +39,7 @@ use self::{
         parse_plain_target, plain, probe_upstream_health, read_frame, test_query, udp_wire,
         write_frame,
     },
-    settings::{BLOCKLIST_LIMIT, Blocklist, asset},
+    settings::{BLOCKLIST_LIMIT, Blocklist, asset, parse_direct_upstream},
 };
 use crate::{
     config::ExtraLanSegment,
@@ -282,6 +282,8 @@ pub struct ProbeInput {
     pub protocol: String,
     pub primary: String,
     pub secondary: String,
+    #[serde(rename = "directUpstream", default)]
+    pub direct_upstream: String,
     #[serde(rename = "viaVpn", default)]
     pub via_vpn: bool,
     #[serde(rename = "fallbackDirect", default)]
@@ -1139,29 +1141,38 @@ impl DnsControl {
         Ok(())
     }
 
-    fn check_not_self_listener(&self, settings: &Settings) -> Result<(), DnsError> {
-        if settings.protocol != "plain" {
-            return Ok(());
+    fn check_not_self_plain_endpoint(&self, endpoint: &str) -> Result<(), DnsError> {
+        let addr = parse_plain_target(endpoint)
+            .map_err(|_| DnsError::new(400, "некорректный адрес DNS-сервера"))?;
+        let ip = addr.ip().to_canonical();
+        let port = addr.port();
+        let matches_listen = self
+            .listen
+            .is_some_and(|listen| listen.port() == port && (listen.ip() == ip || ip.is_loopback()));
+        let matches_lan = self.lan.as_ref().is_some_and(|lan| {
+            lan.listen.port() == port && (lan.listen.ip() == ip || ip.is_loopback())
+        });
+        if matches_listen || matches_lan {
+            return Err(DnsError::new(
+                400,
+                "нельзя указать собственный порт слушателя RouteHub в качестве внешнего DNS",
+            ));
         }
-        for endpoint in [&settings.primary, &settings.secondary] {
-            if endpoint.is_empty() {
-                continue;
+        Ok(())
+    }
+
+    fn check_not_self_listener(&self, settings: &Settings) -> Result<(), DnsError> {
+        if settings.protocol == "plain" {
+            for endpoint in [&settings.primary, &settings.secondary] {
+                if !endpoint.is_empty() {
+                    self.check_not_self_plain_endpoint(endpoint)?;
+                }
             }
-            let addr = parse_plain_target(endpoint)
-                .map_err(|_| DnsError::new(400, "некорректный адрес DNS-сервера"))?;
-            let ip = addr.ip().to_canonical();
-            let port = addr.port();
-            let matches_listen = self.listen.is_some_and(|listen| {
-                listen.port() == port && (listen.ip() == ip || ip.is_loopback())
-            });
-            let matches_lan = self.lan.as_ref().is_some_and(|lan| {
-                lan.listen.port() == port && (lan.listen.ip() == ip || ip.is_loopback())
-            });
-            if matches_listen || matches_lan {
-                return Err(DnsError::new(
-                    400,
-                    "нельзя указать собственный порт слушателя RouteHub в качестве внешнего DNS",
-                ));
+        }
+        if !settings.direct_upstream.is_empty() {
+            let (direct_proto, direct_ep) = parse_direct_upstream(&settings.direct_upstream);
+            if direct_proto == "plain" {
+                self.check_not_self_plain_endpoint(direct_ep)?;
             }
         }
         Ok(())
@@ -1187,6 +1198,7 @@ impl DnsControl {
         let need_upstream_check = next.protocol != current_before.settings.protocol
             || next.primary != current_before.settings.primary
             || next.secondary != current_before.settings.secondary
+            || next.direct_upstream != current_before.settings.direct_upstream
             || next.via_vpn != current_before.settings.via_vpn
             || (next.lan && !was_lan_before);
         let fallback = self.health.as_ref().and_then(|h| h.socks_fallback());
@@ -1324,6 +1336,7 @@ impl DnsControl {
             protocol: input.protocol,
             primary: input.primary,
             secondary: input.secondary,
+            direct_upstream: input.direct_upstream,
             via_vpn: input.via_vpn,
             fallback_direct: input.fallback_direct.unwrap_or(true),
             ..Settings::default()
@@ -1332,16 +1345,65 @@ impl DnsControl {
         .map_err(|error| DnsError::new(400, error.to_string()))?;
         self.check_not_self_listener(&settings)?;
         let primary = self.probe("primary", &settings, &settings.primary);
+        let secondary = async {
+            if settings.secondary.is_empty() {
+                None
+            } else {
+                Some(
+                    self.probe("secondary", &settings, &settings.secondary)
+                        .await,
+                )
+            }
+        };
+        let direct = async {
+            if settings.direct_upstream.is_empty() {
+                None
+            } else {
+                Some(self.probe_direct(&settings.direct_upstream).await)
+            }
+        };
         let listener = self.probe_listener();
         let lan = self.probe_lan();
         let adblock = self.probe_adblock();
-        if settings.secondary.is_empty() {
-            let (p, l, ln, ab) = tokio::join!(primary, listener, lan, adblock);
-            return Ok(vec![p, l, ln, ab]);
+        let (p, s, d, l, ln, ab) = tokio::join!(primary, secondary, direct, listener, lan, adblock);
+        let mut out = vec![p];
+        if let Some(sec) = s {
+            out.push(sec);
         }
-        let secondary = self.probe("secondary", &settings, &settings.secondary);
-        let (p, s, l, ln, ab) = tokio::join!(primary, secondary, listener, lan, adblock);
-        Ok(vec![p, s, l, ln, ab])
+        if let Some(dir) = d {
+            out.push(dir);
+        }
+        out.extend([l, ln, ab]);
+        Ok(out)
+    }
+
+    async fn probe_direct(&self, raw_endpoint: &str) -> Probe {
+        let started = Instant::now();
+        let (protocol, endpoint) = parse_direct_upstream(raw_endpoint);
+        let success = if let Ok(question) = test_query() {
+            timeout(
+                Duration::from_secs(3),
+                self.core.exchange.send(protocol, endpoint, &question),
+            )
+            .await
+            .is_ok_and(|result| result.is_ok_and(|message| has_answer(&message)))
+        } else {
+            false
+        };
+        if success {
+            return Probe {
+                role: "direct",
+                status: "ok",
+                latency_ms: Some(started.elapsed().as_millis() as u64),
+                message: "Прямой DNS-сервер ответил на запрос".into(),
+            };
+        }
+        Probe {
+            role: "direct",
+            status: "failed",
+            latency_ms: None,
+            message: "Нет подтверждённого ответа прямого DNS".into(),
+        }
     }
 
     async fn probe(&self, role: &'static str, settings: &Settings, endpoint: &str) -> Probe {
@@ -2444,6 +2506,48 @@ mod tests {
         assert_eq!(probes[3].role, "adblock");
         assert_eq!(probes[3].status, "ok");
 
+        // Test endpoint with directUpstream includes "direct" probe and apply() populates directStatus.
+        let probes_with_direct = control
+            .test(ProbeInput {
+                protocol: "plain".into(),
+                primary: upstream_addr.to_string(),
+                secondary: String::new(),
+                direct_upstream: upstream_addr.to_string(),
+                ..ProbeInput::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(probes_with_direct.len(), 5);
+        assert_eq!(probes_with_direct[1].role, "direct");
+        assert_eq!(probes_with_direct[1].status, "ok");
+
+        // check_not_self_listener rejects directUpstream pointing to own listener even in DoH mode.
+        let own_listen = control.snapshot().await.listen.unwrap();
+        let self_loop = control
+            .test(ProbeInput {
+                protocol: "doh".into(),
+                primary: "https://dns.quad9.net/dns-query".into(),
+                secondary: String::new(),
+                direct_upstream: own_listen.to_string(),
+                ..ProbeInput::default()
+            })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(self_loop.status, 400);
+
+        let with_direct = Settings {
+            lan: false,
+            lists: vec!["pro".into()],
+            direct_upstream: upstream_addr.to_string(),
+            ..saved.clone()
+        };
+        let after_direct = control.apply(with_direct).await.unwrap();
+        let direct_json = serde_json::to_value(&after_direct).unwrap();
+        assert_eq!(direct_json["directUpstream"], upstream_addr.to_string());
+        assert_eq!(direct_json["directStatus"]["ok"], true);
+        assert_eq!(direct_json["directStatus"]["state"], "ok");
+
         // Disabling adblock removes remaining blocklist file.
         let disable_ab = Settings {
             adblock: false,
@@ -2622,6 +2726,14 @@ mod tests {
         assert!(
             actual_defaults.get("ipv6DnsMode").is_none(),
             "default ipv6DnsMode must be omitted when ipv6Guard=off"
+        );
+        assert!(
+            actual_defaults.get("directUpstream").is_none(),
+            "empty directUpstream must be omitted from GET /api/dns"
+        );
+        assert!(
+            actual_defaults.get("directStatus").is_none(),
+            "directStatus must be omitted when directUpstream is empty"
         );
         for (k, v) in expected_defaults.as_object().unwrap() {
             assert_eq!(

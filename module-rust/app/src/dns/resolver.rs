@@ -36,7 +36,7 @@ use tokio_rustls::{
 
 use super::settings::{
     BOOTSTRAP_HOSTS, Blocklist, Ipv6GuardMode, RewriteMatch, Settings, bootstrap_ip_for_host,
-    canonical_name,
+    canonical_name, parse_direct_upstream,
 };
 use crate::vpn_health::SocksFallback;
 
@@ -504,13 +504,19 @@ async fn socks5_connect(
 
 impl Exchange {
     pub fn new() -> Result<Self> {
-        let http = reqwest::Client::builder()
+        let mut http_builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .pool_idle_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(2)
-            .min_tls_version(reqwest::tls::Version::TLS_1_2)
-            .build()?;
+            .min_tls_version(reqwest::tls::Version::TLS_1_2);
+        for (host, octets) in BOOTSTRAP_HOSTS {
+            http_builder = http_builder.resolve(
+                host,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), 443),
+            );
+        }
+        let http = http_builder.build()?;
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let tls = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
             .with_protocol_versions(&[&version::TLS13, &version::TLS12])?
@@ -701,7 +707,11 @@ impl Exchange {
         let reply = match protocol {
             "dot" => {
                 let (host, port) = parse_dot_target(endpoint)?;
-                let connection = TcpStream::connect((host.as_str(), port)).await?;
+                let connection = if let Some(ip) = bootstrap_ip_for_host(&host) {
+                    TcpStream::connect((ip, port)).await?
+                } else {
+                    TcpStream::connect((host.as_str(), port)).await?
+                };
                 let mut secured = self
                     .tls
                     .connect(ServerName::try_from(host)?, connection)
@@ -900,6 +910,7 @@ struct CacheKey {
     kind: RecordType,
     dnssec: bool,
     checking: bool,
+    direct_split: bool,
 }
 
 struct Entry {
@@ -969,6 +980,7 @@ impl Cache {
                 kind: eviction.kind,
                 dnssec: eviction.dnssec,
                 checking: eviction.checking,
+                direct_split: eviction.direct_split,
             };
             if let Some(removed) = self.entries.remove(&eviction) {
                 self.bytes -= removed.wire.len();
@@ -1026,6 +1038,8 @@ pub struct ResolverStatus {
     pub primary_status: UpstreamStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secondary_status: Option<UpstreamStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct_status: Option<UpstreamStatus>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1086,6 +1100,7 @@ pub(super) struct HealthTracker {
     pub active: ActiveUpstream,
     pub primary: EndpointHealth,
     pub secondary: EndpointHealth,
+    pub direct: EndpointHealth,
 }
 
 impl Default for HealthTracker {
@@ -1094,6 +1109,7 @@ impl Default for HealthTracker {
             active: ActiveUpstream::None,
             primary: EndpointHealth::default(),
             secondary: EndpointHealth::default(),
+            direct: EndpointHealth::default(),
         }
     }
 }
@@ -1125,6 +1141,26 @@ async fn probe_single_upstream(
     }
 }
 
+async fn probe_direct_upstream(
+    exchange: &Exchange,
+    protocol: &str,
+    endpoint: &str,
+    question: &Message,
+) -> Result<u64, String> {
+    let started = Instant::now();
+    match timeout(
+        Duration::from_secs(3),
+        exchange.send(protocol, endpoint, question),
+    )
+    .await
+    {
+        Ok(Ok(message)) if has_answer(&message) => Ok(started.elapsed().as_millis() as u64),
+        Ok(Ok(message)) => Err(format!("ответ {:?}", message.metadata.response_code)),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err("таймаут 3 с".into()),
+    }
+}
+
 pub(super) async fn probe_upstream_health(
     exchange: &Exchange,
     settings: &Settings,
@@ -1139,26 +1175,40 @@ pub(super) async fn probe_upstream_health(
         Ok(ms) => {
             tracker.primary.record_success(ms);
             tracker.active = ActiveUpstream::Primary;
-            return tracker;
         }
         Err(err) => {
             tracker.primary.record_failure(now, err);
+            if !settings.secondary.is_empty() {
+                match probe_single_upstream(
+                    exchange,
+                    settings,
+                    &settings.secondary,
+                    &question,
+                    socks,
+                )
+                .await
+                {
+                    Ok(ms) => {
+                        tracker.secondary.record_success(ms);
+                        tracker.active = ActiveUpstream::Fallback;
+                    }
+                    Err(err) => {
+                        tracker.secondary.record_failure(now, err);
+                        tracker.active = ActiveUpstream::None;
+                    }
+                }
+            } else {
+                tracker.active = ActiveUpstream::None;
+            }
         }
     }
-    if !settings.secondary.is_empty() {
-        match probe_single_upstream(exchange, settings, &settings.secondary, &question, socks).await
-        {
-            Ok(ms) => {
-                tracker.secondary.record_success(ms);
-                tracker.active = ActiveUpstream::Fallback;
-                return tracker;
-            }
-            Err(err) => {
-                tracker.secondary.record_failure(now, err);
-            }
+    if !settings.direct_upstream.is_empty() {
+        let (direct_proto, direct_ep) = parse_direct_upstream(&settings.direct_upstream);
+        match probe_direct_upstream(exchange, direct_proto, direct_ep, &question).await {
+            Ok(ms) => tracker.direct.record_success(ms),
+            Err(err) => tracker.direct.record_failure(Instant::now(), err),
         }
     }
-    tracker.active = ActiveUpstream::None;
     tracker
 }
 
@@ -1338,6 +1388,33 @@ impl Resolver {
         }
     }
 
+    fn should_use_direct_upstream(&self, name: &str, client: Option<IpAddr>) -> bool {
+        if self.settings.direct_upstream.is_empty() || native_name(name) {
+            return false;
+        }
+        let guard = self
+            .live_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(live) = guard.as_ref() else {
+            return false;
+        };
+        let client_ip = match client.map(|ip| ip.to_canonical()) {
+            Some(IpAddr::V4(v4)) => v4.to_string(),
+            _ => String::new(),
+        };
+        let destination = PolicyDestination {
+            host: name.to_owned(),
+            network: "tcp".into(),
+            port: 443,
+            client_ip,
+            ..Default::default()
+        };
+        live.policy
+            .evaluate(&destination)
+            .is_ok_and(|decision| decision.target == "direct")
+    }
+
     fn should_suppress_ipv6(&self, name: &str, client: Option<IpAddr>) -> bool {
         if self.settings.ipv6_guard.is_off() || native_name(name) {
             return false;
@@ -1449,12 +1526,15 @@ impl Resolver {
         let primary_status = health.primary.snapshot(now);
         let secondary_status =
             (!self.settings.secondary.is_empty()).then(|| health.secondary.snapshot(now));
+        let direct_status =
+            (!self.settings.direct_upstream.is_empty()).then(|| health.direct.snapshot(now));
         ResolverStatus {
             active: health.active.as_str(),
             primary_ok: primary_status.ok,
             secondary_ok: secondary_status.as_ref().is_some_and(|s| s.ok),
             primary_status,
             secondary_status,
+            direct_status,
         }
     }
 
@@ -1586,6 +1666,7 @@ impl Resolver {
                 .iter()
                 .any(|(code, _)| *code == EdnsCode::Subnet)
         });
+        let direct_split = self.should_use_direct_upstream(&name, client);
         let use_cache = self.settings.cache && request.metadata.recursion_desired && !has_ecs;
         let key = CacheKey {
             name: name.clone(),
@@ -1595,6 +1676,7 @@ impl Resolver {
                 .as_ref()
                 .is_some_and(|edns| edns.flags().dnssec_ok),
             checking: request.metadata.checking_disabled,
+            direct_split,
         };
         if use_cache
             && let Some(mut answer) =
@@ -1612,8 +1694,107 @@ impl Resolver {
             return answer;
         }
 
-        let has_secondary = !self.settings.secondary.is_empty();
         let now = Instant::now();
+        if direct_split {
+            let direct_in_cooldown = self
+                .health
+                .lock()
+                .expect("DNS health")
+                .direct
+                .in_cooldown(now);
+            if !direct_in_cooldown {
+                let (direct_proto, direct_ep) =
+                    parse_direct_upstream(&self.settings.direct_upstream);
+                let direct_started = Instant::now();
+                let direct_result = timeout(
+                    UPSTREAM_TIMEOUT,
+                    exchange.send(direct_proto, direct_ep, request),
+                )
+                .await;
+                let direct_answer = match direct_result {
+                    Ok(Ok(answer))
+                        if !matches!(
+                            answer.metadata.response_code,
+                            ResponseCode::ServFail | ResponseCode::Refused
+                        ) =>
+                    {
+                        let latency = direct_started.elapsed().as_millis() as u64;
+                        self.health
+                            .lock()
+                            .expect("DNS health")
+                            .direct
+                            .record_success(latency);
+                        Some(answer)
+                    }
+                    Ok(Ok(answer)) => {
+                        let err = format!("ответ {:?}", answer.metadata.response_code);
+                        self.health
+                            .lock()
+                            .expect("DNS health")
+                            .direct
+                            .record_failure(Instant::now(), err);
+                        None
+                    }
+                    Ok(Err(err)) => {
+                        self.health
+                            .lock()
+                            .expect("DNS health")
+                            .direct
+                            .record_failure(Instant::now(), err.to_string());
+                        None
+                    }
+                    Err(_) => {
+                        self.health
+                            .lock()
+                            .expect("DNS health")
+                            .direct
+                            .record_failure(Instant::now(), "таймаут".into());
+                        None
+                    }
+                };
+                if let Some(answer) = direct_answer {
+                    let direct_label = self.settings.direct_upstream.clone();
+                    if !self.excluded(&key.name) && answer.answers.iter().any(|record| {
+                        matches!(&record.data, RData::CNAME(cname) if self.blocked(&canonical_name(&cname.0.to_ascii())))
+                    }) {
+                        self.log_query(
+                            client,
+                            &name,
+                            &qtype,
+                            "blocked",
+                            started,
+                            Some(direct_label),
+                            None,
+                        );
+                        return error_reply(request, ResponseCode::NXDomain);
+                    }
+                    if use_cache {
+                        self.cache
+                            .lock()
+                            .expect("DNS cache")
+                            .insert(key, &answer, Instant::now());
+                    }
+                    let mut reply = answer;
+                    if question.query_type() == RecordType::HTTPS && suppress_v6 {
+                        strip_https_ipv6_hints(&mut reply);
+                    }
+                    self.record_reverse_ips(client, &name, &reply);
+                    let first_ip = first_answer_ip(&reply);
+                    self.log_query(
+                        client,
+                        &name,
+                        &qtype,
+                        "allowed",
+                        started,
+                        Some(direct_label),
+                        first_ip,
+                    );
+                    return reply;
+                }
+            }
+        }
+
+        let has_secondary = !self.settings.secondary.is_empty();
         let skip_primary = {
             let health = self.health.lock().expect("DNS health");
             has_secondary && health.primary.in_cooldown(now) && !health.secondary.in_cooldown(now)
@@ -1707,7 +1888,7 @@ impl Resolver {
                 );
                 return error_reply(request, ResponseCode::NXDomain);
             }
-            if use_cache {
+            if use_cache && !direct_split {
                 self.cache
                     .lock()
                     .expect("DNS cache")
@@ -1803,6 +1984,7 @@ mod tests {
             kind: RecordType::A,
             dnssec: false,
             checking: false,
+            direct_split: false,
         };
         cache.insert(new_key(), &answer, now);
         request.metadata.id = request.metadata.id.wrapping_add(1);
@@ -2894,5 +3076,265 @@ mod tests {
         );
 
         upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_split_routes_direct_domains_over_wan_isolates_cache_and_falls_back_on_failure()
+    {
+        use routehub_policy::{Config as PolicyConfig, Device as PolicyDevice, Options, Rule};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // Direct upstream returns 77.88.8.1 (or ServFail when direct_fail is toggled on).
+        let direct_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_sock.local_addr().unwrap();
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_fail = Arc::new(AtomicBool::new(false));
+        let d_hits = Arc::clone(&direct_hits);
+        let d_fail = Arc::clone(&direct_fail);
+        let direct_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, src)) = direct_sock.recv_from(&mut buf).await {
+                d_hits.fetch_add(1, Ordering::SeqCst);
+                let req = Message::from_vec(&buf[..len]).unwrap();
+                let reply = if d_fail.load(Ordering::SeqCst) {
+                    error_reply(&req, ResponseCode::ServFail)
+                } else {
+                    let mut ans = error_reply(&req, ResponseCode::NoError);
+                    ans.answers.push(Record::from_rdata(
+                        req.queries[0].name().clone(),
+                        60,
+                        RData::A(A(Ipv4Addr::new(77, 88, 8, 1))),
+                    ));
+                    ans
+                };
+                direct_sock
+                    .send_to(&reply.to_vec().unwrap(), src)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        // Primary upstream returns 9.9.9.1.
+        let primary_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_sock.local_addr().unwrap();
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = Arc::clone(&primary_hits);
+        let primary_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, src)) = primary_sock.recv_from(&mut buf).await {
+                p_hits.fetch_add(1, Ordering::SeqCst);
+                let req = Message::from_vec(&buf[..len]).unwrap();
+                let mut ans = error_reply(&req, ResponseCode::NoError);
+                ans.answers.push(Record::from_rdata(
+                    req.queries[0].name().clone(),
+                    60,
+                    RData::A(A(Ipv4Addr::new(9, 9, 9, 1))),
+                ));
+                primary_sock
+                    .send_to(&ans.to_vec().unwrap(), src)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        // Policy:
+        // - ru.example -> direct
+        // - vpn.example -> vpn-1
+        // - zapret.example -> zapret
+        // - Device A (192.168.1.10) -> override default_target=direct (shared.example -> direct)
+        // - Device B (192.168.1.20) -> override default_target=vpn-1  (shared.example -> vpn-1)
+        let mut options = Options {
+            lan: Some("192.168.1.0/24".parse().unwrap()),
+            ..Default::default()
+        };
+        options.targets.insert("vpn-1".into(), "vless".into());
+        let policy = Arc::new(
+            routehub_policy::compile(
+                &PolicyConfig {
+                    default_target: "vpn-1".into(),
+                    rules: vec![
+                        Rule {
+                            name: "RU Direct".into(),
+                            domain: "ru.example".into(),
+                            target: "direct".into(),
+                            ..Default::default()
+                        },
+                        Rule {
+                            name: "VPN Domain".into(),
+                            domain: "vpn.example".into(),
+                            target: "vpn-1".into(),
+                            ..Default::default()
+                        },
+                        Rule {
+                            name: "Zapret Domain".into(),
+                            domain: "zapret.example".into(),
+                            target: "zapret".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    devices: vec![
+                        PolicyDevice {
+                            mac: "aa:bb:cc:dd:ee:01".into(),
+                            addresses: vec!["192.168.1.10".into()],
+                            mode: "override".into(),
+                            default_target: "direct".into(),
+                            ..Default::default()
+                        },
+                        PolicyDevice {
+                            mac: "aa:bb:cc:dd:ee:02".into(),
+                            addresses: vec!["192.168.1.20".into()],
+                            mode: "override".into(),
+                            default_target: "vpn-1".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    named_sets: vec![],
+                },
+                &options,
+            )
+            .unwrap(),
+        );
+
+        let settings = Settings {
+            protocol: "plain".into(),
+            primary: primary_addr.to_string(),
+            secondary: String::new(),
+            cache: true,
+            adblock: false,
+            via_vpn: true,
+            fallback_direct: false,
+            direct_upstream: direct_addr.to_string(),
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+
+        let query_log = Arc::new(Mutex::new(DnsQueryLog::default()));
+        let live_policy = Arc::new(RwLock::new(None));
+        let resolver = Resolver::new(
+            settings,
+            Arc::default(),
+            None,
+            Arc::clone(&query_log),
+            Arc::clone(&live_policy),
+            Arc::default(),
+        );
+        let exchange = Exchange::new().unwrap();
+
+        let make_query = |domain: &str| {
+            let mut req = test_query().unwrap();
+            req.queries[0] = Query::query(Name::from_ascii(domain).unwrap(), RecordType::A);
+            req
+        };
+
+        // 1. Fail-closed when live_policy is None -> never touches direct_upstream!
+        assert!(!resolver.should_use_direct_upstream("ru.example", None));
+        let no_policy_reply = resolver
+            .resolve_for_with_vpn(&exchange, &make_query("ru.example."), None, None, None)
+            .await;
+        assert_eq!(
+            no_policy_reply.metadata.response_code,
+            ResponseCode::ServFail
+        );
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 0);
+
+        // Install live policy.
+        *live_policy.write().unwrap() = Some(LivePolicy {
+            policy_gen: 1,
+            policy,
+        });
+
+        // 2. Direct domain routes strictly to direct_upstream over WAN even when via_vpn=true,
+        //    fallback_direct=false, and socks=None (NEVER uses VPN)!
+        let r_ru = resolver
+            .resolve_for_with_vpn(&exchange, &make_query("ru.example."), None, None, None)
+            .await;
+        assert_eq!(
+            r_ru.answers[0].data,
+            RData::A(A(Ipv4Addr::new(77, 88, 8, 1)))
+        );
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 0);
+        let status = resolver.status();
+        assert!(status.direct_status.as_ref().is_some_and(|s| s.ok));
+        let log_snap = query_log.lock().unwrap().snapshot(false, None, None, 5);
+        assert_eq!(
+            log_snap.entries[0].upstream.as_deref(),
+            Some(direct_addr.to_string().as_str())
+        );
+
+        // 3. VPN and Zapret domains NEVER touch direct_upstream!
+        assert!(!resolver.should_use_direct_upstream("vpn.example", None));
+        assert!(!resolver.should_use_direct_upstream("zapret.example", None));
+        let r_vpn = resolver
+            .resolve_for_with_vpn(&exchange, &make_query("vpn.example."), None, None, None)
+            .await;
+        assert_eq!(r_vpn.metadata.response_code, ResponseCode::ServFail);
+        let r_zapret = resolver
+            .resolve_for_with_vpn(&exchange, &make_query("zapret.example."), None, None, None)
+            .await;
+        assert_eq!(r_zapret.metadata.response_code, ResponseCode::ServFail);
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+
+        // 4. Switch to via_vpn=false to test cache isolation & fallback to primary!
+        let plain_settings = Settings {
+            protocol: "plain".into(),
+            primary: primary_addr.to_string(),
+            secondary: String::new(),
+            cache: true,
+            adblock: false,
+            via_vpn: false,
+            direct_upstream: direct_addr.to_string(),
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+        let resolver2 = Resolver::new(
+            plain_settings,
+            Arc::default(),
+            None,
+            Arc::new(Mutex::new(DnsQueryLog::default())),
+            Arc::clone(&live_policy),
+            Arc::default(),
+        );
+        let dev_a: IpAddr = "192.168.1.10".parse().unwrap(); // direct
+        let dev_b: IpAddr = "192.168.1.20".parse().unwrap(); // vpn-1
+
+        // Device A (direct) caches shared.example under direct_split=true -> 77.88.8.1
+        let ra = resolver2
+            .resolve_for(&exchange, &make_query("shared.example."), Some(dev_a))
+            .await;
+        assert_eq!(ra.answers[0].data, RData::A(A(Ipv4Addr::new(77, 88, 8, 1))));
+        // Device B (vpn) MUST NOT hit Device A's direct_split cache -> gets primary 9.9.9.1!
+        let rb = resolver2
+            .resolve_for(&exchange, &make_query("shared.example."), Some(dev_b))
+            .await;
+        assert_eq!(rb.answers[0].data, RData::A(A(Ipv4Addr::new(9, 9, 9, 1))));
+
+        // 5. Failure on direct_upstream falls back automatically to primary, and after 2 failures
+        //    enters 30s cooldown so the 3rd query skips direct_upstream completely!
+        direct_fail.store(true, Ordering::SeqCst);
+        let hits_before_fail = direct_hits.load(Ordering::SeqCst);
+        for i in 0..2 {
+            let r = resolver2
+                .resolve_for(&exchange, &make_query(&format!("f{i}.ru.example.")), None)
+                .await;
+            assert_eq!(r.answers[0].data, RData::A(A(Ipv4Addr::new(9, 9, 9, 1))));
+        }
+        assert_eq!(direct_hits.load(Ordering::SeqCst), hits_before_fail + 2);
+        let st_cool = resolver2.status();
+        assert_eq!(
+            st_cool.direct_status.as_ref().map(|s| s.state),
+            Some("cooldown")
+        );
+        // 3rd query skips direct_upstream immediately during cooldown
+        let r3 = resolver2
+            .resolve_for(&exchange, &make_query("f2.ru.example."), None)
+            .await;
+        assert_eq!(r3.answers[0].data, RData::A(A(Ipv4Addr::new(9, 9, 9, 1))));
+        assert_eq!(direct_hits.load(Ordering::SeqCst), hits_before_fail + 2);
+
+        direct_task.abort();
+        primary_task.abort();
     }
 }

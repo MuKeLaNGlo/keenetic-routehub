@@ -230,3 +230,27 @@ export function sameDnsEndpoint(protocol: DnsServer['protocol'], left: string, r
   const b = norm(right)
   return Boolean(a && b && a === b)
 }
+
+export function inferDirectUpstreamProtocol(address: string): DnsServer['protocol'] {
+  const value = address.trim()
+  if (/^https:\/\//i.test(value)) return 'doh'
+  if (/^tls:\/\//i.test(value)) return 'dot'
+  if (validDnsAddress('udp', value)) return 'udp'
+  return 'dot'
+}
+
+export function validDirectUpstream(address: string): boolean {
+  const value = address.trim()
+  if (!value) return true
+  if (/^https:\/\//i.test(value)) return validDnsAddress('doh', value)
+  if (/^tls:\/\//i.test(value)) return validDnsAddress('dot', value)
+  return validDnsAddress('udp', value) || validDnsAddress('dot', value)
+}
+
+export function normalizeDirectUpstream(address: string): string {
+  const value = address.trim()
+  if (!value) return ''
+  if (/^https:\/\//i.test(value) || /^tls:\/\//i.test(value)) return value
+  if (validDnsAddress('udp', value)) return value
+  return `tls://${value}`
+}

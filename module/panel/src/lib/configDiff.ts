@@ -85,6 +85,7 @@ const FIELD_LABEL: Record<string, string> = {
   intervalHours: 'интервал',
   primary: 'основной сервер',
   fallback: 'резервный сервер',
+  directUpstream: 'DNS для прямых доменов (РФ)',
   fallbackDirectAllowed: 'прямой резерв',
   cache: 'кэш',
   filteringEnabled: 'DNS-фильтрация',

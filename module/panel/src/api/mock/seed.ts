@@ -50,7 +50,7 @@ export function seedCapabilities(): Capabilities {
   return {
     access: 'write',
     device: { model: 'Keenetic Hopper KN‑3811', name: 'Hopper‑Дом', firmware: 'KeeneticOS 5.0.4', arch: 'aarch64', entware: 'Entware 2026.09' },
-    routehub: { version: '0.1.1', build: 'b1211' },
+    routehub: { version: '0.1.2', build: 'b1212' },
     interception: {
       mode: 'transparent-v4-tcp',
       label: 'Прозрачный перехват IPv4 TCP',
@@ -333,6 +333,7 @@ export function seedConfig(): Config {
         id: 'dns-main', name: 'Домашний DNS', segmentIds: ['Bridge0', 'Bridge1', 'Bridge2'], managed: true,
         primary: { protocol: 'doh', address: 'https://cloudflare-dns.com/dns-query', via: NL_EE },
         fallback: { protocol: 'doh', address: 'https://dns.quad9.net/dns-query', via: DIRECT },
+        directUpstream: 'https://common.dot.dns.yandex.net/dns-query',
         fallbackDirectAllowed: true, cache: true, ipv6Guard: 'vpn-only', blocklists: ['HaGeZi Pro', 'HaGeZi TIF'], exceptions: ['*.sberbank.ru', 'gosuslugi.ru'],
         blockedDomains: ['telemetry.roborock.com', 'ads.smarttv.example'],
         viaVpn: true,
@@ -447,6 +448,8 @@ export function seedRuntime(): Runtime {
       'dns-main': {
         primary: { state: 'ok', method: 'https', medianMs: 31, samples: 3, measuredAt: ago(1) },
         fallback: { state: 'ok', method: 'https', medianMs: 18, samples: 3, measuredAt: ago(1) },
+        direct: { state: 'ok', method: 'https', medianMs: 14, samples: 3, measuredAt: ago(1) },
+        directStatus: { ok: true, state: 'ok', latencyMs: 14, consecutiveFailures: 0 },
         active: 'primary',
         ipv6Guard: 'vpn-only',
         ipv6DnsMode: 'nat6',

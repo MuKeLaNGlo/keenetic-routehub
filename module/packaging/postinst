@@ -9,6 +9,19 @@ if [ -d /opt/etc/routehub/zapret-strategies ]; then
     done
 fi
 
+if [ -f /opt/etc/routehub/zapret.conf ] && [ ! -L /opt/etc/routehub/zapret.conf ]; then
+    if grep -Eq '^[[:space:]]*UDP_VOICE_PORTS=19294:19344,50000:50100[[:space:]]*$' /opt/etc/routehub/zapret.conf 2>/dev/null; then
+        tmp_zconf="/opt/etc/routehub/zapret.conf.migrate.$$"
+        if sed 's/^[[:space:]]*UDP_VOICE_PORTS=19294:19344,50000:50100[[:space:]]*$/UDP_VOICE_PORTS=19294:19344,50000:65535/' /opt/etc/routehub/zapret.conf > "$tmp_zconf" \
+            && chmod 0600 "$tmp_zconf" \
+            && mv -f "$tmp_zconf" /opt/etc/routehub/zapret.conf; then
+            :
+        else
+            rm -f "$tmp_zconf"
+        fi
+    fi
+fi
+
 if [ -x /opt/etc/init.d/S98routehub ] && /opt/etc/init.d/S98routehub status >/dev/null 2>&1; then
     /opt/etc/init.d/S98routehub upgrade || true
 fi

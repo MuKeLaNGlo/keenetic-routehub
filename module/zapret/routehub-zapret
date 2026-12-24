@@ -217,7 +217,11 @@ profile_command() {
                 --filter-udp=443|--filter-udp=19294-19344,50000-50100|\
                 --filter-udp=443,19294-19344,50000-50100|--filter-udp=3478|\
                 --filter-udp=3478,19294-19344,50000-50100|--filter-udp=19294-19344|\
-                --filter-udp=50000-50100)
+                --filter-udp=50000-50100|\
+                --filter-udp=19294-19344,50000-65535|\
+                --filter-udp=443,19294-19344,50000-65535|\
+                --filter-udp=3478,19294-19344,50000-65535|\
+                --filter-udp=50000-65535)
                     service_port=1 ;;
                 --filter-l7=?*)
                     if valid_csv_tokens "${line#--filter-l7=}" "http|tls|quic|stun|discord"; then
@@ -348,10 +352,10 @@ attach_reply_chain() {
     if ! firewall "$tool" -S "$in_chain" >/dev/null 2>&1; then
         firewall "$tool" -N "$in_chain" 2>/dev/null || return 0
     fi
-    if ! firewall "$tool" -C "$in_chain" -p tcp -m multiport --sports 80,443 \
+    if ! firewall "$tool" -C "$in_chain" -p tcp -m multiport --sports 80,443,2053,2083,2087,2096,8443 \
         -m connbytes --connbytes-dir reply --connbytes-mode packets --connbytes "1:$reply_window" \
         -j NFQUEUE --queue-num "$active_queue" --queue-bypass 2>/dev/null; then
-        if ! firewall "$tool" -A "$in_chain" -p tcp -m multiport --sports 80,443 \
+        if ! firewall "$tool" -A "$in_chain" -p tcp -m multiport --sports 80,443,2053,2083,2087,2096,8443 \
             -m connbytes --connbytes-dir reply --connbytes-mode packets --connbytes "1:$reply_window" \
             -j NFQUEUE --queue-num "$active_queue" --queue-bypass 2>/dev/null; then
             detach_reply_chain "$tool" >/dev/null 2>&1 || true
@@ -393,6 +397,7 @@ attach() {
             add_queue_rule "$tool" "$protocol" "$port" || return 1
         done
     done
+    add_queue_rule "$tool" tcp -m multiport --dports 2053,2083,2087,2096,8443 || return 1
     if [ -n "$active_voice_ports" ]; then
         add_queue_rule "$tool" udp -m multiport --dports "$active_voice_ports" || return 1
     fi

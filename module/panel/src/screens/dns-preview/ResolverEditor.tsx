@@ -1,20 +1,58 @@
 import { useId, useMemo, useState } from 'react'
-import { ArrowDownUp, ChevronDown, Pencil, Plus, Trash2 } from 'lucide-react'
-import type { Action, DnsPolicy, DnsServer } from '@/api/contract'
+import { ArrowDownUp, ChevronDown, Globe, Pencil, Plus, Trash2 } from 'lucide-react'
+import type { Action, DnsPolicy, DnsServer, ProbeResult, UpstreamStatus } from '@/api/contract'
 import { isDemo } from '@/api/mode'
 import { ActionChip, ActionPicker } from '@/components/rh/action'
 import { Mono, SimpleSelect } from '@/components/rh/controls'
 import { Panel } from '@/components/rh/layout'
+import { StatusBadge, type Tone } from '@/components/rh/status'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { editableDnsAddress, sameDnsEndpoint, serverHost, validDnsAddress } from '@/lib/dnsAddress'
+import { editableDnsAddress, inferDirectUpstreamProtocol, normalizeDirectUpstream, sameDnsEndpoint, serverHost, validDirectUpstream, validDnsAddress } from '@/lib/dnsAddress'
 import { useDraft } from '@/state/draft'
+import { useRuntime } from '@/state/resource'
 
 type Role = 'primary' | 'fallback'
+type EditTarget = Role | 'direct'
 const slots: { role: Role; title: string }[] = [
   { role: 'primary', title: 'Основной сервер' },
   { role: 'fallback', title: 'Резервный сервер' },
 ]
+
+const DIRECT_PRESETS: { label: string; value: string }[] = [
+  { label: 'Яндекс DoH', value: 'https://common.dot.dns.yandex.net/dns-query' },
+  { label: 'Яндекс DNS (77.88.88.8)', value: '77.88.88.8' },
+  { label: 'Отключить', value: '' },
+]
+
+function directStatusBadge(probe: ProbeResult | null | undefined, status: UpstreamStatus | null | undefined): { tone: Tone; label: string; dashed?: boolean } {
+  const rawMs = typeof status?.latencyMs === 'number' && Number.isFinite(status.latencyMs) ? status.latencyMs : probe?.medianMs
+  const ms = rawMs != null ? Math.round(rawMs) : undefined
+  if (probe?.state === 'probing') {
+    return { tone: 'info', label: 'Проверяется' }
+  }
+  if (
+    status?.state === 'failed'
+    || status?.state === 'timeout'
+    || status?.state === 'unavailable'
+    || status?.state === 'down'
+    || status?.state === 'error'
+    || (status?.ok === false && status.state !== 'cooldown' && status.state !== 'unverified' && status.state !== 'degraded')
+    || probe?.state === 'down'
+  ) {
+    return { tone: 'bad', label: 'Недоступен' }
+  }
+  if (status?.state === 'cooldown') {
+    return { tone: 'warn', label: 'Пауза после сбоя' }
+  }
+  if (probe?.state === 'degraded' || status?.state === 'degraded' || status?.state === 'unverified') {
+    return { tone: 'warn', label: ms != null ? `С перебоями · ${ms} мс` : 'С перебоями' }
+  }
+  if (status?.ok === true || probe?.state === 'ok') {
+    return { tone: 'ok', label: ms != null ? `Работает · ${ms} мс` : 'Работает' }
+  }
+  return { tone: 'muted', label: 'Не проверен', dashed: true }
+}
 
 const protocols: Record<DnsServer['protocol'], { label: string; example: string; hint: string }> = {
   doh: { label: 'DoH (HTTPS)', example: 'https://dns.example/dns-query', hint: 'Введите HTTPS-адрес с путём без параметров запроса, например https://dns.example/dns-query.' },
@@ -149,14 +187,110 @@ function ResolverForm({ server, otherAddress, defaultVia, title, disabled, savin
   )
 }
 
+function DirectUpstreamForm({
+  currentValue,
+  disabled,
+  saving,
+  onCancel,
+  onSave,
+}: {
+  currentValue: string
+  disabled: boolean
+  saving: boolean
+  onCancel: () => void
+  onSave: (value: string) => void
+}) {
+  const id = useId()
+  const [value, setValue] = useState(currentValue)
+  const [invalid, setInvalid] = useState(false)
+
+  const trimmed = value.trim()
+  const unchanged = trimmed === currentValue
+
+  return (
+    <form
+      aria-label="DNS для прямых доменов (РФ)"
+      className="space-y-3 border-t bg-muted/30 px-3.5 py-3"
+      onSubmit={(event) => {
+        event.preventDefault()
+        if (disabled || saving) return
+        if (!validDirectUpstream(trimmed)) {
+          setInvalid(true)
+          return
+        }
+        onSave(normalizeDirectUpstream(trimmed))
+      }}
+    >
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="mr-1 text-[11.5px] font-medium text-muted-foreground">Быстрый выбор:</span>
+        {DIRECT_PRESETS.map((preset) => {
+          const isActive = currentValue === preset.value
+          return (
+            <Button
+              key={preset.label}
+              type="button"
+              size="sm"
+              variant={isActive ? 'secondary' : 'outline'}
+              className="h-7 px-2.5 text-[12px]"
+              disabled={disabled || saving || isActive}
+              onClick={() => {
+                setInvalid(false)
+                setValue(preset.value)
+                onSave(preset.value)
+              }}
+            >
+              {preset.label}
+            </Button>
+          )
+        })}
+      </div>
+
+      <label className="block space-y-1 text-xs font-medium">
+        <span className="block">Свой DNS-сервер (DoH, DoT или IPv4/IPv6)</span>
+        <Input
+          className="h-9 bg-card font-mono text-[12.5px]"
+          value={value}
+          disabled={disabled || saving}
+          autoComplete="off"
+          spellCheck={false}
+          placeholder="https://common.dot.dns.yandex.net/dns-query или 77.88.88.8"
+          aria-invalid={invalid || undefined}
+          aria-describedby={`${id}-hint`}
+          onChange={(event) => {
+            setValue(event.target.value)
+            setInvalid(false)
+          }}
+        />
+        <span id={`${id}-hint`} className={invalid ? 'block font-normal text-bad' : 'block font-normal text-muted-foreground'}>
+          {invalid
+            ? 'Укажите DoH URL (https://…), DoT (host:853) или IP-адрес (например 77.88.88.8). Оставьте пустым для отключения.'
+            : 'Оставьте поле пустым и нажмите «Сохранить», чтобы отключить раздельный DNS.'}
+        </span>
+      </label>
+
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button type="button" variant="ghost" size="sm" disabled={saving} onClick={onCancel}>Отмена</Button>
+        <Button type="submit" size="sm" disabled={disabled || saving || unchanged}>
+          {saving ? 'Сохраняем…' : 'Сохранить'}
+        </Button>
+      </div>
+    </form>
+  )
+}
+
 export function ResolverEditor({ policy, uplinkId, disabled }: { policy: DnsPolicy; uplinkId?: string; disabled: boolean }) {
-  const [editing, setEditing] = useState<Role | null>(null)
+  const [editing, setEditing] = useState<EditTarget | null>(null)
   const [saving, setSaving] = useState(false)
   const { edit } = useDraft()
+  const runtime = useRuntime()
   const via = useMemo<Action>(
     () => (uplinkId ? { kind: 'direct', uplinkId } : policy.primary.via),
     [uplinkId, policy.primary.via],
   )
+  const currentDirect = policy.directUpstream?.trim() ?? ''
+  const dnsRt = runtime.data?.dns[policy.id]
+  const directBadge = currentDirect ? directStatusBadge(dnsRt?.direct, dnsRt?.directStatus) : null
+  const directProtoLabel = currentDirect ? protocols[inferDirectUpstreamProtocol(currentDirect)].label : null
 
   async function mutate(label: string, update: (target: DnsPolicy) => void) {
     if (disabled || saving) return false
@@ -272,6 +406,93 @@ export function ResolverEditor({ policy, uplinkId, disabled }: { policy: DnsPoli
           )
         })}
       </ol>
+
+      <div className="border-t border-border">
+        <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1 px-3.5 py-3">
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <span aria-hidden="true" className="grid size-6 shrink-0 place-items-center rounded-md bg-muted text-muted-foreground">
+              <Globe className="size-3.5" />
+            </span>
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <h4 className="text-xs font-semibold">DNS для прямых доменов (РФ)</h4>
+                {directProtoLabel && (
+                  <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">{directProtoLabel}</span>
+                )}
+                {directBadge && (
+                  <StatusBadge tone={directBadge.tone} dashed={directBadge.dashed}>
+                    {directBadge.label}
+                  </StatusBadge>
+                )}
+              </div>
+              <p className="text-[11.5px] leading-snug text-muted-foreground">
+                Используется только для доменов, идущих напрямую (Авито, Ozon, банки), чтобы российские CDN выдавали ближайшие серверы. VPN-домены сюда не попадают.
+              </p>
+              {currentDirect ? (
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5" title={currentDirect}>
+                  <Mono className="text-xs [overflow-wrap:anywhere]">{serverHost(currentDirect)}</Mono>
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground">Отключён (используется основной)</p>
+              )}
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-0.5">
+            <Button
+              type="button"
+              variant="ghost"
+              size={currentDirect ? 'icon-sm' : 'sm'}
+              disabled={disabled || saving || !!editing}
+              aria-label={currentDirect ? 'Изменить DNS для прямых доменов (РФ)' : 'Настроить DNS для прямых доменов (РФ)'}
+              onClick={() => setEditing('direct')}
+            >
+              {currentDirect ? <Pencil aria-hidden="true" /> : <><Plus aria-hidden="true" /> Настроить</>}
+            </Button>
+            {currentDirect && (
+              <Button
+                type="button"
+                size="icon-sm"
+                variant="ghost"
+                aria-label="Отключить DNS для прямых доменов (РФ)"
+                disabled={disabled || saving || !!editing}
+                onClick={() => void mutate('отключён DNS для прямых доменов (РФ)', (target) => {
+                  if ((target.directUpstream?.trim() ?? '') !== currentDirect) {
+                    throw new Error('Настройки DNS изменились. Откройте их заново.')
+                  }
+                  delete target.directUpstream
+                })}
+              >
+                <Trash2 aria-hidden="true" />
+              </Button>
+            )}
+          </div>
+        </div>
+
+        {editing === 'direct' && (
+          <DirectUpstreamForm
+            key={`direct-${currentDirect}`}
+            currentValue={currentDirect}
+            disabled={disabled || saving}
+            saving={saving}
+            onCancel={() => setEditing(null)}
+            onSave={async (next) => {
+              const normalized = next.trim()
+              if (await mutate(
+                normalized ? 'изменён DNS для прямых доменов (РФ)' : 'отключён DNS для прямых доменов (РФ)',
+                (target) => {
+                  if ((target.directUpstream?.trim() ?? '') !== currentDirect) {
+                    throw new Error('Настройки DNS изменились. Откройте их заново.')
+                  }
+                  if (normalized) target.directUpstream = normalized
+                  else delete target.directUpstream
+                },
+              )) {
+                setEditing(null)
+              }
+            }}
+          />
+        )}
+      </div>
     </Panel>
   )
 }
