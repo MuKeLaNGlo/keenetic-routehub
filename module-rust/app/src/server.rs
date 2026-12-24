@@ -1108,7 +1108,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         log,
     } = config;
     let handoff = find_handoff();
-    let capture = allow_lan
+    let mut capture = allow_lan
         .then(|| {
             if handoff.is_some() {
                 crate::lan::Capture::new_handoff(&plan, &helper_dir)
@@ -1117,6 +1117,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
             }
         })
         .transpose()?;
+    let mut boot_lan_warning: Option<String> = None;
     let avoid = [
         plan.panel_port,
         plan.socks_port,
@@ -1364,7 +1365,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                 }
             }
             let xray_config = compiled.write(runtime_dir.path(), &published.geo, None)?;
-            let compiled_digest = xray_config.fingerprint()?;
+            let mut compiled_digest = xray_config.fingerprint()?;
             drop(compiled);
             drop(prepared);
             let (mut managed, mut xray_core_meta) = match core_store::restore(
@@ -1394,7 +1395,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                 repoint_core(&core_link, candidate.path())?;
             }
             drop(reservation);
-            let xray = async {
+            let mut xray = async {
                 xray::check(&core_link, &xray_config).await?;
                 if let Some(candidate) = &managed {
                     let candidate_config = xray::private_copy(&xray_config)?;
@@ -1425,6 +1426,104 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
                 initial_engine(&core_link, xray_config, socks, capture.as_ref(), &version).await
             }
             .await;
+            if let Err(tproxy_err) = &xray
+                && capture.as_ref().is_some_and(|c| c.name() == "tproxy")
+            {
+                let msg = format!(
+                    "Не удалось активировать TPROXY при старте ({tproxy_err}); автоматический откат на redirect-tcp"
+                );
+                if let Some(log) = &log {
+                    let _ = log.append(&msg);
+                }
+                if let Some(prev) = &capture {
+                    let _ = prev.cleanup().await;
+                }
+                if let Ok(fallback_capture) = crate::lan::Capture::for_mode(
+                    &published.plan,
+                    &helper_dir,
+                    "redirect-tcp",
+                    false,
+                ) {
+                    let mut fb_plan =
+                        selected.apply_with_groups(published.plan.clone(), &active_groups);
+                    if let Some(transparent) = fb_plan.transparent.as_mut() {
+                        transparent.mode = "redirect-tcp".to_owned();
+                    }
+                    if let Ok(mut fb_compiled) = xray::compile_runtime(
+                        &fb_plan,
+                        true,
+                        &published.policy,
+                        &awg.ports(),
+                        &published.geo,
+                    ) {
+                        xray::set_access_log(&mut fb_compiled.json, &access_log_path);
+                        let health_ok = health
+                            .as_ref()
+                            .map_or(Ok(()), |h| h.append_config(&mut fb_compiled.json, &fb_plan));
+                        if health_ok.is_ok()
+                            && let Ok(fb_cfg) =
+                                fb_compiled.write(runtime_dir.path(), &published.geo, None)
+                            && let Ok(fb_digest) = fb_cfg.fingerprint()
+                        {
+                            let fb_result = initial_engine(
+                                &core_link,
+                                fb_cfg,
+                                socks,
+                                Some(&fallback_capture),
+                                &version,
+                            )
+                            .await;
+                            if fb_result.is_ok() {
+                                capture = Some(fallback_capture);
+                                compiled_digest = fb_digest;
+                                boot_lan_warning = Some(msg);
+                                xray = fb_result;
+                            } else {
+                                let _ = fallback_capture.cleanup().await;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Err(cap_err) = &xray
+                && capture.is_some()
+            {
+                let msg = format!(
+                    "Не удалось активировать перехват LAN при старте ({cap_err}); панель запущена без перехвата LAN"
+                );
+                if let Some(log) = &log {
+                    let _ = log.append(&msg);
+                }
+                if let Some(prev) = capture.take() {
+                    let _ = prev.cleanup().await;
+                }
+                let nc_plan = selected.apply_with_groups(published.plan.clone(), &active_groups);
+                if let Ok(mut nc_compiled) = xray::compile_runtime(
+                    &nc_plan,
+                    false,
+                    &published.policy,
+                    &awg.ports(),
+                    &published.geo,
+                ) {
+                    xray::set_access_log(&mut nc_compiled.json, &access_log_path);
+                    let health_ok = health
+                        .as_ref()
+                        .map_or(Ok(()), |h| h.append_config(&mut nc_compiled.json, &nc_plan));
+                    if health_ok.is_ok()
+                        && let Ok(nc_cfg) =
+                            nc_compiled.write(runtime_dir.path(), &published.geo, None)
+                        && let Ok(nc_digest) = nc_cfg.fingerprint()
+                    {
+                        let nc_result =
+                            initial_engine(&core_link, nc_cfg, socks, None, &version).await;
+                        if nc_result.is_ok() {
+                            compiled_digest = nc_digest;
+                            boot_lan_warning = Some(msg);
+                            xray = nc_result;
+                        }
+                    }
+                }
+            }
             let xray = match xray {
                 Ok(engine) => engine,
                 Err(err) => {
@@ -1505,10 +1604,10 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         }
     };
     dns.update_policy(published.policy.clone());
-    let mut status = json!({"socks":socks.to_string(),"lan":allow_lan,"zapret":false,"panel":format!("http://{address}"),
+    let mut status = json!({"socks":socks.to_string(),"lan":capture_activated,"zapret":false,"panel":format!("http://{address}"),
         "version":env!("CARGO_PKG_VERSION"),"startedAt":Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos,true),
         "canEdit":auth.can_edit()});
-    if let Some(capture) = capture.as_ref() {
+    if capture_activated && let Some(capture) = capture.as_ref() {
         status["lanMode"] = json!(capture.name());
     }
     let (updates, receiver) = mpsc::channel(4);
@@ -1525,6 +1624,15 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         hit_log_pending,
     ));
     let diagnostics = crate::diagnostics_api::Diagnostics::default();
+    if let Some(warning) = boot_lan_warning {
+        diagnostics.event(
+            "network",
+            "warn",
+            "RouteHub",
+            "Резервный запуск перехвата LAN",
+            &warning,
+        );
+    }
     if catalog_pin_pending {
         diagnostics.event(
             "engine",
@@ -1535,10 +1643,14 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         );
     }
     let storage = crate::storage::StorageState::load(&data_dir);
-    let initial_lan_mode = capture
-        .as_ref()
-        .map(|c| c.name().to_owned())
-        .unwrap_or_default();
+    let initial_lan_mode = if capture_activated {
+        capture
+            .as_ref()
+            .map(|c| c.name().to_owned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let app = Arc::new(App {
         authority: address.to_string(),
         allowed,
@@ -1550,7 +1662,7 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         config_path: config.clone(),
         helper_dir,
         topology,
-        capture_active: allow_lan,
+        capture_active: capture_activated,
         effective_lan_mode: RwLock::new(initial_lan_mode),
         lan_trial_view: RwLock::new(None),
         telemetry: telemetry.clone(),
