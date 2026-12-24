@@ -847,6 +847,44 @@ fn is_live_child(pid: u32) -> bool {
     pid > 1 && unsafe { libc::kill(pid as i32, 0) } == 0
 }
 
+fn non_health_inbounds(config: &Value) -> Option<Vec<&Value>> {
+    Some(
+        config
+            .get("inbounds")?
+            .as_array()?
+            .iter()
+            .filter(|ib| ib.get("tag").and_then(Value::as_str) != Some("routehub-vpn-health"))
+            .collect(),
+    )
+}
+
+fn handoff_xray_inbounds_compatible(
+    adopted_cfg_path: &Path,
+    expected_config: &Value,
+    lan_mode: Option<&str>,
+) -> bool {
+    let Ok(bytes) = std::fs::read(adopted_cfg_path) else {
+        return false;
+    };
+    let Ok(adopted_json) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(adopted_inbounds) = non_health_inbounds(&adopted_json) else {
+        return false;
+    };
+    let Some(expected_inbounds) = non_health_inbounds(expected_config) else {
+        return false;
+    };
+    if lan_mode == Some("tproxy")
+        && !adopted_inbounds
+            .iter()
+            .any(|ib| ib.get("tag").and_then(Value::as_str) == Some("lan-transparent-udp"))
+    {
+        return false;
+    }
+    adopted_inbounds == expected_inbounds
+}
+
 fn read_validated_handoff(path: &Path) -> Option<HandoffState> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path).ok()?;
@@ -1202,11 +1240,13 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
         health.append_config(&mut compiled.json, &prepared)?;
     }
     let mut adopted_result: Option<(xray::Engine, [u8; 32], Option<PathBuf>)> = None;
+    let active_lan_mode = capture.as_ref().map(|c| c.name());
     if let Some(state) = &handoff
         && awg.ports().is_empty()
         && let (Some(xray_pid), Some(cfg_path)) = (state.xray_pid, state.xray_config_path.as_ref())
         && is_live_child(xray_pid)
         && cfg_path.exists()
+        && handoff_xray_inbounds_compatible(cfg_path, &compiled.json, active_lan_mode)
         && let Ok(adopted_cfg) =
             xray::ConfigFile::adopt(cfg_path.clone(), state.xray_assets.clone())
         && let Ok(adopted_digest) = adopted_cfg.fingerprint()
@@ -2383,7 +2423,7 @@ impl Worker {
                 plan,
                 &self.app.helper_dir,
                 mode,
-                check_port && mode == "tproxy",
+                check_port && plan.panel_host == "127.0.0.1",
             )
         }
         #[cfg(not(test))]
@@ -8362,8 +8402,8 @@ mod tests {
 
         let config_path = data_dir.join("config.json");
         let mut live_plan = Plan {
-            panel_host: "127.0.0.1".into(),
-            panel_network: "127.0.0.0/8".into(),
+            panel_host: "192.168.10.1".into(),
+            panel_network: "192.168.10.0/24".into(),
             panel_port: 18952,
             socks_port,
             transparent: Some(crate::config::Transparent {
@@ -8769,6 +8809,77 @@ mod tests {
 
         app.dns.shutdown().await;
         server.abort();
+    }
+
+    #[test]
+    fn handoff_rejects_alpha11_single_inbound_tproxy_config_and_accepts_hybrid_tproxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let alpha11_path = dir.path().join("alpha11.json");
+        let alpha12_path = dir.path().join("alpha12.json");
+
+        // Legacy alpha.11 TPROXY config: single TCP+UDP inbound on 127.0.0.1, no lan-transparent-udp.
+        let alpha11_cfg = json!({
+            "inbounds": [
+                {"tag": "local-socks", "listen": "127.0.0.1", "port": 18388, "protocol": "socks"},
+                {
+                    "tag": "lan-transparent",
+                    "listen": "127.0.0.1",
+                    "port": 18954,
+                    "protocol": "dokodemo-door",
+                    "settings": {"network": "tcp,udp", "followRedirect": true},
+                    "streamSettings": {"sockopt": {"tproxy": "tproxy"}}
+                }
+            ]
+        });
+        std::fs::write(&alpha11_path, serde_json::to_vec(&alpha11_cfg).unwrap()).unwrap();
+
+        // New alpha.12 Hybrid TPROXY expected config (with a freshly picked ephemeral health port).
+        let expected_cfg = json!({
+            "inbounds": [
+                {"tag": "local-socks", "listen": "127.0.0.1", "port": 18388, "protocol": "socks"},
+                {
+                    "tag": "lan-transparent",
+                    "listen": "192.168.10.1",
+                    "port": 18954,
+                    "protocol": "dokodemo-door",
+                    "settings": {"network": "tcp", "followRedirect": true},
+                    "streamSettings": {"sockopt": {"tproxy": "redirect"}}
+                },
+                {
+                    "tag": "lan-transparent-udp",
+                    "listen": "127.0.0.1",
+                    "port": 18954,
+                    "protocol": "dokodemo-door",
+                    "settings": {"network": "udp", "followRedirect": true},
+                    "streamSettings": {"sockopt": {"tproxy": "tproxy"}}
+                },
+                {"tag": "routehub-vpn-health", "listen": "127.0.0.1", "port": 40111, "protocol": "socks"}
+            ]
+        });
+
+        // Upgrading from alpha.11 -> alpha.12 MUST reject adoption so Xray restarts with Hybrid TPROXY inbounds.
+        assert!(!handoff_xray_inbounds_compatible(
+            &alpha11_path,
+            &expected_cfg,
+            Some("tproxy")
+        ));
+
+        // Same-version alpha.12 -> alpha.12 handoff (even with a different ephemeral health port) MUST adopt cleanly.
+        let mut adopted_alpha12 = expected_cfg.clone();
+        adopted_alpha12["inbounds"][3]["port"] = json!(40222);
+        std::fs::write(&alpha12_path, serde_json::to_vec(&adopted_alpha12).unwrap()).unwrap();
+        assert!(handoff_xray_inbounds_compatible(
+            &alpha12_path,
+            &expected_cfg,
+            Some("tproxy")
+        ));
+
+        // Even if expected_cfg somehow matched alpha11_cfg, tproxy mode still rejects any config missing lan-transparent-udp.
+        assert!(!handoff_xray_inbounds_compatible(
+            &alpha11_path,
+            &alpha11_cfg,
+            Some("tproxy")
+        ));
     }
 
     #[tokio::test]

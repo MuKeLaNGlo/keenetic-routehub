@@ -47,9 +47,6 @@ with lock_path.open("w") as lf:
     chain = args[3]
     rule = args[4:]
 
-    if os.environ.get("MOCK_NO_SOCKET_MATCH") == "1" and "socket" in rule:
-        sys.exit(1)
-
     if op == "-S":
         if chain not in table:
             sys.exit(1)
@@ -103,10 +100,26 @@ chmod 0755 "$tmp/bin/iptables"
 
 cat > "$tmp/bin/iptables-save" <<'PY'
 #!/usr/bin/env python3
+import json
 import os
+from pathlib import Path
 import sys
+
 if os.environ.get("MOCK_STEALTHSURF") == "1":
     print(":STEALTHSURF_TEST - [0:0]")
+if os.environ.get("MOCK_REDIRECT_CHAIN") == "1":
+    print(":RH_TCP_REDIRECT - [0:0]")
+
+db = Path(os.environ["MOCK_IPT_DB"])
+if db.exists():
+    tables = json.loads(db.read_text())
+    args = sys.argv[1:]
+    target = args[args.index("-t") + 1] if "-t" in args else None
+    for tname, chains in tables.items():
+        if target and tname != target:
+            continue
+        for cname in chains:
+            print(f":{cname} - [0:0]")
 sys.exit(0)
 PY
 chmod 0755 "$tmp/bin/iptables-save"
@@ -221,7 +234,7 @@ export ROUTEHUB_TPROXY_MODULES="$tmp/mods"
 export ROUTEHUB_TRANSPARENT_PATH="$tmp/bin:/usr/bin:/bin"
 export ROUTEHUB_TRANSPARENT_WATCH_INTERVAL="0.2"
 
-# 1. Probe tests (xt_TPROXY, xt_socket, ipRule including BusyBox rejection)
+# 1. Probe tests (Hybrid TPROXY requires xt_TPROXY + ipRule; xtSocket is reported accurately but optional)
 printf 'DNAT\nTPROXY\n' > "$tmp/proc/net/ip_tables_targets"
 printf 'conntrack\nsocket\n' > "$tmp/proc/net/ip_tables_matches"
 
@@ -230,7 +243,18 @@ python3 - "$probe_ok" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["supported"] is True and d["xtTproxy"] is True and d["xtSocket"] is True and d["ipRule"] is True, d
+assert "TCP REDIRECT + UDP TPROXY" in d["detail"], d
 PY
+
+# Without xt_socket, Hybrid TPROXY MUST still be supported!
+printf 'conntrack\n' > "$tmp/proc/net/ip_tables_matches"
+probe_no_sock=$("$helper" probe)
+python3 - "$probe_no_sock" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["supported"] is True and d["xtTproxy"] is True and d["xtSocket"] is False and d["ipRule"] is True, d
+PY
+printf 'conntrack\nsocket\n' > "$tmp/proc/net/ip_tables_matches"
 
 probe_bb=$(MOCK_IP_BUSYBOX=1 "$helper" probe)
 python3 - "$probe_bb" <<'PY'
@@ -248,7 +272,7 @@ assert d["supported"] is False and d["xtTproxy"] is False and d["xtSocket"] is T
 PY
 printf 'DNAT\nTPROXY\n' > "$tmp/proc/net/ip_tables_targets"
 
-# 2. Fake /proc with spaces in owner comm + xray child owning TCP & UDP sockets
+# 2. Fake /proc with spaces in owner comm + xray child owning sockets
 owner_pid=4242
 xray_pid=4243
 mkdir -p "$tmp/proc/$owner_pid" "$tmp/proc/$xray_pid/fd" "$tmp/proc/$xray_pid/net"
@@ -257,10 +281,11 @@ printf '%s (route hub (v2)) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 11111 0 0\n'
 printf '%s (xray core) S %s 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 22222 0 0\n' "$xray_pid" "$owner_pid" > "$tmp/proc/$xray_pid/stat"
 ln -s 'socket:[90001]' "$tmp/proc/$xray_pid/fd/3"
 ln -s 'socket:[90002]' "$tmp/proc/$xray_pid/fd/4"
+# Start with loopback-only TCP (0100007F) + UDP (0100007F) to verify loopback TCP is REJECTED
 printf '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n' > "$tmp/proc/$xray_pid/net/tcp"
 printf '   0: 0100007F:4A0A 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 90001 1 00000000 100 0 0 10 0\n' >> "$tmp/proc/$xray_pid/net/tcp"
-# Start WITHOUT UDP socket to test that activate rejects TCP-only Xray
 printf '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n' > "$tmp/proc/$xray_pid/net/udp"
+printf '   0: 0100007F:4A0A 00000000:0000 07 00000000:00000000 00:00000000 00000000 0 0 90002 2 00000000 0\n' >> "$tmp/proc/$xray_pid/net/udp"
 
 # 3. Scope rejection for invalid extra segments (non-br*, br0, public/RFC2544 CIDR, glob metachar)
 if ROUTEHUB_EXTRA_SEGMENTS="eth1:192.168.20.0/24:192.168.20.1" "$helper" prepare br0 192.168.10.0/24 18954 "$owner_pid" 2>/dev/null; then
@@ -276,12 +301,15 @@ if ROUTEHUB_EXTRA_SEGMENTS="*:192.168.20.0/24" "$helper" prepare br0 192.168.10.
     echo "FAIL: glob pattern in extra segment should be rejected" >&2; exit 1
 fi
 
-# 4. Competing proxy blocks prepare
+# 4. Competing proxy blocks prepare (redirect-tcp active file, RH_TCP_REDIRECT chain, STEALTHSURF)
 touch "$tmp/run/routehub-redirect-tcp.active"
 if "$helper" prepare br0 192.168.10.0/24 18954 "$owner_pid" 2>/dev/null; then
     echo "FAIL: competing redirect-tcp should block prepare" >&2; exit 1
 fi
 rm -f "$tmp/run/routehub-redirect-tcp.active"
+if MOCK_REDIRECT_CHAIN=1 "$helper" prepare br0 192.168.10.0/24 18954 "$owner_pid" 2>/dev/null; then
+    echo "FAIL: competing RH_TCP_REDIRECT should block prepare" >&2; exit 1
+fi
 if MOCK_STEALTHSURF=1 "$helper" prepare br0 192.168.10.0/24 18954 "$owner_pid" 2>/dev/null; then
     echo "FAIL: competing STEALTHSURF should block prepare" >&2; exit 1
 fi
@@ -308,19 +336,31 @@ flt = tables["filter"]
 assert flt["INPUT"] == [["-j", "RH_TPROXY_IN"]], flt["INPUT"]
 assert flt["RH_TPROXY_IN"] == [
     ["-i", "br0", "-s", "192.168.10.0/24", "-m", "mark", "--mark", "0x52000/0xff000", "-j", "ACCEPT"],
+    ["-i", "br0", "-s", "192.168.10.0/24", "-p", "tcp", "--dport", "18954", "-m", "conntrack", "--ctstate", "DNAT", "--ctdir", "ORIGINAL", "-j", "ACCEPT"],
     ["-i", "br1", "-s", "192.168.20.0/24", "-m", "mark", "--mark", "0x52000/0xff000", "-j", "ACCEPT"],
+    ["-i", "br1", "-s", "192.168.20.0/24", "-p", "tcp", "--dport", "18954", "-m", "conntrack", "--ctstate", "DNAT", "--ctdir", "ORIGINAL", "-j", "ACCEPT"],
+    ["-p", "tcp", "--dport", "18954", "-j", "DROP"],
 ], flt["RH_TPROXY_IN"]
-assert not any("DROP" in r for r in flt["RH_TPROXY_IN"])
+assert not any(r == ["-j", "DROP"] for r in flt["RH_TPROXY_IN"])
+assert "RH_TPROXY_TCP" not in tables["nat"]
 assert "RH_TPROXY" not in tables["mangle"]
 assert "RH_TPROXY_DIVERT" not in tables["mangle"]
 PY
 
-# 6. activate MUST fail when Xray lacks UDP 07 socket
+# 6a. activate MUST reject loopback-only TCP listener (127.0.0.1:18954 = 0100007F:4A0A)
 if "$helper" activate "$xray_pid" 2>/dev/null; then
-    echo "FAIL: activate must require BOTH TCP 0A and UDP 07 sockets" >&2; exit 1
+    echo "FAIL: activate must reject loopback-only TCP listener" >&2; exit 1
 fi
 
-# Now add UDP 07 socket owned by xray_pid and activate
+# 6b. Switch TCP to LAN IP (192.168.10.1:18954 = 010AA8C0:4A0A), remove UDP -> activate MUST fail without UDP 07
+printf '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n' > "$tmp/proc/$xray_pid/net/tcp"
+printf '   0: 010AA8C0:4A0A 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 90001 1 00000000 100 0 0 10 0\n' >> "$tmp/proc/$xray_pid/net/tcp"
+printf '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n' > "$tmp/proc/$xray_pid/net/udp"
+if "$helper" activate "$xray_pid" 2>/dev/null; then
+    echo "FAIL: activate must require BOTH LAN TCP 0A and loopback UDP 07 sockets" >&2; exit 1
+fi
+
+# 6c. Add UDP 07 socket on 127.0.0.1:18954 owned by xray_pid and activate
 printf '   0: 0100007F:4A0A 00000000:0000 07 00000000:00000000 00:00000000 00000000 0 0 90002 2 00000000 0\n' >> "$tmp/proc/$xray_pid/net/udp"
 "$helper" activate "$xray_pid"
 [ "$("$helper" status)" = "active" ]
@@ -328,46 +368,78 @@ printf '   0: 0100007F:4A0A 00000000:0000 07 00000000:00000000 00:00000000 00000
 python3 - "$MOCK_IPT_DB" "$MOCK_CT_LOG" <<'PY'
 import json, sys
 tables = json.loads(open(sys.argv[1]).read())
+n = tables["nat"]
 m = tables["mangle"]
 
-assert m["RH_TPROXY_DIVERT"] == [
-    ["-j", "MARK", "--set-xmark", "0x52000/0xff000"],
-    ["-j", "ACCEPT"],
-], m["RH_TPROXY_DIVERT"]
-assert not any("--set-mark" in r for r in m["RH_TPROXY_DIVERT"])
+# NAT PREROUTING TCP REDIRECT layer
+assert "RH_TPROXY_TCP" in n, n
+tcp = n["RH_TPROXY_TCP"]
+assert ["-m", "addrtype", "--dst-type", "LOCAL", "-j", "RETURN"] in tcp, tcp
+assert ["-d", "192.168.0.0/16", "-j", "RETURN"] in tcp, tcp
+assert ["-m", "mark", "--mark", "0x51000/0xff000", "-j", "RETURN"] in tcp, tcp
+assert ["-m", "mark", "--mark", "0x53000/0xff000", "-j", "RETURN"] in tcp, tcp
+assert ["-p", "tcp", "--dport", "53", "-j", "RETURN"] in tcp, tcp
+assert tcp[-1] == ["-p", "tcp", "-j", "REDIRECT", "--to-ports", "18954"], tcp
 
+nat_pre = n["PREROUTING"]
+assert nat_pre == [
+    ["-i", "br0", "-s", "192.168.10.0/24", "-p", "tcp", "-j", "RH_TPROXY_TCP"],
+    ["-i", "br1", "-s", "192.168.20.0/24", "-p", "tcp", "-j", "RH_TPROXY_TCP"],
+], nat_pre
+
+# MANGLE PREROUTING UDP-only TPROXY layer (NO RH_TPROXY_DIVERT, NO TCP TPROXY!)
+assert "RH_TPROXY_DIVERT" not in m, m
 tp = m["RH_TPROXY"]
 assert ["-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"] in tp, tp
 assert ["-m", "conntrack", "--ctstatus", "DNAT", "-j", "RETURN"] in tp, tp
-tproxy_tcp_idx = tp.index(["-p", "tcp", "-j", "TPROXY", "--tproxy-mark", "0x52000/0xff000", "--on-ip", "127.0.0.1", "--on-port", "18954"])
-assert tp.index(["-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"]) < tproxy_tcp_idx, tp
-assert tp.index(["-m", "conntrack", "--ctstatus", "DNAT", "-j", "RETURN"]) < tproxy_tcp_idx, tp
+tproxy_udp_idx = tp.index(["-p", "udp", "-j", "TPROXY", "--tproxy-mark", "0x52000/0xff000", "--on-ip", "127.0.0.1", "--on-port", "18954"])
+assert tp.index(["-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"]) < tproxy_udp_idx, tp
+assert tp.index(["-m", "conntrack", "--ctstatus", "DNAT", "-j", "RETURN"]) < tproxy_udp_idx, tp
 assert ["-m", "mark", "--mark", "0x51000/0xff000", "-j", "RETURN"] in tp, tp
 assert ["-m", "mark", "--mark", "0x53000/0xff000", "-j", "RETURN"] in tp, tp
 assert ["-p", "udp", "--dport", "53", "-j", "RETURN"] in tp, tp
-assert ["-p", "tcp", "--dport", "53", "-j", "RETURN"] in tp, tp
-assert ["-p", "tcp", "-j", "TPROXY", "--tproxy-mark", "0x52000/0xff000", "--on-ip", "127.0.0.1", "--on-port", "18954"] in tp, tp
-assert ["-p", "udp", "-j", "TPROXY", "--tproxy-mark", "0x52000/0xff000", "--on-ip", "127.0.0.1", "--on-port", "18954"] in tp, tp
+assert not any(r[:2] == ["-p", "tcp"] for r in tp), f"RH_TPROXY must not contain TCP rules: {tp}"
 
 pre = m["PREROUTING"]
-div_idx = [i for i, r in enumerate(pre) if r[-2:] == ["-j", "RH_TPROXY_DIVERT"]]
-tp_idx = [i for i, r in enumerate(pre) if r[-2:] == ["-j", "RH_TPROXY"]]
-assert len(div_idx) == 2 and len(tp_idx) == 2, pre
-assert max(div_idx) < min(tp_idx), pre
+assert pre == [
+    ["-i", "br0", "-s", "192.168.10.0/24", "-p", "udp", "-j", "RH_TPROXY"],
+    ["-i", "br1", "-s", "192.168.20.0/24", "-p", "udp", "-j", "RH_TPROXY"],
+], pre
 
 ct_lines = open(sys.argv[2]).read().strip().splitlines()
 assert "-D -f ipv4 -p udp --orig-src 192.168.10.0/24 --orig-port-dst 443" in ct_lines, ct_lines
 assert "-D -f ipv4 -p udp --orig-src 192.168.20.0/24 --orig-port-dst 443" in ct_lines, ct_lines
 PY
 
-# 7. Simulate NDM wiping all 4 layers -> watch restores them automatically
+# Ensure refresh succeeds when RH_TPROXY_TCP is already active (must NOT self-trigger competing_proxy!)
+# AND cleans up any leftover legacy alpha.11 RH_TPROXY_DIVERT chain/jumps + state file!
+printf '1\n' > "$tmp/run/routehub-transparent.divert"
+python3 - "$MOCK_IPT_DB" <<'PY'
+import json, sys
+t = json.loads(open(sys.argv[1]).read())
+t["mangle"]["RH_TPROXY_DIVERT"] = [["-j", "MARK", "--set-xmark", "0x52000/0xff000"], ["-j", "ACCEPT"]]
+t["mangle"]["PREROUTING"].insert(0, ["-i", "br0", "-s", "192.168.10.0/24", "-p", "tcp", "-m", "socket", "--transparent", "-j", "RH_TPROXY_DIVERT"])
+open(sys.argv[1], "w").write(json.dumps(t))
+PY
+"$helper" refresh
+[ "$("$helper" status)" = "active" ]
+[ ! -e "$tmp/run/routehub-transparent.divert" ]
+python3 - "$MOCK_IPT_DB" <<'PY'
+import json, sys
+t = json.loads(open(sys.argv[1]).read())
+assert "RH_TPROXY_DIVERT" not in t["mangle"], t["mangle"]
+assert not any("RH_TPROXY_DIVERT" in r for r in t["mangle"]["PREROUTING"]), t["mangle"]["PREROUTING"]
+PY
+
+# 7. Simulate NDM wiping all 5 layers -> watch restores them automatically
 python3 - "$MOCK_IPT_DB" "$MOCK_IP_DB" <<'PY'
 import json, sys
 t = json.loads(open(sys.argv[1]).read())
 t["filter"]["INPUT"] = [["-i", "eth0", "-j", "ACCEPT"]]
 t["filter"].pop("RH_TPROXY_IN", None)
+t["nat"]["PREROUTING"] = []
+t["nat"].pop("RH_TPROXY_TCP", None)
 t["mangle"]["PREROUTING"] = []
-t["mangle"].pop("RH_TPROXY_DIVERT", None)
 t["mangle"].pop("RH_TPROXY", None)
 open(sys.argv[1], "w").write(json.dumps(t))
 ip_s = {"rules": [], "routes": {}}
@@ -391,23 +463,25 @@ ip_s = json.loads(open(sys.argv[2]).read())
 assert t["filter"]["INPUT"][0] == ["-j", "RH_TPROXY_IN"], t["filter"]["INPUT"]
 assert {"pref": "98", "fwmark": "0x52000/0xff000", "table": "7354"} in ip_s["rules"]
 assert "local default dev lo scope host" in ip_s["routes"].get("7354", [])
-assert "RH_TPROXY_DIVERT" in t["mangle"] and "RH_TPROXY" in t["mangle"]
+assert "RH_TPROXY_TCP" in t["nat"] and len(t["nat"]["PREROUTING"]) == 2
+assert "RH_TPROXY" in t["mangle"] and len(t["mangle"]["PREROUTING"]) == 2
 PY
 
-# 8. deactivate removes mangle chains and watch does not resurrect while inactive
+# 8. deactivate removes BOTH nat and mangle chains and watch does not resurrect while inactive
 "$helper" deactivate
 sleep 0.5
 [ "$("$helper" status)" = "inactive" ]
 python3 - "$MOCK_IPT_DB" <<'PY'
 import json, sys
 t = json.loads(open(sys.argv[1]).read())
+assert "RH_TPROXY_TCP" not in t["nat"]
+assert t["nat"]["PREROUTING"] == []
 assert "RH_TPROXY" not in t["mangle"]
-assert "RH_TPROXY_DIVERT" not in t["mangle"]
 assert t["mangle"]["PREROUTING"] == []
 assert "RH_TPROXY_IN" in t["filter"]
 PY
 
-# 9. re-activate then stop cleans all 4 layers + state files
+# 9. re-activate then stop cleans all 5 layers + state files
 "$helper" activate "$xray_pid"
 [ "$("$helper" status)" = "active" ]
 "$helper" stop
@@ -419,26 +493,30 @@ python3 - "$MOCK_IPT_DB" "$MOCK_IP_DB" <<'PY'
 import json, sys
 t = json.loads(open(sys.argv[1]).read())
 ip_s = json.loads(open(sys.argv[2]).read())
+assert "RH_TPROXY_TCP" not in t["nat"]
+assert t["nat"]["PREROUTING"] == []
 assert "RH_TPROXY" not in t["mangle"]
-assert "RH_TPROXY_DIVERT" not in t["mangle"]
+assert t["mangle"]["PREROUTING"] == []
 assert "RH_TPROXY_IN" not in t["filter"]
 assert not any(r[-2:] == ["-j", "RH_TPROXY_IN"] for r in t["filter"]["INPUT"])
 assert ip_s["rules"] == [], ip_s
 assert ip_s["routes"].get("7354", []) == [], ip_s
 PY
 
-# 10. Legacy 1-phase start with non-br interface + RFC2544 lab CIDR + no xt_socket match fallback
-MOCK_NO_SOCKET_MATCH=1 "$helper" start lab-lan 198.18.0.2/32 18954 "$owner_pid"
-[ "$(MOCK_NO_SOCKET_MATCH=1 "$helper" status)" = "active" ]
+# 10. Legacy 1-phase start with non-br interface + RFC2544 lab CIDR
+"$helper" start lab-lan 198.18.0.2/32 18954 "$owner_pid"
+[ "$("$helper" status)" = "active" ]
 python3 - "$MOCK_IPT_DB" <<'PY'
 import json, sys
 t = json.loads(open(sys.argv[1]).read())
+assert "RH_TPROXY_TCP" in t["nat"]
+assert t["nat"]["PREROUTING"] == [["-i", "lab-lan", "-s", "198.18.0.2/32", "-p", "tcp", "-j", "RH_TPROXY_TCP"]]
 assert "RH_TPROXY" in t["mangle"]
 assert "RH_TPROXY_DIVERT" not in t["mangle"]
-assert t["mangle"]["PREROUTING"] == [["-i", "lab-lan", "-s", "198.18.0.2/32", "-j", "RH_TPROXY"]]
+assert t["mangle"]["PREROUTING"] == [["-i", "lab-lan", "-s", "198.18.0.2/32", "-p", "udp", "-j", "RH_TPROXY"]]
 PY
-MOCK_NO_SOCKET_MATCH=1 "$helper" stop
+"$helper" stop
 sleep 0.3
 [ ! -e "$tmp/run/routehub-transparent.active" ]
 
-printf '%s\n' 'PASS: routehub-transparent 2-phase TPROXY mock lifecycle verified'
+printf '%s\n' 'PASS: routehub-transparent Hybrid TPROXY (TCP REDIRECT + UDP TPROXY) mock lifecycle verified'

@@ -114,15 +114,13 @@ fn probe_tproxy_proc(checked_at: &str, ip_rule: bool) -> TproxyProbe {
         .is_ok_and(|s| s.lines().any(|l| l.trim() == "TPROXY"));
     let xt_socket = std::fs::read_to_string("/proc/net/ip_tables_matches")
         .is_ok_and(|s| s.lines().any(|l| l.trim() == "socket"));
-    let supported = xt_tproxy && xt_socket && ip_rule;
+    let supported = xt_tproxy && ip_rule;
     let detail = if supported {
-        "Модули ядра xt_TPROXY, xt_socket и ip rule доступны"
-    } else if !xt_tproxy && !xt_socket {
-        "В ядре отсутствуют xt_TPROXY и xt_socket"
+        "Гибридный TPROXY (TCP REDIRECT + UDP TPROXY) готов: xt_TPROXY и ip rule доступны"
+    } else if !xt_tproxy && !ip_rule {
+        "Отсутствуют необходимые компоненты гибридного TPROXY: xt_TPROXY и ip -4 rule"
     } else if !xt_tproxy {
-        "В ядре отсутствует цель xt_TPROXY"
-    } else if !xt_socket {
-        "В ядре отсутствует модуль совпадений xt_socket"
+        "В ядре отсутствует цель xt_TPROXY (требуется для UDP TPROXY)"
     } else {
         "Политика маршрутизации ip -4 rule недоступна"
     };
@@ -367,11 +365,7 @@ impl Capture {
 }
 
 fn check_capture_ports(mode: Mode, listener: &str, port: u16) -> Result<()> {
-    let bind = match mode {
-        Mode::Redirect => listener,
-        Mode::Tproxy => "127.0.0.1",
-    };
-    std::net::TcpListener::bind((bind, port)).context("порт захвата LAN занят")?;
+    std::net::TcpListener::bind((listener, port)).context("порт захвата LAN занят")?;
     if matches!(mode, Mode::Tproxy) {
         std::net::UdpSocket::bind(("127.0.0.1", port)).context("UDP-порт захвата LAN занят")?;
     }
@@ -457,8 +451,25 @@ mod tests {
         assert_eq!(parsed["xtTproxy"], true);
         assert_eq!(parsed["xtSocket"], true);
 
+        // Hybrid TPROXY works without xt_socket (only xt_TPROXY + ip rule are required)
+        std::fs::write(proc_dir.join("ip_tables_targets"), "DNAT\nTPROXY\n").unwrap();
+        std::fs::write(proc_dir.join("ip_tables_matches"), "conntrack\n").unwrap();
+        let out_no_socket = std::process::Command::new("sh")
+            .arg(&script)
+            .arg("probe")
+            .env("ROUTEHUB_TPROXY_PROC", dir.path().join("proc"))
+            .env("ROUTEHUB_TPROXY_MODULES", &empty_mods)
+            .output()
+            .unwrap();
+        assert!(out_no_socket.status.success());
+        let parsed_ns: serde_json::Value = serde_json::from_slice(&out_no_socket.stdout).unwrap();
+        assert_eq!(parsed_ns["supported"], true);
+        assert_eq!(parsed_ns["xtTproxy"], true);
+        assert_eq!(parsed_ns["xtSocket"], false);
+
         // Missing TPROXY
         std::fs::write(proc_dir.join("ip_tables_targets"), "DNAT\n").unwrap();
+        std::fs::write(proc_dir.join("ip_tables_matches"), "conntrack\nsocket\n").unwrap();
         let out_missing = std::process::Command::new("sh")
             .arg(&script)
             .arg("probe")
@@ -551,7 +562,16 @@ mod tests {
     }
 
     #[test]
-    fn tproxy_check_port_detects_occupied_udp_port() {
+    fn tproxy_check_port_detects_occupied_tcp_and_udp_ports() {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = tcp.local_addr().unwrap().port();
+        let tcp_err = check_capture_ports(Mode::Tproxy, "127.0.0.1", tcp_port).unwrap_err();
+        assert!(
+            tcp_err.to_string().contains("порт захвата LAN"),
+            "expected TCP port error, got: {tcp_err}"
+        );
+        drop(tcp);
+
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = udp.local_addr().unwrap().port();
         let err = check_capture_ports(Mode::Tproxy, "127.0.0.1", port).unwrap_err();

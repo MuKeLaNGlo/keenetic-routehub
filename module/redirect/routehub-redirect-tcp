@@ -38,7 +38,9 @@ read_state() {
     extra_segments=
     if [ -s "$extra_state" ]; then
         while IFS=' ' read -r es_if es_src es_dst; do
-            [ -n "${es_if:-}" ] && [ -n "${es_src:-}" ] && [ -n "${es_dst:-}" ] || continue
+            if [ -z "${es_if:-}" ] || [ -z "${es_src:-}" ] || [ -z "${es_dst:-}" ]; then
+                continue
+            fi
             if [ -n "$extra_segments" ]; then
                 extra_segments="$extra_segments;$es_if:$es_src:$es_dst"
             else
@@ -549,8 +551,11 @@ nat_ready() {
 }
 
 competing_proxy() {
-    [ -e "$run/routehub-transparent.active" ] ||
-        (iptables-save -t mangle; iptables-save -t nat) | grep -q '^:STEALTHSURF_'
+    if [ -e "$run/routehub-transparent.active" ]; then
+        return 0
+    fi
+    { iptables-save -t mangle 2>/dev/null || true; iptables-save -t nat 2>/dev/null || true; } |
+        grep -Eq '^:(STEALTHSURF_|RH_TPROXY([[:space:]]|$)|RH_TPROXY_TCP([[:space:]]|$))'
 }
 
 nat_attach_chain() {

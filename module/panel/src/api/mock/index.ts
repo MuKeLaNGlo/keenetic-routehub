@@ -198,23 +198,20 @@ const SYSTEM_UPDATE_ACTIVE_STATES: SystemUpdateState[] = [
 
 function mockSystemCandidate(currentVersion: string, channel: SystemUpdateChannel): SystemUpdateAvailable | null {
   if (channel === 'stable') return null
-  if (currentVersion === '0.1.0-alpha.11') return null
+  if (currentVersion === '0.1.0-alpha.12') return null
   return {
-    version: '0.1.0-alpha.11',
-    tag: 'v0.1.0-alpha.11',
+    version: '0.1.0-alpha.12',
+    tag: 'v0.1.0-alpha.12',
     channel: 'prerelease',
     publishedAt: ago(120),
     notes: [
-      '## Что нового',
-      '- **Группы выходов на главном экране** — отображается активная группа, рабочий профиль и живая задержка без «Не проверен».',
-      '- **Обновления и хранилище** — список изменений перенесён в компактный блок «Что нового», а очистка диска выделена в отдельную вкладку.',
-      '- **Ускорение переключения резервного VPN** — снижена задержка при переходе между AmneziaWG и VLESS.',
-      '- **Снижено потребление RAM** коллектором телеметрии и кэшем DNS.',
-      '- **Улучшена диагностика Zapret 2** и проверка стратегий для YouTube и Discord.',
-      '- **Исправлены подсказки и курсоры** на всех интерактивных элементах панели.',
+      '## Улучшения и исправления',
+      '- **Гибридный TPROXY (`TCP REDIRECT + UDP TPROXY`):** TCP перехватывается через `nat PREROUTING` (`REDIRECT`), а UDP — через `mangle PREROUTING` (`TPROXY`). Исправлена загрузка медиа в Telegram на порту 443 при сохранении Keenetic PPE.',
+      '- **Нативный UDP, QUIC и игры:** Discord Voice, Chrome Remote Desktop (STUN), HTTP/3 QUIC и WebRTC работают нативно через UDP TPROXY без блокировки UDP/443.',
+      '- **Дополнительные сегменты LAN в TPROXY:** дополнительные мосты (`br1`, `br2`, …) обслуживаются по TCP и UDP, а входящие проброшенные порты остаются нетронутыми.',
     ].join('\n'),
-    filename: 'routehub-0.1.0-alpha.11-aarch64-3.10.ipk',
-    url: 'https://github.com/MuKeLaNGlo/keenetic-routehub/releases/download/v0.1.0-alpha.11/routehub-0.1.0-alpha.11-aarch64-3.10.ipk',
+    filename: 'routehub-0.1.0-alpha.12-aarch64-3.10.ipk',
+    url: 'https://github.com/MuKeLaNGlo/keenetic-routehub/releases/download/v0.1.0-alpha.12/routehub-0.1.0-alpha.12-aarch64-3.10.ipk',
     sha256: '4f9c2e8a71b03d5f1c9a0e6b4d2f8a1c3e5b7d9f0a2c4e6b8d0f1a3c5e7b9d01',
     size: 12_845_056,
     binarySha256: '8b1d4f6a9c2e0b3d5f7a9c1e3b5d7f9a0c2e4b6d8f0a1c3e5b7d9f1a3c5e7b9d',
@@ -376,7 +373,7 @@ export class MockRouteHub implements RouteHubApi {
       caps.interception = {
         ...caps.interception,
         mode: 'tproxy',
-        label: 'Полный TPROXY (IPv4 TCP + UDP)',
+        label: 'Гибридный TPROXY (TCP REDIRECT + UDP TPROXY)',
         coverage: {
           ...caps.interception.coverage,
           v4udp: { state: 'verified', note: 'Активен прозрачный перехват UDP (QUIC, Discord, WebRTC) через TPROXY' },
@@ -865,7 +862,7 @@ export class MockRouteHub implements RouteHubApi {
     this.requireWrite()
     const state = this.currentLanMode()
     if (input.mode === 'tproxy' && !state.tproxy.supported) {
-      throw new Error('Ядро роутера не поддерживает TPROXY (проверьте модули xt_TPROXY, xt_socket и ip rule).')
+      throw new Error('Ядро роутера не поддерживает гибридный TPROXY (проверьте xt_TPROXY и ip rule).')
     }
     if (input.mode === state.mode && !state.trial?.pending) {
       return clone(state)
@@ -920,7 +917,7 @@ export class MockRouteHub implements RouteHubApi {
       type: 'apply',
       severity: 'ok',
       object: { kind: 'component', name: 'Режим LAN' },
-      title: `Режим ${state.mode === 'tproxy' ? 'Полный TPROXY (TCP + UDP)' : 'TCP REDIRECT'} подтверждён`,
+      title: `Режим ${state.mode === 'tproxy' ? 'Гибридный TPROXY (TCP + UDP)' : 'TCP REDIRECT'} подтверждён`,
       detail: 'Таймер автоотката отключён, настройки сохранены.',
     })
     this.emit('config')

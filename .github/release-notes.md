@@ -1,10 +1,12 @@
-## RouteHub v0.1.0-alpha.11
+## RouteHub v0.1.0-alpha.12
 
-Исправление работы Full TPROXY с проброшенными портами и локальными сервисами (homelab).
+Гибридный режим TPROXY (`TCP REDIRECT + UDP TPROXY`) для полной совместимости с Keenetic PPE, Telegram на порту 443 и нативного UDP/QUIC.
 
 <!-- panel-notes-start -->
-### Исправлено
-- **Входящие проброшенные порты в режиме Full TPROXY:** добавлено исключение для ответных и DNAT-соединений (`--ctdir REPLY`, `--ctstatus DNAT`) в цепочке `RH_TPROXY`. Теперь внешние подключения к локальным сервисам за роутером (homelab, веб-серверы, reverse proxy) работают без обрывов при включённом Full TPROXY.
+### Улучшения и исправления
+- **Гибридный TPROXY (`TCP REDIRECT + UDP TPROXY`):** TCP-трафик теперь перехватывается через `nat PREROUTING` (`REDIRECT`), а UDP — через `mangle PREROUTING` (`TPROXY`). Это полностью исправляет загрузку медиа в Telegram (MTProto Obfuscated2 на TCP-порту 443) и сохраняет аппаратное ускорение Keenetic PPE без отключения QUIC.
+- **Нативный UDP, QUIC и игры:** Discord Voice, Chrome Remote Desktop (STUN), HTTP/3 QUIC и WebRTC продолжают работать нативно через UDP TPROXY без принудительной блокировки UDP/443.
+- **Дополнительные сегменты LAN в TPROXY:** дополнительные мосты (`br1`, `br2`, …) теперь полноценно обслуживаются по TCP и UDP в гибридном режиме TPROXY, а входящие проброшенные порты (homelab) остаются нетронутыми.
 <!-- panel-notes-end -->
 
 ### Обновление

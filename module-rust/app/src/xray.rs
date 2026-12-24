@@ -281,7 +281,7 @@ fn append_discord_voice_udp_rule(plan: &Plan, lan: bool, rules: &mut Vec<Value>)
     }
     let voice_rule = json!({
         "type": "field",
-        "inboundTag": ["lan-transparent"],
+        "inboundTag": ["lan-transparent-udp"],
         "network": "udp",
         "port": "19294-19344,50000-50100",
         "outboundTag": "zapret",
@@ -368,32 +368,35 @@ fn compile_with_assets(
             .transparent
             .as_ref()
             .context("флаг -allow-lan требует секцию transparent")?;
-        let (listen, network, mode) = if capture.mode == "redirect-tcp" {
-            (plan.panel_host.as_str(), "tcp", "redirect")
-        } else {
-            ("127.0.0.1", "tcp,udp", "tproxy")
-        };
+        // Both redirect-tcp and Hybrid TPROXY use TCP REDIRECT on panel_host + per-segment router_ip.
         inbounds.push(
-            json!({"tag":"lan-transparent","listen":listen,"port":capture.port,
-            "protocol":"dokodemo-door","settings":{"network":network,"followRedirect":true},
-            "streamSettings":{"sockopt":{"tproxy":mode}},
+            json!({"tag":"lan-transparent","listen":plan.panel_host,"port":capture.port,
+            "protocol":"dokodemo-door","settings":{"network":"tcp","followRedirect":true},
+            "streamSettings":{"sockopt":{"tproxy":"redirect"}},
             "sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}),
         );
         lan_inbound_tags.push("lan-transparent".to_owned());
-        // Critic B5: Emit ONE dokodemo-door inbound per enabled extra segment bound strictly
-        // to that segment's router_ip (NEVER 0.0.0.0!). Extra segments are only supported in
-        // redirect-tcp mode; do not emit dead per-segment inbounds in tproxy mode.
-        if capture.mode == "redirect-tcp" {
-            for seg in plan.extra_segments.iter().filter(|s| s.enabled) {
-                let tag = format!("lan-transparent-{}", seg.iface);
-                inbounds.push(
-                    json!({"tag":tag,"listen":seg.router_ip,"port":capture.port,
-                    "protocol":"dokodemo-door","settings":{"network":network,"followRedirect":true},
-                    "streamSettings":{"sockopt":{"tproxy":mode}},
-                    "sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}),
-                );
-                lan_inbound_tags.push(tag);
-            }
+        // Emit ONE TCP REDIRECT dokodemo-door inbound per enabled extra segment bound strictly
+        // to that segment's router_ip (NEVER 0.0.0.0!). Works in both redirect-tcp and Hybrid TPROXY.
+        for seg in plan.extra_segments.iter().filter(|s| s.enabled) {
+            let tag = format!("lan-transparent-{}", seg.iface);
+            inbounds.push(
+                json!({"tag":tag,"listen":seg.router_ip,"port":capture.port,
+                "protocol":"dokodemo-door","settings":{"network":"tcp","followRedirect":true},
+                "streamSettings":{"sockopt":{"tproxy":"redirect"}},
+                "sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}),
+            );
+            lan_inbound_tags.push(tag);
+        }
+        // Hybrid TPROXY additionally captures UDP transparently on 127.0.0.1:port via xt_TPROXY.
+        if capture.mode != "redirect-tcp" {
+            inbounds.push(
+                json!({"tag":"lan-transparent-udp","listen":"127.0.0.1","port":capture.port,
+                "protocol":"dokodemo-door","settings":{"network":"udp","followRedirect":true},
+                "streamSettings":{"sockopt":{"tproxy":"tproxy"}},
+                "sniffing":{"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":true}}),
+            );
+            lan_inbound_tags.push("lan-transparent-udp".to_owned());
         }
     }
     let tproxy_mode = lan
@@ -1232,21 +1235,66 @@ mod tests {
         assert!(!inbounds.iter().any(|i| i["tag"] == "lan-transparent-br3"));
         assert!(!inbounds.iter().any(|i| i["listen"] == "0.0.0.0"));
 
-        // TPROXY mode must NOT emit dead per-segment dokodemo-door inbounds.
+        // Hybrid TPROXY mode emits TCP REDIRECT inbounds on panel_host + enabled extra segments
+        // AND a dedicated UDP TPROXY inbound on 127.0.0.1, all referenced in device-scoped routing rules.
         plan.transparent.as_mut().unwrap().mode = "tproxy".into();
+        plan.devices.push(routehub_policy::Device {
+            mac: "aa:bb:cc:dd:ee:ff".into(),
+            label: "Laptop".into(),
+            addresses: vec!["192.168.1.42".into()],
+            mode: "override".into(),
+            default_target: "direct".into(),
+            ..Default::default()
+        });
+        plan.normalize(&geo).unwrap();
         let tproxy_policy = plan.policy(true, None, &geo).unwrap();
         let tproxy_cfg = compile(&plan, true, &tproxy_policy, &HashMap::new()).unwrap();
         let tproxy_inbounds = tproxy_cfg["inbounds"].as_array().unwrap();
-        assert!(
-            tproxy_inbounds
-                .iter()
-                .any(|i| i["tag"] == "lan-transparent")
-        );
+        let tp_br0 = tproxy_inbounds
+            .iter()
+            .find(|i| i["tag"] == "lan-transparent")
+            .unwrap();
+        assert_eq!(tp_br0["listen"], "192.168.1.1");
+        assert_eq!(tp_br0["settings"]["network"], "tcp");
+        assert_eq!(tp_br0["streamSettings"]["sockopt"]["tproxy"], "redirect");
+
+        let tp_br2 = tproxy_inbounds
+            .iter()
+            .find(|i| i["tag"] == "lan-transparent-br2")
+            .unwrap();
+        assert_eq!(tp_br2["listen"], "192.168.2.1");
+        assert_eq!(tp_br2["settings"]["network"], "tcp");
+        assert_eq!(tp_br2["streamSettings"]["sockopt"]["tproxy"], "redirect");
+
+        let tp_udp = tproxy_inbounds
+            .iter()
+            .find(|i| i["tag"] == "lan-transparent-udp")
+            .unwrap();
+        assert_eq!(tp_udp["listen"], "127.0.0.1");
+        assert_eq!(tp_udp["port"], 18954);
+        assert_eq!(tp_udp["settings"]["network"], "udp");
+        assert_eq!(tp_udp["streamSettings"]["sockopt"]["tproxy"], "tproxy");
+
         assert!(
             !tproxy_inbounds
                 .iter()
-                .any(|i| i["tag"] == "lan-transparent-br2"),
-            "tproxy mode must not emit dead per-segment inbound"
+                .any(|i| i["tag"] == "lan-transparent-br3")
+        );
+        assert!(!tproxy_inbounds.iter().any(|i| i["listen"] == "0.0.0.0"));
+
+        // Verify all 3 Hybrid TPROXY inbound tags are attached to LAN routing rules.
+        let tproxy_rules = tproxy_cfg["routing"]["rules"].as_array().unwrap();
+        assert!(
+            tproxy_rules.iter().any(|r| {
+                r.get("inboundTag")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tags| {
+                        tags.contains(&json!("lan-transparent"))
+                            && tags.contains(&json!("lan-transparent-br2"))
+                            && tags.contains(&json!("lan-transparent-udp"))
+                    })
+            }),
+            "Hybrid TPROXY routing rules must include lan-transparent, lan-transparent-br2, and lan-transparent-udp"
         );
     }
 
@@ -1469,7 +1517,7 @@ mod tests {
                 r["network"] == "udp"
                     && r["port"] == "19294-19344,50000-50100"
                     && r["outboundTag"] == "zapret"
-                    && r["inboundTag"] == json!(["lan-transparent"])
+                    && r["inboundTag"] == json!(["lan-transparent-udp"])
             })
             .expect("discord voice UDP rule must be emitted");
         let user_pos = rules

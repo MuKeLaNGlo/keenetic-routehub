@@ -57,7 +57,7 @@ export function LanModeCard() {
           description: 'Проверьте доступ в интернет и нажмите «Подтвердить TPROXY», иначе роутер откатится автоматически.',
         })
       } else {
-        toast.success(mode === 'tproxy' ? 'Включён режим Полный TPROXY (TCP + UDP)' : 'Включён режим TCP REDIRECT')
+        toast.success(mode === 'tproxy' ? 'Включён гибридный TPROXY (TCP REDIRECT + UDP TPROXY)' : 'Включён режим TCP REDIRECT')
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Не удалось переключить режим перехвата LAN.')
@@ -72,8 +72,8 @@ export function LanModeCard() {
     try {
       const next = await api.confirmLanMode()
       publishLanMode(next)
-      toast.success('Полный TPROXY подтверждён и сохранён', {
-        description: 'Таймер автоотката отключён. Перехват TCP и UDP работает постоянно.',
+      toast.success('Гибридный TPROXY подтверждён и сохранён', {
+        description: 'Таймер автоотката отключён. TCP REDIRECT + UDP TPROXY работают постоянно.',
       })
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Не удалось подтвердить режим TPROXY.')
@@ -149,14 +149,14 @@ export function LanModeCard() {
                 <Radio className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
                 <h2 className="text-[15px] font-semibold">Режим перехвата LAN</h2>
                 <StatusBadge tone={isTproxyActive ? 'ok' : 'info'}>
-                  {isTproxyActive ? 'Полный TPROXY (TCP + UDP)' : 'TCP REDIRECT'}
+                  {isTproxyActive ? 'Гибридный TPROXY (TCP + UDP)' : 'TCP REDIRECT'}
                 </StatusBadge>
                 {!state.captureActive && (
                   <StatusBadge tone="warn" dashed>Перехват приостановлен</StatusBadge>
                 )}
               </div>
               <p className="text-[12.5px] leading-relaxed text-muted-foreground">
-                Выберите, какой трафик домашней сети перехватывать: только TCP-сайты или полный TCP + UDP (QUIC, Discord Voice, WebRTC, игры).
+                Выберите режим перехвата домашней сети: только TCP-сайты или гибридный перехват (TCP REDIRECT + UDP TPROXY) для QUIC, Discord Voice, WebRTC и игр.
               </p>
             </div>
             {api.probeTproxy && (
@@ -286,7 +286,7 @@ export function LanModeCard() {
               </div>
             </article>
 
-            {/* Full TPROXY Card */}
+            {/* Hybrid TPROXY Card */}
             <article
               className={cn(
                 'flex flex-col justify-between gap-3 rounded-xl border p-3.5 transition-colors',
@@ -297,27 +297,27 @@ export function LanModeCard() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Cpu className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-                    <h3 className="text-[14px] font-semibold">Полный TPROXY (TCP + UDP)</h3>
+                    <h3 className="text-[14px] font-semibold">Гибридный TPROXY (TCP + UDP)</h3>
                   </div>
                   {isTproxyActive ? (
                     <StatusBadge tone={trial ? 'warn' : 'ok'}>
                       {trial ? `Проба · ${remaining} с` : 'Активен'}
                     </StatusBadge>
                   ) : (
-                    <span className="text-[11.5px] text-muted-foreground">TCP + UDP</span>
+                    <span className="text-[11.5px] text-muted-foreground">TCP REDIRECT + UDP TPROXY</span>
                   )}
                 </div>
                 <p className="text-[12px] leading-relaxed text-muted-foreground">
-                  TCP + UDP: QUIC, Discord Voice, WebRTC, игры и обычные сайты. При включении действует 60-секундная страховка автоотката.
+                  Гибридный перехват: TCP REDIRECT + UDP TPROXY. Полностью совместим с Keenetic PPE и Telegram MTProto на порту 443, при этом UDP, QUIC, Discord Voice и игры работают нативно через TPROXY. При включении действует 60-секундная страховка автоотката.
                 </p>
                 <div className="flex flex-wrap gap-1.5 pt-0.5">
-                  <StatusBadge tone="ok" icon={<Check className="size-3" />}>TCP-сайты</StatusBadge>
+                  <StatusBadge tone="ok" icon={<Check className="size-3" />}>TCP REDIRECT (PPE + Telegram 443)</StatusBadge>
                   <StatusBadge
                     tone={tproxySupported ? 'ok' : 'warn'}
                     dashed={!tproxySupported}
                     icon={tproxySupported ? <Check className="size-3" /> : <X className="size-3" />}
                   >
-                    UDP: QUIC, Discord Voice, WebRTC, игры
+                    UDP TPROXY: QUIC, Discord Voice, WebRTC, игры
                   </StatusBadge>
                 </div>
               </div>
@@ -328,7 +328,7 @@ export function LanModeCard() {
                     type="button"
                     size="sm"
                     disabled={busy !== null || !tproxySupported}
-                    reason={!tproxySupported ? (state.tproxy.detail || 'Модули ядра xt_TPROXY / xt_socket недоступны') : undefined}
+                    reason={!tproxySupported ? (state.tproxy.detail || 'Модуль ядра xt_TPROXY или ip rule недоступен') : undefined}
                     onClick={() => void handleSwitch('tproxy')}
                   >
                     {busy === 'switch-tproxy' && <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />}
@@ -354,16 +354,16 @@ export function LanModeCard() {
                 xt_TPROXY: {state.tproxy.xtTproxy ? 'готов' : 'нет'}
               </StatusBadge>
               <StatusBadge
-                tone={state.tproxy.xtSocket ? 'ok' : 'bad'}
-                icon={state.tproxy.xtSocket ? <Check className="size-3" /> : <X className="size-3" />}
-              >
-                xt_socket: {state.tproxy.xtSocket ? 'готов' : 'нет'}
-              </StatusBadge>
-              <StatusBadge
                 tone={ipRuleReady ? 'ok' : 'bad'}
                 icon={ipRuleReady ? <Check className="size-3" /> : <X className="size-3" />}
               >
                 ip rule: {ipRuleReady ? 'готов' : 'нет'}
+              </StatusBadge>
+              <StatusBadge
+                tone={state.tproxy.xtSocket ? 'ok' : 'muted'}
+                icon={state.tproxy.xtSocket ? <Check className="size-3" /> : undefined}
+              >
+                xt_socket: {state.tproxy.xtSocket ? 'готов' : 'не требуется'}
               </StatusBadge>
               {isKnownIso(state.tproxy.checkedAt) && (
                 <span className="text-[11.5px] text-muted-foreground">

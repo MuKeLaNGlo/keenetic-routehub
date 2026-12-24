@@ -328,13 +328,12 @@ impl Plan {
                 "transparent требует интерфейс LAN, IPv4 CIDR и отдельный порт"
             );
             match (lan.mode.as_str(), network, panel_net) {
-                ("" | "tproxy", _, _) => {}
-                ("redirect-tcp", Some(n), Some(p))
+                ("" | "tproxy" | "redirect-tcp", Some(n), Some(p))
                     if p.contains(&n.addr())
                         && n.prefix_len() >= p.prefix_len()
                         && lan.port != 53 => {}
-                ("redirect-tcp", _, _) => bail!(
-                    "redirect-tcp требует частный адрес панели, источник в её подсети и порт, отличный от DNS"
+                ("" | "tproxy" | "redirect-tcp", _, _) => bail!(
+                    "прозрачный перехват требует частный адрес панели, источник в её подсети и порт, отличный от DNS"
                 ),
                 _ => bail!("поддерживаются режимы transparent tproxy и redirect-tcp"),
             }
@@ -736,5 +735,26 @@ mod tests {
             })
             .unwrap();
         assert_eq!(decision.target, "direct");
+    }
+
+    #[test]
+    fn tproxy_mode_rejects_loopback_panel_host_and_requires_private_lan() {
+        let mut plan = Plan {
+            panel_host: "127.0.0.1".into(),
+            panel_network: "127.0.0.0/8".into(),
+            transparent: Some(Transparent {
+                interface: "br0".into(),
+                source: "192.168.1.0/24".into(),
+                port: 18954,
+                mode: "tproxy".into(),
+            }),
+            ..Plan::default()
+        };
+        let geo = GeoCache::default();
+        let err = plan.normalize(&geo).unwrap_err();
+        assert!(
+            err.to_string().contains("частный адрес панели"),
+            "expected private panelHost validation error, got: {err}"
+        );
     }
 }

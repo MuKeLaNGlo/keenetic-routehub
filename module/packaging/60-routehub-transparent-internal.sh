@@ -6,7 +6,6 @@ case "${table:-}" in
             [ -x /tmp/routehub-live/helpers/routehub-redirect-tcp ]; then
             exec /tmp/routehub-live/helpers/routehub-redirect-tcp refresh
         fi
-        [ "$table" = filter ] || exit 0
         ;;
     mangle) ;;
     *) exit 0 ;;

@@ -224,7 +224,7 @@ function LanTrialStrip({ lanMode }: { lanMode: LanModeState }) {
     try {
       const next = await api.confirmLanMode()
       publishLanMode(next)
-      toast.success('Полный TPROXY подтверждён и сохранён')
+      toast.success('Гибридный TPROXY подтверждён и сохранён')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Не удалось подтвердить TPROXY.')
     } finally {

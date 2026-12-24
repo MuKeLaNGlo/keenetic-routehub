@@ -461,7 +461,7 @@ pub(super) async fn observe(State(app): State<Arc<App>>, request: Request) -> Re
         }
     }
     let listener = router
-        .filter(|_| app.effective_lan_mode() == "redirect-tcp")
+        .filter(|_| matches!(app.effective_lan_mode().as_str(), "redirect-tcp" | "tproxy"))
         .zip(
             plan.transparent
                 .as_ref()

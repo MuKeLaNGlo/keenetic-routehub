@@ -286,7 +286,7 @@ export function ExtraSegmentsCard() {
                     )}
                   </div>
                   <p className="text-[12px] text-muted-foreground">
-                    Проверка модулей ядра <Mono className="text-[11.5px]">xt_TPROXY</Mono> и <Mono className="text-[11.5px]">xt_socket</Mono>, необходимых для прозрачного перехвата UDP.
+                    Проверка модуля ядра <Mono className="text-[11.5px]">xt_TPROXY</Mono> и <Mono className="text-[11.5px]">ip rule</Mono> для гибридного перехвата (<Mono className="text-[11.5px]">TCP REDIRECT + UDP TPROXY</Mono>).
                   </p>
                 </div>
                 {api.probeTproxy && (
@@ -313,10 +313,16 @@ export function ExtraSegmentsCard() {
                       xt_TPROXY: {tproxy.xtTproxy ? 'готов' : 'отсутствует'}
                     </StatusBadge>
                     <StatusBadge
-                      tone={tproxy.xtSocket ? 'ok' : 'bad'}
-                      icon={tproxy.xtSocket ? <Check className="size-3" /> : <X className="size-3" />}
+                      tone={(tproxy.ipRule ?? tproxy.supported) ? 'ok' : 'bad'}
+                      icon={(tproxy.ipRule ?? tproxy.supported) ? <Check className="size-3" /> : <X className="size-3" />}
                     >
-                      xt_socket: {tproxy.xtSocket ? 'готов' : 'отсутствует'}
+                      ip rule: {(tproxy.ipRule ?? tproxy.supported) ? 'готов' : 'нет'}
+                    </StatusBadge>
+                    <StatusBadge
+                      tone={tproxy.xtSocket ? 'ok' : 'muted'}
+                      icon={tproxy.xtSocket ? <Check className="size-3" /> : undefined}
+                    >
+                      xt_socket: {tproxy.xtSocket ? 'готов' : 'не требуется'}
                     </StatusBadge>
                     {isKnownIso(tproxy.checkedAt) && (
                       <span className="text-[11.5px] text-muted-foreground">
