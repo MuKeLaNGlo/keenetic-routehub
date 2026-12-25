@@ -121,6 +121,7 @@ prepare_runtime() {
             fi
             stage_file "$pr_meta" "$pr_z2_dst/$pr_meta_name" "$pr_meta_mode"
         done
+        prune_stale_dir_files "$pr_z2_src" "$pr_z2_dst"
     else
         rm -rf "$pr_z2_dst"
     fi

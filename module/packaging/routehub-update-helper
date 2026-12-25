@@ -680,6 +680,7 @@ mirror_live_files() {
             done
             if [ -d "$INSTALL_ROOT/lib/routehub/zapret2" ]; then
                 copy_tree_into "$INSTALL_ROOT/lib/routehub" "$LIVE_DIR/helpers" "zapret2" preserve || return 1
+                prune_stale_dir "$INSTALL_ROOT/lib/routehub/zapret2" "$LIVE_DIR/helpers/zapret2"
                 prune_stale_dir "$INSTALL_ROOT/lib/routehub/zapret2/lua" "$LIVE_DIR/helpers/zapret2/lua"
             else
                 rm -rf "$LIVE_DIR/helpers/zapret2"
@@ -716,6 +717,7 @@ install_from_tree() {
     if [ ! -d "$ift_src/lib/routehub/zapret2" ]; then
         rm -rf "$INSTALL_ROOT/lib/routehub/zapret2" "$LIVE_DIR/helpers/zapret2"
     else
+        prune_stale_dir "$ift_src/lib/routehub/zapret2" "$INSTALL_ROOT/lib/routehub/zapret2"
         prune_stale_dir "$ift_src/lib/routehub/zapret2/lua" "$INSTALL_ROOT/lib/routehub/zapret2/lua"
     fi
     copy_tree_into "$ift_src" "$INSTALL_ROOT" "share/routehub" preserve || return 1

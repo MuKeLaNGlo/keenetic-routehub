@@ -36,13 +36,11 @@ fail() {
 
 resolve_default_binary() {
     case "$binary" in
-        ""|"/opt/usr/bin/nfqws2"|"$helper_dir/zapret2/nfqws2"|"/opt/lib/routehub/zapret2/nfqws2")
-            if [ -z "$binary" ] || [ "$binary" = "/opt/usr/bin/nfqws2" ] || [ ! -x "$binary" ]; then
-                if [ -x "$helper_dir/zapret2/bin/nfqws2" ]; then
-                    binary="$helper_dir/zapret2/bin/nfqws2"
-                elif [ -z "$binary" ]; then
-                    binary="/opt/usr/bin/nfqws2"
-                fi
+        ""|"/opt/usr/bin/nfqws2"|"$helper_dir/zapret2/nfqws2"|"/opt/lib/routehub/zapret2/nfqws2"|"/opt/lib/routehub/zapret2/bin/nfqws2"|"/tmp/routehub-live/helpers/zapret2/nfqws2"|"/tmp/routehub-live/helpers/zapret2/bin/nfqws2"|"/storage/routehub/opt/lib/routehub/zapret2/nfqws2")
+            if [ -x "$helper_dir/zapret2/bin/nfqws2" ]; then
+                binary="$helper_dir/zapret2/bin/nfqws2"
+            elif [ -z "$binary" ]; then
+                binary="/opt/usr/bin/nfqws2"
             fi
             ;;
     esac

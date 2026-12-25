@@ -4395,5 +4395,25 @@ mod tests {
             fs::read_to_string(install_root.join(".rollback-prev/service.sh")).unwrap(),
             legacy_service
         );
+
+        // Removing the flat zapret2/nfqws2 from install_root and re-running service.sh prepare
+        // must prune any stale flat live zapret2/nfqws2 while keeping zapret2/bin/nfqws2 intact.
+        fs::remove_file(install_root.join("lib/routehub/zapret2/nfqws2")).unwrap();
+        let prep_prune = tokio::process::Command::new("/bin/sh")
+            .arg(&service_script)
+            .arg("prepare")
+            .env("ROUTEHUB_SERVICE_LOCK", &service_lock)
+            .output()
+            .await
+            .unwrap();
+        assert!(prep_prune.status.success());
+        assert!(
+            !live_dir.join("helpers/zapret2/nfqws2").exists(),
+            "stale flat live zapret2/nfqws2 must be pruned when absent from install_root"
+        );
+        assert!(
+            live_dir.join("helpers/zapret2/bin/nfqws2").is_file(),
+            "bundled zapret2/bin/nfqws2 must remain staged"
+        );
     }
 }

@@ -833,6 +833,18 @@ fn save_custom_index(data_dir: &Path, strategies: &[CustomStrategyMeta]) -> Resu
     Ok(())
 }
 
+fn is_default_or_bundled_nfqws2(path: &Path, helper_dir: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw == "/opt/usr/bin/nfqws2"
+        || raw == "/opt/lib/routehub/zapret2/nfqws2"
+        || raw == "/opt/lib/routehub/zapret2/bin/nfqws2"
+        || raw == "/tmp/routehub-live/helpers/zapret2/nfqws2"
+        || raw == "/tmp/routehub-live/helpers/zapret2/bin/nfqws2"
+        || raw == "/storage/routehub/opt/lib/routehub/zapret2/nfqws2"
+        || path == helper_dir.join("zapret2/nfqws2")
+        || path == helper_dir.join("zapret2/bin/nfqws2")
+}
+
 pub fn resolve_nfqws2_binary(helper_dir: &Path, data_dir: &Path) -> Option<PathBuf> {
     let mut configured: Option<PathBuf> = None;
     if let Ok(conf) = fs::read_to_string(data_dir.join("zapret.conf")) {
@@ -851,7 +863,9 @@ pub fn resolve_nfqws2_binary(helper_dir: &Path, data_dir: &Path) -> Option<PathB
     }
     let bundled = helper_dir.join("zapret2/bin/nfqws2");
     let default_system = PathBuf::from("/opt/usr/bin/nfqws2");
-    let is_custom_override = configured.as_ref().is_some_and(|p| p != &default_system);
+    let is_custom_override = configured
+        .as_ref()
+        .is_some_and(|p| !is_default_or_bundled_nfqws2(p, helper_dir));
     let candidates = if is_custom_override {
         [configured, Some(bundled), Some(default_system)]
     } else {
@@ -1061,11 +1075,7 @@ pub fn read_bundle_meta(helper_dir: &Path, data_dir: &Path) -> ZapretBundleMeta 
 
     let bundled_bin = helper_dir.join("zapret2/bin/nfqws2");
     let resolved = resolve_nfqws2_binary(helper_dir, data_dir);
-    let using_bundled_binary = resolved.as_ref().is_some_and(|p| {
-        *p == bundled_bin
-            || p.starts_with(helper_dir.join("zapret2"))
-            || p.to_string_lossy().contains("/zapret2/bin/nfqws2")
-    });
+    let using_bundled_binary = resolved.as_ref().is_some_and(|p| *p == bundled_bin);
 
     ZapretBundleMeta {
         bundled_version,
@@ -1616,6 +1626,22 @@ mod tests {
         assert_eq!(meta.lua_bundle_version.as_deref(), Some("compat-6"));
         assert_eq!(meta.blob_count, 10);
         assert!(meta.using_bundled_binary);
+
+        // Legacy flat zapret2/nfqws2 coexisting with bundled zapret2/bin/nfqws2 MUST NOT shadow
+        // the upgraded bundled binary when zapret.conf still references the legacy flat path.
+        let legacy_flat_bin = helper_dir.join("zapret2/nfqws2");
+        fs::write(&legacy_flat_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&legacy_flat_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            data_dir.join("zapret.conf"),
+            format!("ENABLED=1\nNFQWS={}\n", legacy_flat_bin.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_nfqws2_binary(&helper_dir, &data_dir).as_deref(),
+            Some(bundled_bin.as_path())
+        );
+        assert!(read_bundle_meta(&helper_dir, &data_dir).using_bundled_binary);
 
         // Explicit custom override pointing to another existing executable MUST take precedence.
         let custom_bin = dir.path().join("custom-nfqws2");

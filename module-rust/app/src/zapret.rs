@@ -2549,4 +2549,73 @@ num   pkts bytes target     prot opt in     out     source               destina
         assert!(link_res.lines.is_empty());
         assert_eq!(link_res.size_bytes, 0);
     }
+
+    #[tokio::test]
+    async fn routehub_zapret_prefers_bundled_bin_nfqws2_over_stale_flat_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper_dir = dir.path().join("helpers");
+        let data_dir = dir.path().join("etc");
+        let bin_dir = helper_dir.join("zapret2/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let src_helper =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../module/zapret/routehub-zapret");
+        let dst_helper = helper_dir.join("routehub-zapret");
+        std::fs::copy(&src_helper, &dst_helper).unwrap();
+        std::fs::set_permissions(&dst_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Stale legacy flat v1.0.8 binary alongside upgraded bundled v1.0.9 binary.
+        let legacy_flat = helper_dir.join("zapret2/nfqws2");
+        std::fs::write(
+            &legacy_flat,
+            "#!/bin/sh\nprintf 'github version v1.0.8 (old) lua_compat_ver 6\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&legacy_flat, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bundled = bin_dir.join("nfqws2");
+        std::fs::write(
+            &bundled,
+            "#!/bin/sh\nprintf 'github version v1.0.9 (new) lua_compat_ver 6\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bundled, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let zapret = Zapret::new(helper_dir.clone(), data_dir.clone());
+
+        // Legacy flat path in zapret.conf must upgrade transparently to bundled zapret2/bin/nfqws2.
+        for conf_nfqws in [
+            legacy_flat.to_string_lossy().into_owned(),
+            "/opt/lib/routehub/zapret2/nfqws2".into(),
+            "/opt/lib/routehub/zapret2/bin/nfqws2".into(),
+            "/opt/usr/bin/nfqws2".into(),
+        ] {
+            std::fs::write(
+                data_dir.join("zapret.conf"),
+                format!("ENABLED=1\nNFQWS={conf_nfqws}\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                zapret.engine_version().await.as_deref(),
+                Some("v1.0.9"),
+                "expected bundled v1.0.9 for NFQWS={conf_nfqws}"
+            );
+        }
+
+        // Explicit custom external override must still be respected.
+        let custom_bin = dir.path().join("custom-nfqws2");
+        std::fs::write(
+            &custom_bin,
+            "#!/bin/sh\nprintf 'github version v1.0.8 (custom) lua_compat_ver 6\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&custom_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            data_dir.join("zapret.conf"),
+            format!("ENABLED=1\nNFQWS={}\n", custom_bin.display()),
+        )
+        .unwrap();
+        assert_eq!(zapret.engine_version().await.as_deref(), Some("v1.0.8"));
+    }
 }

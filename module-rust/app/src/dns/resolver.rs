@@ -51,6 +51,11 @@ const CACHE_LIMIT: usize = 1024;
 const CACHE_BYTES: usize = 512 << 10;
 const REVERSE_IP_CACHE_LIMIT: usize = 1024;
 const REVERSE_IP_CACHE_TTL: Duration = Duration::from_secs(600);
+const IPV4_VPN_CACHE_LIMIT: usize = 1024;
+const IPV4_VPN_CACHE_MAX_TTL: Duration = Duration::from_secs(300);
+const IPV4_VPN_NODATA_TTL: Duration = Duration::from_secs(60);
+const IPV4_VPN_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const DOH_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const QUERY_LOG_LIMIT: usize = 600;
 const BLOCKED_COUNTS_LIMIT: usize = 2000;
 const TOP_BLOCKED_LIMIT: usize = 20;
@@ -398,10 +403,44 @@ fn build_rewrite_reply(request: &Message, question: &Query, ip: IpAddr) -> Messa
 
 type VpnHttpCacheKey = (SocketAddrV4, String, String);
 
+enum DohAttemptError {
+    Retryable(reqwest::Error),
+    Fatal(anyhow::Error),
+}
+
+fn is_retryable_doh_error(err: &reqwest::Error) -> bool {
+    !err.is_timeout() && !err.is_connect() && (err.is_request() || err.is_body())
+}
+
+fn build_doh_client(proxy: Option<reqwest::Proxy>, pooled: bool) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .min_tls_version(reqwest::tls::Version::TLS_1_2);
+    builder = match proxy {
+        Some(proxy) => builder.proxy(proxy),
+        None => builder.no_proxy(),
+    };
+    builder = if pooled {
+        builder
+            .pool_idle_timeout(DOH_POOL_IDLE_TIMEOUT)
+            .pool_max_idle_per_host(2)
+    } else {
+        builder.pool_max_idle_per_host(0)
+    };
+    for (host, octets) in BOOTSTRAP_HOSTS {
+        builder = builder.resolve(
+            host,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), 443),
+        );
+    }
+    Ok(builder.build()?)
+}
+
 pub(super) struct Exchange {
     pub http: reqwest::Client,
+    http_fresh: reqwest::Client,
     tls: TlsConnector,
-    vpn_http: Mutex<Option<(VpnHttpCacheKey, reqwest::Client)>>,
+    vpn_http: Mutex<Option<(VpnHttpCacheKey, reqwest::Client, reqwest::Client)>>,
     last_fallback_warn: Mutex<Option<Instant>>,
 }
 
@@ -504,19 +543,8 @@ async fn socks5_connect(
 
 impl Exchange {
     pub fn new() -> Result<Self> {
-        let mut http_builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .pool_idle_timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(2)
-            .min_tls_version(reqwest::tls::Version::TLS_1_2);
-        for (host, octets) in BOOTSTRAP_HOSTS {
-            http_builder = http_builder.resolve(
-                host,
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), 443),
-            );
-        }
-        let http = http_builder.build()?;
+        let http = build_doh_client(None, true)?;
+        let http_fresh = build_doh_client(None, false)?;
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let tls = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
             .with_protocol_versions(&[&version::TLS13, &version::TLS12])?
@@ -524,79 +552,110 @@ impl Exchange {
             .with_no_client_auth();
         Ok(Self {
             http,
+            http_fresh,
             tls: TlsConnector::from(Arc::new(tls)),
             vpn_http: Mutex::new(None),
             last_fallback_warn: Mutex::new(None),
         })
     }
 
-    fn vpn_http_client(&self, socks: &SocksFallback) -> Result<reqwest::Client> {
+    fn vpn_http_clients(
+        &self,
+        socks: &SocksFallback,
+    ) -> Result<(reqwest::Client, reqwest::Client)> {
         let key = (socks.address, socks.user.clone(), socks.password.clone());
         let mut guard = self
             .vpn_http
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((cached_key, client)) = guard.as_ref()
+        if let Some((cached_key, pooled, fresh)) = guard.as_ref()
             && *cached_key == key
         {
-            return Ok(client.clone());
+            return Ok((pooled.clone(), fresh.clone()));
         }
         let proxy_url = socks.proxy_url()?;
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .proxy(reqwest::Proxy::all(proxy_url)?)
-            .pool_idle_timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(2)
-            .min_tls_version(reqwest::tls::Version::TLS_1_2);
-        for (host, octets) in BOOTSTRAP_HOSTS {
-            builder = builder.resolve(
-                host,
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), 443),
-            );
-        }
-        let client = builder.build()?;
-        *guard = Some((key, client.clone()));
-        Ok(client)
+        let pooled = build_doh_client(Some(reqwest::Proxy::all(proxy_url.clone())?), true)?;
+        let fresh = build_doh_client(Some(reqwest::Proxy::all(proxy_url)?), false)?;
+        *guard = Some((key, pooled.clone(), fresh.clone()));
+        Ok((pooled, fresh))
     }
 
-    async fn send_doh(
-        &self,
+    async fn send_doh_once(
         client: &reqwest::Client,
         endpoint: &str,
-        wire: Vec<u8>,
-    ) -> Result<Message> {
+        wire: &[u8],
+    ) -> std::result::Result<Message, DohAttemptError> {
         let mut response = client
             .post(endpoint)
             .header(reqwest::header::ACCEPT, DNS_MEDIA_TYPE)
             .header(reqwest::header::CONTENT_TYPE, DNS_MEDIA_TYPE)
-            .body(wire)
+            .body(wire.to_vec())
             .send()
-            .await?;
+            .await
+            .map_err(|err| {
+                if is_retryable_doh_error(&err) {
+                    DohAttemptError::Retryable(err)
+                } else {
+                    DohAttemptError::Fatal(err.into())
+                }
+            })?;
         let content = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.split(';').next())
             .is_some_and(|value| value.trim().eq_ignore_ascii_case(DNS_MEDIA_TYPE));
-        ensure!(
-            response.status() == reqwest::StatusCode::OK && content,
-            "сервер DoH не вернул DNS-сообщение"
-        );
-        ensure!(
-            response
-                .content_length()
-                .is_none_or(|size| size <= WIRE_LIMIT as u64),
-            "некорректный размер сообщения DoH"
-        );
-        let mut reply_wire = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                chunk.len() <= WIRE_LIMIT - reply_wire.len(),
+        if response.status() != reqwest::StatusCode::OK || !content {
+            return Err(DohAttemptError::Fatal(anyhow!(
+                "сервер DoH не вернул DNS-сообщение"
+            )));
+        }
+        if !response
+            .content_length()
+            .is_none_or(|size| size <= WIRE_LIMIT as u64)
+        {
+            return Err(DohAttemptError::Fatal(anyhow!(
                 "некорректный размер сообщения DoH"
-            );
+            )));
+        }
+        let mut reply_wire = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            if is_retryable_doh_error(&err) {
+                DohAttemptError::Retryable(err)
+            } else {
+                DohAttemptError::Fatal(err.into())
+            }
+        })? {
+            if chunk.len() > WIRE_LIMIT - reply_wire.len() {
+                return Err(DohAttemptError::Fatal(anyhow!(
+                    "некорректный размер сообщения DoH"
+                )));
+            }
             reply_wire.extend_from_slice(&chunk);
         }
-        Ok(Message::from_vec(&reply_wire)?)
+        Message::from_vec(&reply_wire).map_err(|err| DohAttemptError::Fatal(err.into()))
+    }
+
+    async fn send_doh(
+        &self,
+        pooled: &reqwest::Client,
+        fresh: &reqwest::Client,
+        endpoint: &str,
+        wire: Vec<u8>,
+    ) -> Result<Message> {
+        match Self::send_doh_once(pooled, endpoint, &wire).await {
+            Ok(message) => Ok(message),
+            Err(DohAttemptError::Fatal(err)) => Err(err),
+            Err(DohAttemptError::Retryable(_)) => {
+                // Retry once on a non-pooled client so a closed/stale keep-alive
+                // socket never causes spurious failures or upstream cooldowns.
+                match Self::send_doh_once(fresh, endpoint, &wire).await {
+                    Ok(message) => Ok(message),
+                    Err(DohAttemptError::Retryable(err)) => Err(err.into()),
+                    Err(DohAttemptError::Fatal(err)) => Err(err),
+                }
+            }
+        }
     }
 
     pub async fn send_via_vpn(
@@ -633,8 +692,8 @@ impl Exchange {
                 stream_exchange(&mut secured, &wire).await?
             }
             "doh" => {
-                let client = self.vpn_http_client(socks)?;
-                self.send_doh(&client, endpoint, wire).await?
+                let (pooled, fresh) = self.vpn_http_clients(socks)?;
+                self.send_doh(&pooled, &fresh, endpoint, wire).await?
             }
             _ => return Err(anyhow!("неизвестный протокол DNS")),
         };
@@ -718,7 +777,10 @@ impl Exchange {
                     .await?;
                 stream_exchange(&mut secured, &wire).await?
             }
-            "doh" => self.send_doh(&self.http, endpoint, wire).await?,
+            "doh" => {
+                self.send_doh(&self.http, &self.http_fresh, endpoint, wire)
+                    .await?
+            }
             _ => return Err(anyhow!("неизвестный протокол DNS")),
         };
         checked(question, reply, id, false)
@@ -1316,12 +1378,104 @@ impl ReverseIpCache {
     }
 }
 
+fn is_vpn_target(target: &str) -> bool {
+    !matches!(target, "direct" | "zapret" | "@block" | "")
+}
+
+fn client_ipv4_bucket(client: Option<IpAddr>) -> Option<Ipv4Addr> {
+    match client.map(|ip| ip.to_canonical()) {
+        Some(IpAddr::V4(v4)) => Some(v4),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Ipv4VpnEntry {
+    routes_to_vpn: bool,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct Ipv4VpnCache {
+    policy_gen: u64,
+    entries: HashMap<(String, Option<Ipv4Addr>), Ipv4VpnEntry>,
+}
+
+impl Ipv4VpnCache {
+    fn sync_policy_gen(&mut self, policy_gen: u64) {
+        if self.policy_gen != policy_gen {
+            self.entries.clear();
+            self.policy_gen = policy_gen;
+        }
+    }
+
+    fn get(
+        &mut self,
+        policy_gen: u64,
+        name: &str,
+        client: Option<Ipv4Addr>,
+        now: Instant,
+    ) -> Option<bool> {
+        self.sync_policy_gen(policy_gen);
+        let key = (name.to_owned(), client);
+        if let Some(entry) = self.entries.get(&key) {
+            if now < entry.expires_at {
+                return Some(entry.routes_to_vpn);
+            }
+            self.entries.remove(&key);
+        }
+        None
+    }
+
+    fn remove(&mut self, policy_gen: u64, name: &str, client: Option<Ipv4Addr>) {
+        self.sync_policy_gen(policy_gen);
+        self.entries.remove(&(name.to_owned(), client));
+    }
+
+    fn insert(
+        &mut self,
+        policy_gen: u64,
+        name: &str,
+        client: Option<Ipv4Addr>,
+        routes_to_vpn: bool,
+        ttl: Duration,
+        now: Instant,
+    ) {
+        self.sync_policy_gen(policy_gen);
+        if ttl.is_zero() {
+            return;
+        }
+        let expires_at = now + ttl.min(IPV4_VPN_CACHE_MAX_TTL);
+        let key = (name.to_owned(), client);
+        if !self.entries.contains_key(&key) && self.entries.len() >= IPV4_VPN_CACHE_LIMIT {
+            self.entries.retain(|_, v| now < v.expires_at);
+            if self.entries.len() >= IPV4_VPN_CACHE_LIMIT
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key,
+            Ipv4VpnEntry {
+                routes_to_vpn,
+                expires_at,
+            },
+        );
+    }
+}
+
 pub struct Resolver {
     pub settings: Settings,
     pub blocklist: Arc<Blocklist>,
     pub native: Option<SocketAddr>,
     rewrites: Vec<CompiledRewrite>,
     cache: Mutex<Cache>,
+    ipv4_vpn_cache: Mutex<Ipv4VpnCache>,
     health: Mutex<HealthTracker>,
     query_log: Arc<Mutex<DnsQueryLog>>,
     live_policy: Arc<RwLock<Option<LivePolicy>>>,
@@ -1356,6 +1510,7 @@ impl Resolver {
             native,
             rewrites,
             cache: Mutex::new(Cache::default()),
+            ipv4_vpn_cache: Mutex::new(Ipv4VpnCache::default()),
             health: Mutex::new(HealthTracker::default()),
             query_log,
             live_policy,
@@ -1430,10 +1585,9 @@ impl Resolver {
                 let Some(live) = guard.as_ref() else {
                     return false;
                 };
-                let client_ip = match client {
-                    Some(IpAddr::V4(v4)) => v4.to_string(),
-                    _ => String::new(),
-                };
+                let client_ip = client_ipv4_bucket(client)
+                    .map(|v4| v4.to_string())
+                    .unwrap_or_default();
                 let destination = PolicyDestination {
                     host: name.to_owned(),
                     network: "tcp".into(),
@@ -1441,13 +1595,439 @@ impl Resolver {
                     client_ip,
                     ..Default::default()
                 };
-                live.policy.evaluate(&destination).is_ok_and(|decision| {
-                    !matches!(
-                        decision.target.as_str(),
-                        "direct" | "zapret" | "@block" | ""
-                    )
-                })
+                live.policy
+                    .evaluate(&destination)
+                    .is_ok_and(|decision| is_vpn_target(&decision.target))
             }
+        }
+    }
+
+    fn evaluate_ip_routes_to_vpn(
+        policy: &PolicyPlan,
+        name: Option<&str>,
+        ip: IpAddr,
+        client: Option<IpAddr>,
+    ) -> bool {
+        let ip_str = ip.to_canonical().to_string();
+        let client_ip = client_ipv4_bucket(client)
+            .map(|v4| v4.to_string())
+            .unwrap_or_default();
+        if let Some(host) = name
+            && !host.is_empty()
+        {
+            let destination = PolicyDestination {
+                host: host.to_owned(),
+                target_ip: ip_str.clone(),
+                network: "tcp".into(),
+                port: 443,
+                client_ip: client_ip.clone(),
+                ..Default::default()
+            };
+            if let Ok(decision) = policy.evaluate(&destination) {
+                return is_vpn_target(&decision.target);
+            }
+        }
+        let destination = PolicyDestination {
+            host: ip_str,
+            network: "tcp".into(),
+            port: 443,
+            client_ip,
+            ..Default::default()
+        };
+        policy
+            .evaluate(&destination)
+            .is_ok_and(|decision| is_vpn_target(&decision.target))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn ip_routes_to_vpn(&self, ip: IpAddr, client: Option<IpAddr>) -> bool {
+        let guard = self
+            .live_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(live) = guard.as_ref() else {
+            return false;
+        };
+        Self::evaluate_ip_routes_to_vpn(&live.policy, None, ip, client)
+    }
+
+    fn live_policy_snapshot(&self) -> Option<LivePolicy> {
+        self.live_policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn record_ipv4_vpn_verdict(
+        &self,
+        name: &str,
+        client: Option<IpAddr>,
+        message: &Message,
+    ) -> bool {
+        if self.settings.ipv6_guard != Ipv6GuardMode::VpnOnly || native_name(name) {
+            return false;
+        }
+        if message.metadata.response_code != ResponseCode::NoError {
+            return false;
+        }
+        let Some(live) = self.live_policy_snapshot() else {
+            return false;
+        };
+        let mut min_ttl: Option<u32> = None;
+        let mut any_a = false;
+        let mut routes_to_vpn = false;
+        for record in &message.answers {
+            if let RData::A(addr) = &record.data {
+                any_a = true;
+                min_ttl = Some(min_ttl.map_or(record.ttl, |cur| cur.min(record.ttl)));
+                if !routes_to_vpn
+                    && Self::evaluate_ip_routes_to_vpn(
+                        &live.policy,
+                        Some(name),
+                        IpAddr::V4(addr.0),
+                        client,
+                    )
+                {
+                    routes_to_vpn = true;
+                }
+            }
+        }
+        let ttl = if any_a {
+            let secs = min_ttl.unwrap_or(0);
+            if secs == 0 {
+                self.ipv4_vpn_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(live.policy_gen, name, client_ipv4_bucket(client));
+                return routes_to_vpn;
+            }
+            Duration::from_secs(u64::from(secs)).min(IPV4_VPN_CACHE_MAX_TTL)
+        } else {
+            IPV4_VPN_NODATA_TTL
+        };
+        self.ipv4_vpn_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                live.policy_gen,
+                name,
+                client_ipv4_bucket(client),
+                routes_to_vpn,
+                ttl,
+                Instant::now(),
+            );
+        routes_to_vpn
+    }
+
+    async fn resolve_internal_a_for_ipv6_guard(
+        &self,
+        exchange: &Exchange,
+        question_name: &Name,
+        name: &str,
+        client: Option<IpAddr>,
+        socks: Option<&SocksFallback>,
+        fallback_counter: Option<&AtomicU64>,
+    ) -> Option<Message> {
+        let mut probe_req = Message::new(0, MessageType::Query, OpCode::Query);
+        probe_req.metadata.recursion_desired = true;
+        probe_req
+            .queries
+            .push(Query::query(question_name.clone(), RecordType::A));
+
+        let direct_split = self.should_use_direct_upstream(name, client);
+        let now = Instant::now();
+        let make_key = |split: bool| CacheKey {
+            name: name.to_owned(),
+            kind: RecordType::A,
+            dnssec: false,
+            checking: false,
+            direct_split: split,
+        };
+
+        if self.settings.cache {
+            let mut cache = self.cache.lock().expect("DNS cache");
+            if let Some(hit) = cache.get(&make_key(direct_split), &probe_req, now) {
+                return Some(hit);
+            }
+        }
+
+        let probe_future = async {
+            if direct_split {
+                let direct_in_cooldown = self
+                    .health
+                    .lock()
+                    .expect("DNS health")
+                    .direct
+                    .in_cooldown(now);
+                if !direct_in_cooldown {
+                    let (direct_proto, direct_ep) =
+                        parse_direct_upstream(&self.settings.direct_upstream);
+                    let direct_started = Instant::now();
+                    match exchange.send(direct_proto, direct_ep, &probe_req).await {
+                        Ok(answer)
+                            if !matches!(
+                                answer.metadata.response_code,
+                                ResponseCode::ServFail | ResponseCode::Refused
+                            ) =>
+                        {
+                            let latency = direct_started.elapsed().as_millis() as u64;
+                            self.health
+                                .lock()
+                                .expect("DNS health")
+                                .direct
+                                .record_success(latency);
+                            let cname_blocked = !self.excluded(name)
+                                && answer.answers.iter().any(|record| {
+                                    matches!(
+                                        &record.data,
+                                        RData::CNAME(cname)
+                                            if self.blocked(&canonical_name(&cname.0.to_ascii()))
+                                    )
+                                });
+                            if !cname_blocked {
+                                if self.settings.cache {
+                                    self.cache.lock().expect("DNS cache").insert(
+                                        make_key(true),
+                                        &answer,
+                                        Instant::now(),
+                                    );
+                                }
+                                self.record_reverse_ips(client, name, &answer);
+                                return Some(answer);
+                            }
+                            return None;
+                        }
+                        Ok(answer) => {
+                            let err = format!("ответ {:?}", answer.metadata.response_code);
+                            self.health
+                                .lock()
+                                .expect("DNS health")
+                                .direct
+                                .record_failure(Instant::now(), err);
+                        }
+                        Err(err) => {
+                            self.health
+                                .lock()
+                                .expect("DNS health")
+                                .direct
+                                .record_failure(Instant::now(), err.to_string());
+                        }
+                    }
+                }
+            }
+
+            let has_secondary = !self.settings.secondary.is_empty();
+            let skip_primary = {
+                let health = self.health.lock().expect("DNS health");
+                has_secondary
+                    && health.primary.in_cooldown(now)
+                    && !health.secondary.in_cooldown(now)
+            };
+            let candidates: [(bool, &str); 2] = [
+                (true, &self.settings.primary),
+                (false, &self.settings.secondary),
+            ];
+            for (is_primary, endpoint) in candidates {
+                if endpoint.is_empty() || (is_primary && skip_primary) {
+                    continue;
+                }
+                let upstream_started = Instant::now();
+                match exchange
+                    .send_with_policy(
+                        &self.settings,
+                        endpoint,
+                        &probe_req,
+                        socks,
+                        fallback_counter,
+                    )
+                    .await
+                {
+                    Ok(answer)
+                        if !matches!(
+                            answer.metadata.response_code,
+                            ResponseCode::ServFail | ResponseCode::Refused
+                        ) =>
+                    {
+                        let latency = upstream_started.elapsed().as_millis() as u64;
+                        let mut health = self.health.lock().expect("DNS health");
+                        if is_primary {
+                            health.primary.record_success(latency);
+                            health.active = ActiveUpstream::Primary;
+                        } else {
+                            health.secondary.record_success(latency);
+                            health.active = ActiveUpstream::Fallback;
+                        }
+                        drop(health);
+                        let cname_blocked = !self.excluded(name)
+                            && answer.answers.iter().any(|record| {
+                                matches!(
+                                    &record.data,
+                                    RData::CNAME(cname)
+                                        if self.blocked(&canonical_name(&cname.0.to_ascii()))
+                                )
+                            });
+                        if !cname_blocked {
+                            if self.settings.cache && !direct_split {
+                                self.cache.lock().expect("DNS cache").insert(
+                                    make_key(false),
+                                    &answer,
+                                    Instant::now(),
+                                );
+                            }
+                            self.record_reverse_ips(client, name, &answer);
+                            return Some(answer);
+                        }
+                        return None;
+                    }
+                    Ok(answer) => {
+                        let failure_now = Instant::now();
+                        let err = format!("ответ {:?}", answer.metadata.response_code);
+                        let mut health = self.health.lock().expect("DNS health");
+                        if is_primary {
+                            health.primary.record_failure(failure_now, err);
+                        } else {
+                            health.secondary.record_failure(failure_now, err);
+                        }
+                    }
+                    Err(err) => {
+                        let failure_now = Instant::now();
+                        let mut health = self.health.lock().expect("DNS health");
+                        if is_primary {
+                            health.primary.record_failure(failure_now, err.to_string());
+                        } else {
+                            health
+                                .secondary
+                                .record_failure(failure_now, err.to_string());
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        timeout(IPV4_VPN_PROBE_TIMEOUT, probe_future)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn should_suppress_ipv6_by_cidr(
+        &self,
+        exchange: &Exchange,
+        question: &Query,
+        name: &str,
+        client: Option<IpAddr>,
+        socks: Option<&SocksFallback>,
+        fallback_counter: Option<&AtomicU64>,
+    ) -> bool {
+        if self.settings.ipv6_guard != Ipv6GuardMode::VpnOnly || native_name(name) {
+            return false;
+        }
+        let Some(live) = self.live_policy_snapshot() else {
+            return false;
+        };
+        let bucket = client_ipv4_bucket(client);
+        let now = Instant::now();
+        if let Some(verdict) = self
+            .ipv4_vpn_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(live.policy_gen, name, bucket, now)
+        {
+            return verdict;
+        }
+        let allow_network_probe = question.query_type() == RecordType::AAAA;
+        if !allow_network_probe {
+            if self.settings.cache {
+                let mut probe_req = Message::new(0, MessageType::Query, OpCode::Query);
+                probe_req.metadata.recursion_desired = true;
+                probe_req
+                    .queries
+                    .push(Query::query(question.name().clone(), RecordType::A));
+                let direct_split = self.should_use_direct_upstream(name, client);
+                let cached = {
+                    let mut cache = self.cache.lock().expect("DNS cache");
+                    cache.get(
+                        &CacheKey {
+                            name: name.to_owned(),
+                            kind: RecordType::A,
+                            dnssec: false,
+                            checking: false,
+                            direct_split,
+                        },
+                        &probe_req,
+                        now,
+                    )
+                };
+                if let Some(a_msg) = cached {
+                    return self.record_ipv4_vpn_verdict(name, client, &a_msg);
+                }
+            }
+            return false;
+        }
+        let Some(a_msg) = self
+            .resolve_internal_a_for_ipv6_guard(
+                exchange,
+                question.name(),
+                name,
+                client,
+                socks,
+                fallback_counter,
+            )
+            .await
+        else {
+            return false;
+        };
+        self.record_ipv4_vpn_verdict(name, client, &a_msg)
+    }
+
+    fn maybe_strip_https_ipv6_hints(
+        &self,
+        name: &str,
+        client: Option<IpAddr>,
+        suppress_v6: bool,
+        reply: &mut Message,
+    ) {
+        if suppress_v6 {
+            strip_https_ipv6_hints(reply);
+            return;
+        }
+        if self.settings.ipv6_guard != Ipv6GuardMode::VpnOnly || native_name(name) {
+            return;
+        }
+        let Some(live) = self.live_policy_snapshot() else {
+            return;
+        };
+        let ipv4_hint_routes_to_vpn =
+            reply
+                .answers
+                .iter()
+                .chain(reply.additionals.iter())
+                .any(|record| {
+                    let params = match &record.data {
+                        RData::HTTPS(https) => Some(&https.0.svc_params),
+                        RData::SVCB(svcb) => Some(&svcb.svc_params),
+                        _ => None,
+                    };
+                    params.is_some_and(|svc_params| {
+                        svc_params.iter().any(|(_, val)| {
+                            if let SvcParamValue::Ipv4Hint(hint) = val {
+                                hint.0.iter().any(|a| {
+                                    Self::evaluate_ip_routes_to_vpn(
+                                        &live.policy,
+                                        Some(name),
+                                        IpAddr::V4(a.0),
+                                        client,
+                                    )
+                                })
+                            } else {
+                                false
+                            }
+                        })
+                    })
+                });
+        if ipv4_hint_routes_to_vpn {
+            strip_https_ipv6_hints(reply);
         }
     }
 
@@ -1645,8 +2225,24 @@ impl Resolver {
         // Critic B2 & H2: Evaluate IPv6 guard strictly AFTER match_rewrite, native_name,
         // and blocked, and BEFORE cache lookup for AAAA so per-client policy in vpn-only
         // mode never poisons cache between devices.
-        let suppress_v6 = matches!(question.query_type(), RecordType::AAAA | RecordType::HTTPS)
+        let mut suppress_v6 = matches!(question.query_type(), RecordType::AAAA | RecordType::HTTPS)
             && self.should_suppress_ipv6(&name, client);
+        if !suppress_v6
+            && matches!(question.query_type(), RecordType::AAAA | RecordType::HTTPS)
+            && self.settings.ipv6_guard == Ipv6GuardMode::VpnOnly
+            && !native_name(&name)
+        {
+            suppress_v6 = self
+                .should_suppress_ipv6_by_cidr(
+                    exchange,
+                    question,
+                    &name,
+                    client,
+                    socks,
+                    fallback_counter,
+                )
+                .await;
+        }
         if question.query_type() == RecordType::AAAA && suppress_v6 {
             let reply = build_nodata_reply(request, question);
             self.log_query(
@@ -1685,8 +2281,11 @@ impl Resolver {
                     .expect("DNS cache")
                     .get(&key, request, Instant::now())
         {
-            if question.query_type() == RecordType::HTTPS && suppress_v6 {
-                strip_https_ipv6_hints(&mut answer);
+            if question.query_type() == RecordType::A {
+                self.record_ipv4_vpn_verdict(&name, client, &answer);
+            }
+            if question.query_type() == RecordType::HTTPS {
+                self.maybe_strip_https_ipv6_hints(&name, client, suppress_v6, &mut answer);
             }
             self.record_reverse_ips(client, &name, &answer);
             let first_ip = first_answer_ip(&answer);
@@ -1775,8 +2374,11 @@ impl Resolver {
                             .insert(key, &answer, Instant::now());
                     }
                     let mut reply = answer;
-                    if question.query_type() == RecordType::HTTPS && suppress_v6 {
-                        strip_https_ipv6_hints(&mut reply);
+                    if question.query_type() == RecordType::A {
+                        self.record_ipv4_vpn_verdict(&name, client, &reply);
+                    }
+                    if question.query_type() == RecordType::HTTPS {
+                        self.maybe_strip_https_ipv6_hints(&name, client, suppress_v6, &mut reply);
                     }
                     self.record_reverse_ips(client, &name, &reply);
                     let first_ip = first_answer_ip(&reply);
@@ -1895,8 +2497,11 @@ impl Resolver {
                     .insert(key, &answer, Instant::now());
             }
             let mut reply = answer;
-            if question.query_type() == RecordType::HTTPS && suppress_v6 {
-                strip_https_ipv6_hints(&mut reply);
+            if question.query_type() == RecordType::A {
+                self.record_ipv4_vpn_verdict(&name, client, &reply);
+            }
+            if question.query_type() == RecordType::HTTPS {
+                self.maybe_strip_https_ipv6_hints(&name, client, suppress_v6, &mut reply);
             }
             self.record_reverse_ips(client, &name, &reply);
             let first_ip = first_answer_ip(&reply);
@@ -3336,5 +3941,771 @@ mod tests {
 
         direct_task.abort();
         primary_task.abort();
+    }
+
+    async fn read_http_post_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = std::str::from_utf8(&buf[..header_end]).ok()?;
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        Some(buf[header_end..header_end + content_len].to_vec())
+    }
+
+    #[tokio::test]
+    async fn doh_retries_once_on_stale_keepalive_reset_without_recording_failure_or_cooldown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let stale_resets = Arc::new(AtomicUsize::new(0));
+        let conns_srv = Arc::clone(&connections);
+        let resets_srv = Arc::clone(&stale_resets);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_idx = conns_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let resets = Arc::clone(&resets_srv);
+                tokio::spawn(async move {
+                    if conn_idx == 1 {
+                        // First request on keep-alive connection succeeds.
+                        let Some(body) = read_http_post_body(&mut stream).await else {
+                            return;
+                        };
+                        let req = Message::from_vec(&body).unwrap();
+                        let wire = answer_for(&req, 60).to_vec().unwrap();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {DNS_MEDIA_TYPE}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                            wire.len()
+                        );
+                        stream.write_all(resp.as_bytes()).await.unwrap();
+                        stream.write_all(&wire).await.unwrap();
+                        stream.flush().await.unwrap();
+
+                        // When the pooled client reuses this keep-alive socket for request #2,
+                        // abruptly close the socket without a response to simulate a stale peer reset.
+                        let mut peek = [0u8; 16];
+                        if stream.read(&mut peek).await.unwrap_or(0) > 0 {
+                            resets.fetch_add(1, Ordering::SeqCst);
+                        }
+                        drop(stream);
+                    } else {
+                        // Fresh retry connection succeeds cleanly.
+                        let Some(body) = read_http_post_body(&mut stream).await else {
+                            return;
+                        };
+                        let req = Message::from_vec(&body).unwrap();
+                        let wire = answer_for(&req, 60).to_vec().unwrap();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {DNS_MEDIA_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            wire.len()
+                        );
+                        stream.write_all(resp.as_bytes()).await.unwrap();
+                        stream.write_all(&wire).await.unwrap();
+                        stream.flush().await.unwrap();
+                    }
+                });
+            }
+        });
+
+        let endpoint = format!("http://{addr}/dns-query");
+        let settings = Settings {
+            protocol: "doh".into(),
+            primary: endpoint,
+            secondary: String::new(),
+            cache: false,
+            adblock: false,
+            ..Settings::fallback()
+        };
+        let resolver = Resolver::new(
+            settings,
+            Arc::default(),
+            None,
+            Arc::new(Mutex::new(DnsQueryLog::default())),
+            Arc::default(),
+            Arc::default(),
+        );
+        let exchange = Exchange::new().unwrap();
+
+        // Request 1 warms the pooled keep-alive connection.
+        let r1 = resolver.resolve(&exchange, &test_query().unwrap()).await;
+        assert!(has_answer(&r1));
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+        // Request 2 hits the stale keep-alive socket on conn #1, gets abruptly closed,
+        // transparently retries ONCE on the non-pooled http_fresh client (conn #2), and succeeds!
+        let r2 = resolver.resolve(&exchange, &test_query().unwrap()).await;
+        assert!(has_answer(&r2));
+        assert_eq!(stale_resets.load(Ordering::SeqCst), 1);
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+
+        let status = resolver.status();
+        assert!(status.primary_ok);
+        assert_eq!(status.primary_status.state, "ok");
+        assert_eq!(status.primary_status.consecutive_failures, 0);
+
+        // HTTP 5xx must NEVER be retried.
+        let err_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = err_listener.local_addr().unwrap();
+        let err_hits = Arc::new(AtomicUsize::new(0));
+        let err_hits_srv = Arc::clone(&err_hits);
+        let err_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = err_listener.accept().await else {
+                    break;
+                };
+                err_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_post_body(&mut stream).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let err_url = format!("http://{err_addr}/dns-query");
+        let err_res = exchange.send("doh", &err_url, &test_query().unwrap()).await;
+        assert!(err_res.is_err());
+        assert_eq!(err_hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
+        err_server.abort();
+    }
+
+    #[tokio::test]
+    async fn ipv6_guard_vpn_only_suppresses_aaaa_when_ipv4_routes_to_vpn_cidr() {
+        use routehub_policy::{Config as PolicyConfig, Options, Rule};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let udp_up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = udp_up.local_addr().unwrap();
+        let a_hits = Arc::new(AtomicUsize::new(0));
+        let aaaa_hits = Arc::new(AtomicUsize::new(0));
+        let a_hits_srv = Arc::clone(&a_hits);
+        let aaaa_hits_srv = Arc::clone(&aaaa_hits);
+
+        let upstream = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok((len, src)) = udp_up.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..len]).unwrap();
+                let q = &req.queries[0];
+                let qname = canonical_name(&q.name().to_ascii());
+                let mut reply = error_reply(&req, ResponseCode::NoError);
+                match q.query_type() {
+                    RecordType::A => {
+                        a_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let ipv4 = match qname.as_str() {
+                            "vpn-cidr.example" => Ipv4Addr::new(198, 51, 100, 42),
+                            "aaaa-first.example" => Ipv4Addr::new(198, 51, 100, 77),
+                            "direct-ip.example" => Ipv4Addr::new(203, 0, 113, 10),
+                            _ => Ipv4Addr::new(203, 0, 113, 99),
+                        };
+                        reply.answers.push(Record::from_rdata(
+                            q.name().clone(),
+                            120,
+                            RData::A(A(ipv4)),
+                        ));
+                    }
+                    RecordType::AAAA => {
+                        aaaa_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let ipv6: Ipv6Addr = match qname.as_str() {
+                            "vpn-cidr.example" => "2001:db8::42".parse().unwrap(),
+                            "aaaa-first.example" => "2001:db8::77".parse().unwrap(),
+                            "direct-ip.example" => "2001:db8::10".parse().unwrap(),
+                            _ => "2001:db8::99".parse().unwrap(),
+                        };
+                        reply.answers.push(Record::from_rdata(
+                            q.name().clone(),
+                            120,
+                            RData::AAAA(AAAA(ipv6)),
+                        ));
+                    }
+                    _ => {}
+                }
+                udp_up.send_to(&reply.to_vec().unwrap(), src).await.unwrap();
+            }
+        });
+
+        let compile_policy = |cidr: Option<&str>| {
+            let mut options = Options {
+                lan: Some("192.168.1.0/24".parse().unwrap()),
+                ..Default::default()
+            };
+            options.targets.insert("vpn-1".into(), "vless".into());
+            let rules = cidr
+                .map(|prefix| {
+                    vec![Rule {
+                        name: "VPN CIDR".into(),
+                        cidr: prefix.into(),
+                        target: "vpn-1".into(),
+                        ..Default::default()
+                    }]
+                })
+                .unwrap_or_default();
+            Arc::new(
+                routehub_policy::compile(
+                    &PolicyConfig {
+                        default_target: "direct".into(),
+                        rules,
+                        devices: vec![],
+                        named_sets: vec![],
+                    },
+                    &options,
+                )
+                .unwrap(),
+            )
+        };
+
+        let live_policy = Arc::new(RwLock::new(Some(LivePolicy {
+            policy_gen: 1,
+            policy: compile_policy(Some("198.51.100.0/24")),
+        })));
+        let query_log = Arc::new(Mutex::new(DnsQueryLog::default()));
+        let settings = Settings {
+            protocol: "plain".into(),
+            primary: upstream_addr.to_string(),
+            secondary: String::new(),
+            cache: true,
+            adblock: false,
+            ipv6_guard: Ipv6GuardMode::VpnOnly,
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+        let resolver = Resolver::new(
+            settings,
+            Arc::default(),
+            None,
+            Arc::clone(&query_log),
+            Arc::clone(&live_policy),
+            Arc::default(),
+        );
+        let exchange = Exchange::new().unwrap();
+        let client: IpAddr = "192.168.1.55".parse().unwrap();
+
+        let make_query = |domain: &str, qtype: RecordType| {
+            let mut req = test_query().unwrap();
+            req.queries[0] = Query::query(Name::from_ascii(domain).unwrap(), qtype);
+            req
+        };
+
+        // Direct helper check on ip_routes_to_vpn.
+        assert!(
+            resolver.ip_routes_to_vpn(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)), Some(client))
+        );
+        assert!(
+            !resolver.ip_routes_to_vpn(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), Some(client))
+        );
+
+        // 1. A resolves first -> IPv4 is in VPN CIDR -> subsequent AAAA is suppressed immediately!
+        let r_a = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("vpn-cidr.example.", RecordType::A),
+                Some(client),
+            )
+            .await;
+        assert!(has_answer(&r_a));
+        assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+
+        let r_aaaa = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("vpn-cidr.example.", RecordType::AAAA),
+                Some(client),
+            )
+            .await;
+        assert_eq!(r_aaaa.metadata.response_code, ResponseCode::NoError);
+        assert!(r_aaaa.answers.is_empty());
+        assert_eq!(aaaa_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            query_log
+                .lock()
+                .unwrap()
+                .snapshot(false, None, None, 1)
+                .entries[0]
+                .outcome,
+            "aaaa-suppressed"
+        );
+
+        // 2. AAAA arrives FIRST (Happy Eyeballs) -> internal bounded A probe sees VPN CIDR,
+        //    suppresses AAAA, AND populates normal A cache so client's subsequent A hits cache at 0ms!
+        let r_aaaa_first = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("aaaa-first.example.", RecordType::AAAA),
+                Some(client),
+            )
+            .await;
+        assert_eq!(r_aaaa_first.metadata.response_code, ResponseCode::NoError);
+        assert!(r_aaaa_first.answers.is_empty());
+        assert_eq!(aaaa_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(a_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            query_log
+                .lock()
+                .unwrap()
+                .snapshot(false, None, None, 1)
+                .entries[0]
+                .outcome,
+            "aaaa-suppressed"
+        );
+
+        let r_a_followup = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("aaaa-first.example.", RecordType::A),
+                Some(client),
+            )
+            .await;
+        assert_eq!(
+            r_a_followup.answers[0].data,
+            RData::A(A(Ipv4Addr::new(198, 51, 100, 77)))
+        );
+        // Must have been served from A cache populated by the internal probe!
+        assert_eq!(a_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            query_log
+                .lock()
+                .unwrap()
+                .snapshot(false, None, None, 1)
+                .entries[0]
+                .outcome,
+            "cached"
+        );
+
+        // 3. VpnOnly + IPv4 in direct -> AAAA returned normally!
+        let r_direct_aaaa = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("direct-ip.example.", RecordType::AAAA),
+                Some(client),
+            )
+            .await;
+        assert_eq!(r_direct_aaaa.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(
+            r_direct_aaaa.answers[0].data,
+            RData::AAAA(AAAA("2001:db8::10".parse().unwrap()))
+        );
+        assert_eq!(aaaa_hits.load(Ordering::SeqCst), 1);
+
+        // 4. policy_gen change invalidates cached CIDR verdicts in both directions!
+        *live_policy.write().unwrap() = Some(LivePolicy {
+            policy_gen: 2,
+            policy: compile_policy(Some("203.0.113.0/24")),
+        });
+        // vpn-cidr.example (198.51.100.42) is now direct -> AAAA allowed!
+        let r_now_direct = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("vpn-cidr.example.", RecordType::AAAA),
+                Some(client),
+            )
+            .await;
+        assert_eq!(
+            r_now_direct.answers[0].data,
+            RData::AAAA(AAAA("2001:db8::42".parse().unwrap()))
+        );
+        // direct-ip.example (203.0.113.10) is now VPN CIDR -> AAAA suppressed!
+        let r_now_vpn = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("direct-ip.example.", RecordType::AAAA),
+                Some(client),
+            )
+            .await;
+        assert_eq!(r_now_vpn.metadata.response_code, ResponseCode::NoError);
+        assert!(r_now_vpn.answers.is_empty());
+
+        // 5. ipv6Guard == Off -> AAAA returned even when IPv4 is in VPN CIDR, with ZERO A probes!
+        let off_settings = Settings {
+            protocol: "plain".into(),
+            primary: upstream_addr.to_string(),
+            secondary: String::new(),
+            cache: false,
+            adblock: false,
+            ipv6_guard: Ipv6GuardMode::Off,
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+        let off_resolver = Resolver::new(
+            off_settings,
+            Arc::default(),
+            None,
+            Arc::new(Mutex::new(DnsQueryLog::default())),
+            Arc::clone(&live_policy),
+            Arc::default(),
+        );
+        let a_hits_before_off = a_hits.load(Ordering::SeqCst);
+        let r_off = off_resolver
+            .resolve_for(
+                &exchange,
+                &make_query("direct-ip.example.", RecordType::AAAA),
+                Some(client),
+            )
+            .await;
+        assert_eq!(
+            r_off.answers[0].data,
+            RData::AAAA(AAAA("2001:db8::10".parse().unwrap()))
+        );
+        assert_eq!(a_hits.load(Ordering::SeqCst), a_hits_before_off);
+
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn ipv6_guard_cidr_edge_cases_direct_override_https_hints_via_vpn_rewrite_block_and_ttl0()
+    {
+        use super::super::settings::DnsRewrite;
+        use hickory_proto::rr::rdata::svcb::IpHint;
+        use routehub_policy::{Config as PolicyConfig, Options, Rule};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let udp_up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = udp_up.local_addr().unwrap();
+        let a_hits = Arc::new(AtomicUsize::new(0));
+        let aaaa_hits = Arc::new(AtomicUsize::new(0));
+        let https_hits = Arc::new(AtomicUsize::new(0));
+        let a_hits_srv = Arc::clone(&a_hits);
+        let aaaa_hits_srv = Arc::clone(&aaaa_hits);
+        let https_hits_srv = Arc::clone(&https_hits);
+
+        let upstream = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok((len, src)) = udp_up.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..len]).unwrap();
+                let q = &req.queries[0];
+                let qname = canonical_name(&q.name().to_ascii());
+                let mut reply = error_reply(&req, ResponseCode::NoError);
+                match q.query_type() {
+                    RecordType::A => {
+                        a_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let (ipv4, ttl) = match qname.as_str() {
+                            "nakamacloud.io" => (Ipv4Addr::new(198, 51, 100, 88), 120),
+                            "warm-https.example" => (Ipv4Addr::new(198, 51, 100, 64), 120),
+                            "zero-ttl.example" => (Ipv4Addr::new(203, 0, 113, 5), 0),
+                            _ => (Ipv4Addr::new(198, 51, 100, 99), 120),
+                        };
+                        reply.answers.push(Record::from_rdata(
+                            q.name().clone(),
+                            ttl,
+                            RData::A(A(ipv4)),
+                        ));
+                    }
+                    RecordType::AAAA => {
+                        aaaa_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let ipv6: Ipv6Addr = match qname.as_str() {
+                            "nakamacloud.io" => "2600:1901:0:aa34::".parse().unwrap(),
+                            "zero-ttl.example" => "2001:db8::5".parse().unwrap(),
+                            _ => "2001:db8::99".parse().unwrap(),
+                        };
+                        reply.answers.push(Record::from_rdata(
+                            q.name().clone(),
+                            120,
+                            RData::AAAA(AAAA(ipv6)),
+                        ));
+                    }
+                    RecordType::HTTPS => {
+                        https_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let (v4, v6) = match qname.as_str() {
+                            "cold-https.example" => (
+                                Ipv4Addr::new(198, 51, 100, 65),
+                                "2001:db8::65".parse::<Ipv6Addr>().unwrap(),
+                            ),
+                            "warm-https.example" => (
+                                Ipv4Addr::new(198, 51, 100, 64),
+                                "2001:db8::64".parse::<Ipv6Addr>().unwrap(),
+                            ),
+                            _ => (
+                                Ipv4Addr::new(203, 0, 113, 77),
+                                "2001:db8::77".parse::<Ipv6Addr>().unwrap(),
+                            ),
+                        };
+                        let svcb = SVCB::new(
+                            1,
+                            Name::root(),
+                            vec![
+                                (
+                                    SvcParamKey::Ipv4Hint,
+                                    SvcParamValue::Ipv4Hint(IpHint(vec![A(v4)])),
+                                ),
+                                (
+                                    SvcParamKey::Ipv6Hint,
+                                    SvcParamValue::Ipv6Hint(IpHint(vec![AAAA(v6)])),
+                                ),
+                            ],
+                        );
+                        reply.answers.push(Record::from_rdata(
+                            q.name().clone(),
+                            120,
+                            RData::HTTPS(HTTPS(svcb)),
+                        ));
+                    }
+                    _ => {}
+                }
+                udp_up.send_to(&reply.to_vec().unwrap(), src).await.unwrap();
+            }
+        });
+
+        let mut options = Options {
+            lan: Some("192.168.1.0/24".parse().unwrap()),
+            ..Default::default()
+        };
+        options.targets.insert("vpn-1".into(), "vless".into());
+        let policy = Arc::new(
+            routehub_policy::compile(
+                &PolicyConfig {
+                    default_target: "direct".into(),
+                    rules: vec![
+                        // Explicit direct domain rule BEFORE VPN CIDR rule!
+                        Rule {
+                            name: "Hunt Direct".into(),
+                            domain: "nakamacloud.io".into(),
+                            target: "direct".into(),
+                            ..Default::default()
+                        },
+                        Rule {
+                            name: "VPN CIDR".into(),
+                            cidr: "198.51.100.0/24".into(),
+                            target: "vpn-1".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    devices: vec![],
+                    named_sets: vec![],
+                },
+                &options,
+            )
+            .unwrap(),
+        );
+        let live_policy = Arc::new(RwLock::new(Some(LivePolicy {
+            policy_gen: 1,
+            policy,
+        })));
+        let settings = Settings {
+            protocol: "plain".into(),
+            primary: upstream_addr.to_string(),
+            secondary: String::new(),
+            cache: true,
+            adblock: false,
+            ipv6_guard: Ipv6GuardMode::VpnOnly,
+            blocked_domains: vec!["blocked-vpn.example".into()],
+            rewrites: vec![DnsRewrite {
+                domain: "rewritten-vpn.example".into(),
+                match_mode: RewriteMatch::Exact,
+                ip: "fd00::1234".into(),
+            }],
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+        let resolver = Resolver::new(
+            settings,
+            Arc::default(),
+            None,
+            Arc::new(Mutex::new(DnsQueryLog::default())),
+            Arc::clone(&live_policy),
+            Arc::default(),
+        );
+        let exchange = Exchange::new().unwrap();
+        let client: IpAddr = "192.168.1.55".parse().unwrap();
+
+        let make_query = |domain: &str, qtype: RecordType| {
+            let mut req = test_query().unwrap();
+            req.queries[0] = Query::query(Name::from_ascii(domain).unwrap(), qtype);
+            req
+        };
+
+        // 1. Explicit direct domain BEFORE VPN CIDR -> MUST NOT suppress AAAA even though IPv4 is in 198.51.100.0/24!
+        let r_direct_override = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("nakamacloud.io.", RecordType::AAAA),
+                Some(client),
+            )
+            .await;
+        assert_eq!(
+            r_direct_override.answers[0].data,
+            RData::AAAA(AAAA("2600:1901:0:aa34::".parse().unwrap()))
+        );
+
+        // 2. Cold HTTPS (Type 65) with ipv4hint in VPN CIDR -> strips ipv6hint with ZERO A probes!
+        let a_before_cold_https = a_hits.load(Ordering::SeqCst);
+        let r_cold_https = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("cold-https.example.", RecordType::HTTPS),
+                Some(client),
+            )
+            .await;
+        assert_eq!(a_hits.load(Ordering::SeqCst), a_before_cold_https);
+        let RData::HTTPS(cold_https) = &r_cold_https.answers[0].data else {
+            panic!("expected HTTPS record");
+        };
+        assert!(
+            cold_https
+                .0
+                .svc_params
+                .iter()
+                .any(|(k, _)| *k == SvcParamKey::Ipv4Hint)
+        );
+        assert!(
+            cold_https
+                .0
+                .svc_params
+                .iter()
+                .all(|(k, _)| *k != SvcParamKey::Ipv6Hint),
+            "cold HTTPS reply with VPN ipv4hint must have ipv6hint stripped"
+        );
+
+        // 3. Warm HTTPS (after A is cached) -> strips ipv6hint with ZERO extra A probes!
+        let _ = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("warm-https.example.", RecordType::A),
+                Some(client),
+            )
+            .await;
+        let a_after_warm = a_hits.load(Ordering::SeqCst);
+        let r_warm_https = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("warm-https.example.", RecordType::HTTPS),
+                Some(client),
+            )
+            .await;
+        assert_eq!(a_hits.load(Ordering::SeqCst), a_after_warm);
+        let RData::HTTPS(warm_https) = &r_warm_https.answers[0].data else {
+            panic!("expected HTTPS record");
+        };
+        assert!(
+            warm_https
+                .0
+                .svc_params
+                .iter()
+                .all(|(k, _)| *k != SvcParamKey::Ipv6Hint),
+            "warm HTTPS reply for VPN CIDR domain must have ipv6hint stripped"
+        );
+
+        // 4. Local rewrite and blocked domain MUST bypass internal A probe completely!
+        let a_before_bypass = a_hits.load(Ordering::SeqCst);
+        let r_rw = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("rewritten-vpn.example.", RecordType::AAAA),
+                Some(client),
+            )
+            .await;
+        assert_eq!(
+            r_rw.answers[0].data,
+            RData::AAAA(AAAA("fd00::1234".parse().unwrap()))
+        );
+        let r_blk = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("blocked-vpn.example.", RecordType::AAAA),
+                Some(client),
+            )
+            .await;
+        assert_eq!(r_blk.metadata.response_code, ResponseCode::NXDomain);
+        assert_eq!(a_hits.load(Ordering::SeqCst), a_before_bypass);
+
+        // 5. via_vpn=true, fallback_direct=false, socks=None during AAAA-first -> ZERO WAN leak!
+        let strict_vpn_settings = Settings {
+            protocol: "plain".into(),
+            primary: upstream_addr.to_string(),
+            secondary: String::new(),
+            cache: false,
+            adblock: false,
+            via_vpn: true,
+            fallback_direct: false,
+            ipv6_guard: Ipv6GuardMode::VpnOnly,
+            ..Settings::fallback()
+        }
+        .validate()
+        .unwrap();
+        let strict_resolver = Resolver::new(
+            strict_vpn_settings,
+            Arc::default(),
+            None,
+            Arc::new(Mutex::new(DnsQueryLog::default())),
+            Arc::clone(&live_policy),
+            Arc::default(),
+        );
+        let a_before_strict = a_hits.load(Ordering::SeqCst);
+        let aaaa_before_strict = aaaa_hits.load(Ordering::SeqCst);
+        let r_strict = strict_resolver
+            .resolve_for_with_vpn(
+                &exchange,
+                &make_query("no-leak.example.", RecordType::AAAA),
+                Some(client),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(r_strict.metadata.response_code, ResponseCode::ServFail);
+        assert_eq!(a_hits.load(Ordering::SeqCst), a_before_strict);
+        assert_eq!(aaaa_hits.load(Ordering::SeqCst), aaaa_before_strict);
+
+        // 6. ttl == 0 A answer removes stale prior verdict from ipv4_vpn_cache!
+        resolver.ipv4_vpn_cache.lock().unwrap().insert(
+            1,
+            "zero-ttl.example",
+            client_ipv4_bucket(Some(client)),
+            true,
+            Duration::from_secs(60),
+            Instant::now(),
+        );
+        let _ = resolver
+            .resolve_for(
+                &exchange,
+                &make_query("zero-ttl.example.", RecordType::A),
+                Some(client),
+            )
+            .await;
+        assert_eq!(
+            resolver.ipv4_vpn_cache.lock().unwrap().get(
+                1,
+                "zero-ttl.example",
+                client_ipv4_bucket(Some(client)),
+                Instant::now(),
+            ),
+            None,
+            "TTL=0 A answer must remove prior cached CIDR verdict"
+        );
+        assert!(https_hits.load(Ordering::SeqCst) >= 2);
+
+        upstream.abort();
     }
 }

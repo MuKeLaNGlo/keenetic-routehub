@@ -50,7 +50,7 @@ export function seedCapabilities(): Capabilities {
   return {
     access: 'write',
     device: { model: 'Keenetic Hopper KN‑3811', name: 'Hopper‑Дом', firmware: 'KeeneticOS 5.0.4', arch: 'aarch64', entware: 'Entware 2026.09' },
-    routehub: { version: '0.1.2', build: 'b1212' },
+    routehub: { version: '0.1.3', build: 'b1212' },
     interception: {
       mode: 'transparent-v4-tcp',
       label: 'Прозрачный перехват IPv4 TCP',
